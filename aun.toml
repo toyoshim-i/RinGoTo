@@ -1,0 +1,3 @@
+# RinGoTo — X68000 Apple II / IIe Emulator in Aun
+
+entry = "src/main.aun"

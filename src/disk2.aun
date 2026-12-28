@@ -1,0 +1,264 @@
+// Disk II controller: 4-phase stepper (half-track), lazy-evaluated nibble
+// rotation with 32-cycle latch window & overflow-safe base normalization,
+// and 6-and-2 sector nibblization / denibblization.
+
+pub const NIBBLES_PER_TRACK: u16 = 6656u16;
+pub const CYCLES_PER_NIBBLE_SHIFT: u32 = 5u32; // 32 cycles per nibble
+pub const MAX_HALF_TRACK: u8 = 69u8;           // 35 tracks * 2 - 1
+
+// 6-and-2 disk write translate table (64 valid Disk II nibbles)
+pub const WRITE_TABLE_6AND2: [u8; 64] = [
+    0x96u8, 0x97u8, 0x9Au8, 0x9Bu8, 0x9Du8, 0x9Eu8, 0x9Fu8, 0xA6u8,
+    0xA7u8, 0xABu8, 0xACu8, 0xADu8, 0xAEu8, 0xAFu8, 0xB2u8, 0xB3u8,
+    0xB4u8, 0xB5u8, 0xB6u8, 0xB7u8, 0xB9u8, 0xBAu8, 0xBBu8, 0xBCu8,
+    0xBDu8, 0xBEu8, 0xBFu8, 0xCBu8, 0xCDu8, 0xCEu8, 0xCFu8, 0xD3u8,
+    0xD6u8, 0xD7u8, 0xD9u8, 0xDAu8, 0xDBu8, 0xDCu8, 0xDDu8, 0xDEu8,
+    0xDFu8, 0xE5u8, 0xE6u8, 0xE7u8, 0xE9u8, 0xEAu8, 0xEBu8, 0xECu8,
+    0xEDu8, 0xEEu8, 0xEFu8, 0xF2u8, 0xF3u8, 0xF4u8, 0xF5u8, 0xF6u8,
+    0xF7u8, 0xF9u8, 0xFAu8, 0xFBu8, 0xFCu8, 0xFDu8, 0xFEu8, 0xFFu8,
+];
+
+// DOS 3.3 physical-to-logical sector interleave
+pub const DOS33_INTERLEAVE: [u8; 16] = [
+    0u8, 7u8, 14u8, 6u8, 13u8, 5u8, 12u8, 4u8,
+    11u8, 3u8, 10u8, 2u8, 9u8, 1u8, 8u8, 15u8,
+];
+
+// ProDOS physical-to-logical sector interleave
+pub const PRODOS_INTERLEAVE: [u8; 16] = [
+    0u8, 8u8, 1u8, 9u8, 2u8, 10u8, 3u8, 11u8,
+    4u8, 12u8, 5u8, 13u8, 6u8, 14u8, 7u8, 15u8,
+];
+
+pub fn decode_6and2_nibble(nib: u8) -> u8 {
+    let mut i: u16 = 0u16;
+    while i < 64u16 {
+        if WRITE_TABLE_6AND2[i] == nib {
+            return i as u8;
+        }
+        i = i +% 1u16;
+    }
+    0xFFu8
+}
+
+// Encode a 256-byte sector into 343 disk nibbles (86 aux + 256 primary + 1 checksum).
+pub fn encode_sector_6and2(sector: &[u8; 256], out: &mut [u8; 343]) {
+    let mut aux: [u8; 86] = [0u8; 86];
+    let mut i: u16 = 0u16;
+    while i < 256u16 {
+        let b: u8 = sector[i];
+        let low2: u8 = ((b & 0x01u8) << 1u8) | ((b & 0x02u8) >> 1u8);
+        let aux_idx: u16 = i % 86u16;
+        let shift: u8 = ((i / 86u16) as u8) *% 2u8;
+        aux[aux_idx] = aux[aux_idx] | (low2 << shift);
+        i = i +% 1u16;
+    }
+
+    let mut prev: u8 = 0u8;
+    let mut out_idx: u16 = 0u16;
+    // 86 aux bytes in reverse order (85 down to 0)
+    let mut a: u16 = 86u16;
+    while a > 0u16 {
+        a = a -% 1u16;
+        let v: u8 = aux[a] & 0x3Fu8;
+        out[out_idx] = WRITE_TABLE_6AND2[(v ^ prev) as u16];
+        prev = v;
+        out_idx = out_idx +% 1u16;
+    }
+    // 256 primary 6-bit values (0..255)
+    let mut p: u16 = 0u16;
+    while p < 256u16 {
+        let v: u8 = sector[p] >> 2u8;
+        out[out_idx] = WRITE_TABLE_6AND2[(v ^ prev) as u16];
+        prev = v;
+        out_idx = out_idx +% 1u16;
+        p = p +% 1u16;
+    }
+    // Checksum nibble
+    out[342u16] = WRITE_TABLE_6AND2[prev as u16];
+}
+
+// Decode 343 disk nibbles back into a 256-byte sector. Returns true if checksum matches.
+pub fn decode_sector_6and2(nibbles: &[u8; 343], out: &mut [u8; 256]) -> bool {
+    let mut aux: [u8; 86] = [0u8; 86];
+    let mut prev: u8 = 0u8;
+
+    let mut a: u16 = 86u16;
+    let mut idx: u16 = 0u16;
+    while a > 0u16 {
+        a = a -% 1u16;
+        let d: u8 = decode_6and2_nibble(nibbles[idx]);
+        if d == 0xFFu8 {
+            return false;
+        }
+        prev = prev ^ d;
+        aux[a] = prev;
+        idx = idx +% 1u16;
+    }
+
+    let mut p: u16 = 0u16;
+    while p < 256u16 {
+        let d: u8 = decode_6and2_nibble(nibbles[idx]);
+        if d == 0xFFu8 {
+            return false;
+        }
+        prev = prev ^ d;
+        let aux_idx: u16 = p % 86u16;
+        let shift: u8 = ((p / 86u16) as u8) *% 2u8;
+        let pair: u8 = (aux[aux_idx] >> shift) & 0x03u8;
+        let low2: u8 = ((pair & 0x01u8) << 1u8) | ((pair & 0x02u8) >> 1u8);
+        out[p] = (prev << 2u8) | low2;
+        idx = idx +% 1u16;
+        p = p +% 1u16;
+    }
+
+    let chk: u8 = decode_6and2_nibble(nibbles[342u16]);
+    chk != 0xFFu8 && (prev ^ chk) == 0u8
+}
+
+pub struct Disk2Ctrl {
+    half_track: u8,
+    phase_mask: u8,
+    motor_on: bool,
+    drive_sel: u8,
+    q6: bool,
+    q7: bool,
+    base_cycle: u32,
+    base_pos: u16,
+    last_read_nibble_tick: u32,
+    has_read: bool,
+}
+
+impl Disk2Ctrl {
+    pub fn new() -> Self {
+        Self {
+            half_track: 0u8,
+            phase_mask: 0u8,
+            motor_on: false,
+            drive_sel: 0u8,
+            q6: false,
+            q7: false,
+            base_cycle: 0u32,
+            base_pos: 0u16,
+            last_read_nibble_tick: 0u32,
+            has_read: false,
+        }
+    }
+
+    // Normalize base_cycle / base_pos periodically so elapsed / 32 never overflows 16-bit division.
+    pub fn normalize_rotation(&mut self, now_cycle: u32) {
+        if !self.motor_on {
+            self.base_cycle = now_cycle;
+            return;
+        }
+        let elapsed_nibs: u32 = (now_cycle -% self.base_cycle) >> CYCLES_PER_NIBBLE_SHIFT;
+        let pos: u32 = ((self.base_pos as u32) +% elapsed_nibs) % (NIBBLES_PER_TRACK as u32);
+        self.base_pos = pos as u16;
+        // Keep sub-nibble remainder aligned
+        let sub: u32 = (now_cycle -% self.base_cycle) & 31u32;
+        self.base_cycle = now_cycle -% sub;
+    }
+
+    pub fn current_nibble_pos(&self, now_cycle: u32) -> u16 {
+        if !self.motor_on {
+            return self.base_pos;
+        }
+        let elapsed_nibs: u32 = (now_cycle -% self.base_cycle) >> CYCLES_PER_NIBBLE_SHIFT;
+        (((self.base_pos as u32) +% elapsed_nibs) % (NIBBLES_PER_TRACK as u32)) as u16
+    }
+
+    // Read a nibble from current track with 32-cycle valid window:
+    // re-reading within the same 32-cycle nibble slot clears bit 7.
+    pub fn read_latch(&mut self, track_nibble: u8, now_cycle: u32) -> u8 {
+        let tick: u32 = now_cycle >> CYCLES_PER_NIBBLE_SHIFT;
+        if self.has_read && tick == self.last_read_nibble_tick {
+            track_nibble & 0x7Fu8
+        } else {
+            self.has_read = true;
+            self.last_read_nibble_tick = tick;
+            track_nibble
+        }
+    }
+
+    // Handle $C0E0-$C0EF I/O switch access (reg = offset 0..15).
+    pub fn access_switch(&mut self, reg: u8, now_cycle: u32) {
+        let r: u8 = reg & 0x0Fu8;
+        if r < 8u8 {
+            let phase: u8 = r >> 1u8;
+            let is_on: bool = (r & 1u8) != 0u8;
+            let bit: u8 = 1u8 << phase;
+            if is_on {
+                self.phase_mask = self.phase_mask | bit;
+                // Step toward excited phase relative to current half_track mod 4
+                let cur: u8 = self.half_track & 3u8;
+                let diff: u8 = (phase -% cur) & 3u8;
+                if diff == 1u8 && self.half_track < MAX_HALF_TRACK {
+                    self.half_track = self.half_track +% 1u8;
+                } else if diff == 3u8 && self.half_track > 0u8 {
+                    self.half_track = self.half_track -% 1u8;
+                }
+            } else {
+                self.phase_mask = self.phase_mask & !bit;
+            }
+            return;
+        }
+        match r {
+            8u8 => {
+                self.normalize_rotation(now_cycle);
+                self.motor_on = false;
+            }
+            9u8 => {
+                if !self.motor_on {
+                    self.base_cycle = now_cycle;
+                    self.motor_on = true;
+                }
+            }
+            10u8 => { self.drive_sel = 0u8; }
+            11u8 => { self.drive_sel = 1u8; }
+            12u8 => { self.q6 = false; }
+            13u8 => { self.q6 = true; }
+            14u8 => { self.q7 = false; }
+            15u8 => { self.q7 = true; }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn disk2_6and2_roundtrip_and_lazy_rotation() {
+    let mut src: [u8; 256] = [0u8; 256];
+    let mut i: u16 = 0u16;
+    while i < 256u16 {
+        src[i] = ((i *% 37u16) +% 11u16) as u8;
+        i = i +% 1u16;
+    }
+    let mut nibs: [u8; 343] = [0u8; 343];
+    let mut dst: [u8; 256] = [0u8; 256];
+    encode_sector_6and2(&src, &mut nibs);
+    let ok: bool = decode_sector_6and2(&nibs, &mut dst);
+    assert!(ok);
+    let mut j: u16 = 0u16;
+    while j < 256u16 {
+        assert!(dst[j] == src[j]);
+        j = j +% 1u16;
+    }
+
+    // Stepper: step forward 2 half-tracks (1 full track) then back 1 half-track
+    let mut d: Disk2Ctrl = Disk2Ctrl::new();
+    d.access_switch(3u8, 0u32); // Phase 1 ON -> half_track 1
+    d.access_switch(5u8, 10u32); // Phase 2 ON -> half_track 2
+    assert!(d.half_track == 2u8);
+    d.access_switch(3u8, 20u32); // Phase 1 ON -> half_track 1
+    assert!(d.half_track == 1u8);
+
+    // Lazy rotation & 32-cycle valid window
+    d.access_switch(9u8, 100u32); // Motor ON at cycle 100
+    assert!(d.current_nibble_pos(100u32) == 0u16);
+    assert!(d.current_nibble_pos(164u32) == 2u16); // +64 cycles = +2 nibbles
+    let first: u8 = d.read_latch(0xD5u8, 164u32);
+    let second: u8 = d.read_latch(0xD5u8, 170u32); // same 32-cycle slot
+    let next: u8 = d.read_latch(0xAAu8, 196u32);   // next slot
+    assert!(first == 0xD5u8);
+    assert!(second == 0x55u8); // MSB cleared
+    assert!(next == 0xAAu8);
+}

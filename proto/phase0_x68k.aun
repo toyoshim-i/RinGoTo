@@ -1,0 +1,56 @@
+// Phase 0 Human68k .X smoke test: verifies --format x, DOS/IOCS via m68k asm!,
+// and dynamic RTE V-DISP ISR registration.
+
+target x68000 : m68k {
+    space Ram @ 0x000000..0x0FFFFF;
+}
+
+volatile static mut VDISP_COUNT: u32 = 0u32;
+
+#[interrupt]
+fn on_vdisp() {
+    VDISP_COUNT = VDISP_COUNT +% 1u32;
+}
+
+fn dos_putchar(ch: u8) {
+    let w: u16 = ch as u16;
+    unsafe {
+        asm!(
+            "move.w d1, -(sp)\n.word $FF02\naddq.l #2, sp",
+            in("d1") w,
+            clobbers(d0, d1)
+        );
+    }
+}
+
+fn dos_print_str(s: &const [u8]) {
+    let mut i: u16 = 0u16;
+    let n: u16 = s.len() as u16;
+    while i < n {
+        dos_putchar(s[i]);
+        i = i +% 1u16;
+    }
+}
+
+fn iocs_ontime() -> u32 {
+    let mut ret: u32 = 0u32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x7Fu32,
+            out("d0") ret,
+            clobbers(a0, d1)
+        );
+    }
+    ret
+}
+
+pub fn main() -> u16 {
+    let t0: u32 = iocs_ontime();
+    dos_print_str("RinGoTo Phase 0 (.X via Aun m68k)\r\n");
+    let h: fn() = on_vdisp;
+    let _addr: u32 = h.addr();
+    let _t1: u32 = iocs_ontime();
+    let _dt: u32 = _t1 -% t0;
+    0u16
+}

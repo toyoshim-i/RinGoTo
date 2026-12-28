@@ -1,0 +1,200 @@
+// Time domain management: VSYNC cycle rationing, SYNC/LAG/TURBO state machine,
+// and lazy VBL phase calculation.
+
+pub const APPLE_CYCLES_PER_FRAME: u32 = 17030u32;
+pub const MAX_DEBT_CYCLES: i32 = 34060i32; // 2 Apple II frames
+
+// Rational cycle ration per host VSYNC:
+//   31kHz X68000 (~55.46 Hz): 1,020,484 / 55.46 ~= 18,400.36 cycles/VSYNC
+//   Represented as integer + fractional numerator / 1000.
+pub const RATION_31KHZ_INT: i32 = 18400i32;
+pub const RATION_31KHZ_FRAC: u16 = 360u16;
+pub const RATION_15KHZ_INT: i32 = 16604i32;
+pub const RATION_15KHZ_FRAC: u16 = 36u16;
+const FRAC_DENOM: u16 = 1000u16;
+
+pub enum SyncMode : u8 {
+    Sync = 0,
+    Lag = 1,
+    Turbo = 2,
+}
+
+pub machine SyncCtrl {
+    state Sync;
+    state Lag;
+    state Turbo;
+
+    transitions {
+        Sync  -> Lag;
+        Sync  -> Turbo;
+        Lag   -> Sync;
+        Lag   -> Turbo;
+        Turbo -> Sync;
+    }
+
+    on Sync {
+        pub fn on_vsync(&mut self, debt: i32) -> SyncMode {
+            if debt > (APPLE_CYCLES_PER_FRAME as i32) {
+                goto Lag;
+            }
+            SyncMode::Sync
+        }
+        pub fn set_turbo(&mut self, enable: bool) -> SyncMode {
+            if enable {
+                goto Turbo;
+            }
+            SyncMode::Sync
+        }
+        pub fn mode(&self) -> SyncMode {
+            SyncMode::Sync
+        }
+    }
+
+    on Lag {
+        pub fn on_vsync(&mut self, debt: i32) -> SyncMode {
+            if debt <= 0i32 {
+                goto Sync;
+            }
+            SyncMode::Lag
+        }
+        pub fn set_turbo(&mut self, enable: bool) -> SyncMode {
+            if enable {
+                goto Turbo;
+            }
+            SyncMode::Lag
+        }
+        pub fn mode(&self) -> SyncMode {
+            SyncMode::Lag
+        }
+    }
+
+    on Turbo {
+        pub fn on_vsync(&mut self, _debt: i32) -> SyncMode {
+            SyncMode::Turbo
+        }
+        pub fn set_turbo(&mut self, enable: bool) -> SyncMode {
+            if !enable {
+                goto Sync;
+            }
+            SyncMode::Turbo
+        }
+        pub fn mode(&self) -> SyncMode {
+            SyncMode::Turbo
+        }
+    }
+}
+
+pub struct TimeKeeper {
+    total_cycles: u32,
+    debt_cycles: i32,
+    frac_acc: u16,
+    ration_int: i32,
+    ration_frac: u16,
+    slice_limit: i16,
+    emu_frames: u32,
+    frame_rem: u32,
+}
+
+impl TimeKeeper {
+    pub fn new_31khz(slice_limit: i16) -> Self {
+        Self {
+            total_cycles: 0u32,
+            debt_cycles: 0i32,
+            frac_acc: 0u16,
+            ration_int: RATION_31KHZ_INT,
+            ration_frac: RATION_31KHZ_FRAC,
+            slice_limit: slice_limit,
+            emu_frames: 0u32,
+            frame_rem: 0u32,
+        }
+    }
+
+    // Called once per host VSYNC: adds error-accumulated ration to debt and clamps at 2 frames.
+    pub fn on_host_vsync(&mut self, ctrl: &mut SyncCtrl) -> SyncMode {
+        let mut add: i32 = self.ration_int;
+        let next_frac: u16 = self.frac_acc +% self.ration_frac;
+        if next_frac >= FRAC_DENOM {
+            self.frac_acc = next_frac -% FRAC_DENOM;
+            add = add +% 1i32;
+        } else {
+            self.frac_acc = next_frac;
+        }
+
+        let mut next_debt: i32 = self.debt_cycles +% add;
+        if next_debt > MAX_DEBT_CYCLES {
+            next_debt = MAX_DEBT_CYCLES;
+        }
+        self.debt_cycles = next_debt;
+        ctrl.on_vsync(next_debt)
+    }
+
+    // Determine next CPU slice budget (clamped to slice_limit).
+    pub fn next_slice_budget(&self, mode: SyncMode) -> i16 {
+        if mode == SyncMode::Turbo {
+            return self.slice_limit;
+        }
+        if self.debt_cycles <= 0i32 {
+            return 0i16;
+        }
+        let lim: i32 = self.slice_limit as i32;
+        if self.debt_cycles > lim {
+            self.slice_limit
+        } else {
+            self.debt_cycles as i16
+        }
+    }
+
+    // Record consumed CPU cycles and advance emulated frame counter.
+    pub fn consume(&mut self, cycles: u16) {
+        let c: u32 = cycles as u32;
+        self.total_cycles = self.total_cycles +% c;
+        self.debt_cycles = self.debt_cycles -% (c as i32);
+
+        let mut rem: u32 = self.frame_rem +% c;
+        while rem >= APPLE_CYCLES_PER_FRAME {
+            rem = rem -% APPLE_CYCLES_PER_FRAME;
+            self.emu_frames = self.emu_frames +% 1u32;
+        }
+        self.frame_rem = rem;
+    }
+
+    // Apple IIe $C019 VBL status: active low during VBL (scanlines 192..261, 65 cycles/line).
+    // Returns true when inside vertical blanking (>= 192 * 65 = 12480 cycles into frame).
+    pub fn is_vbl(&self) -> bool {
+        self.frame_rem >= 12480u32
+    }
+}
+
+static mut TEST_CTRL: SyncCtrl = SyncCtrl::Sync;
+
+#[test]
+fn timing_sync_lag_turbo_and_vbl() {
+    let mut tk: TimeKeeper = TimeKeeper::new_31khz(512i16);
+
+    // 1st VSYNC: debt = 18400 > 17030 -> transitions to Lag on check if unconsumed
+    let _m1: SyncMode = tk.on_host_vsync(&mut TEST_CTRL);
+    assert!(tk.debt_cycles == 18400i32);
+
+    // Consume all 18400 cycles in slices
+    let mut consumed: i32 = 0i32;
+    while tk.debt_cycles > 0i32 {
+        let b: i16 = tk.next_slice_budget(SyncMode::Sync);
+        assert!(b > 0i16);
+        tk.consume(b as u16);
+        consumed = consumed +% (b as i32);
+    }
+    assert!(consumed == 18400i32);
+    assert!(tk.emu_frames == 1u32);
+    assert!(tk.frame_rem == 1370u32); // 18400 - 17030
+    assert!(!tk.is_vbl());
+
+    // Advance into VBL (>= 12480)
+    tk.consume(12000u16);
+    assert!(tk.is_vbl());
+
+    // Turbo toggle
+    let _t: SyncMode = TEST_CTRL.set_turbo(true);
+    assert!(TEST_CTRL.mode() == SyncMode::Turbo);
+    let _s: SyncMode = TEST_CTRL.set_turbo(false);
+    assert!(TEST_CTRL.mode() == SyncMode::Sync);
+}

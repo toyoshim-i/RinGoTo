@@ -1,0 +1,176 @@
+// Physical-memory-based dirty range tracker for TEXT/LORES (24 rows) and
+// HIRES PAGE1/PAGE2 (192 rows). Supports zero-cost static-frame detection via
+// dirty-row bitmaps and works identically for II Plus and IIe Main/Aux memory.
+
+pub const TEXT_ROWS: u16 = 24u16;
+pub const HIRES_ROWS: u16 = 192u16;
+
+pub struct TextDirty {
+    bitmap: u32,           // bits 0..23: dirty row flags
+    min_col: [u8; 24],
+    max_col: [u8; 24],
+}
+
+impl TextDirty {
+    pub fn new() -> Self {
+        Self {
+            bitmap: 0u32,
+            min_col: [0u8; 24],
+            max_col: [0u8; 24],
+        }
+    }
+
+    pub fn is_clean(&self) -> bool {
+        self.bitmap == 0u32
+    }
+
+    pub fn mark(&mut self, row: u8, col: u8) {
+        if row >= 24u8 || col >= 40u8 {
+            return;
+        }
+        let r: u16 = row as u16;
+        let mask: u32 = 1u32 << (row as u32);
+        if (self.bitmap & mask) == 0u32 {
+            self.bitmap = self.bitmap | mask;
+            self.min_col[r] = col;
+            self.max_col[r] = col;
+        } else {
+            if col < self.min_col[r] {
+                self.min_col[r] = col;
+            }
+            if col > self.max_col[r] {
+                self.max_col[r] = col;
+            }
+        }
+    }
+
+    pub fn mark_all(&mut self) {
+        self.bitmap = 0x00FFFFFFu32;
+        let mut r: u16 = 0u16;
+        while r < 24u16 {
+            self.min_col[r] = 0u8;
+            self.max_col[r] = 39u8;
+            r = r +% 1u16;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.bitmap = 0u32;
+    }
+}
+
+pub struct HiresDirty {
+    bitmap: [u32; 6],      // 192 bits: 6 x 32-bit words
+    min_col: [u8; 192],
+    max_col: [u8; 192],
+}
+
+impl HiresDirty {
+    pub fn new() -> Self {
+        Self {
+            bitmap: [0u32; 6],
+            min_col: [0u8; 192],
+            max_col: [0u8; 192],
+        }
+    }
+
+    pub fn is_clean(&self) -> bool {
+        (self.bitmap[0u16]
+            | self.bitmap[1u16]
+            | self.bitmap[2u16]
+            | self.bitmap[3u16]
+            | self.bitmap[4u16]
+            | self.bitmap[5u16]) == 0u32
+    }
+
+    pub fn mark(&mut self, row: u8, col: u8) {
+        if row >= 192u8 || col >= 40u8 {
+            return;
+        }
+        let r: u16 = row as u16;
+        let word: u16 = (row >> 5u8) as u16;
+        let mask: u32 = 1u32 << ((row & 31u8) as u32);
+        if (self.bitmap[word] & mask) == 0u32 {
+            self.bitmap[word] = self.bitmap[word] | mask;
+            self.min_col[r] = col;
+            self.max_col[r] = col;
+        } else {
+            if col < self.min_col[r] {
+                self.min_col[r] = col;
+            }
+            if col > self.max_col[r] {
+                self.max_col[r] = col;
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        let mut w: u16 = 0u16;
+        while w < 6u16 {
+            self.bitmap[w] = 0u32;
+            w = w +% 1u16;
+        }
+    }
+}
+
+// Decode Apple II TEXT/LORES offset (0x000..0x3FF) to (row, col).
+// Returns row = 255 for screen-hole addresses (col >= 40).
+pub fn decode_text_offset(offset: u16) -> u16 {
+    let off: u16 = offset & 0x03FFu16;
+    let group: u16 = (off & 0x007Fu16) / 40u16;
+    let col: u16 = (off & 0x007Fu16) % 40u16;
+    if group >= 3u16 {
+        return 0xFFFFu16; // screen hole
+    }
+    let subrow: u16 = (off >> 7u16) & 0x0007u16;
+    let row: u16 = (group *% 8u16) +% subrow;
+    (row << 8u16) | col
+}
+
+// Decode Apple II HIRES offset (0x0000..0x1FFF) to (row, col).
+// Returns 0xFFFF for screen-hole addresses.
+pub fn decode_hires_offset(offset: u16) -> u16 {
+    let off: u16 = offset & 0x1FFFu16;
+    let text_rc: u16 = decode_text_offset(off & 0x03FFu16);
+    if text_rc == 0xFFFFu16 {
+        return 0xFFFFu16;
+    }
+    let text_row: u16 = text_rc >> 8u16;
+    let col: u16 = text_rc & 0x00FFu16;
+    let fine: u16 = (off >> 10u16) & 0x0007u16;
+    let y: u16 = (text_row << 3u16) | fine;
+    (y << 8u16) | col
+}
+
+#[test]
+fn video_dirty_address_decoding_and_tracking() {
+    // TEXT row 0, col 0 -> $0400 (offset 0)
+    assert!(decode_text_offset(0x0000u16) == 0x0000u16);
+    // TEXT row 1, col 5 -> $0485 (offset $085)
+    assert!(decode_text_offset(0x0085u16) == 0x0105u16);
+    // TEXT row 8, col 0 -> $0428 (offset $028 = 40)
+    assert!(decode_text_offset(0x0028u16) == 0x0800u16);
+    // TEXT row 16, col 39 -> $0477 (offset $050 + 39 = 119)
+    assert!(decode_text_offset(0x0077u16) == 0x1027u16);
+    // Screen hole ($0478 = offset 120)
+    assert!(decode_text_offset(0x0078u16) == 0xFFFFu16);
+
+    // HIRES row 0, col 0 -> offset 0
+    assert!(decode_hires_offset(0x0000u16) == 0x0000u16);
+    // HIRES row 1, col 0 -> offset $0400
+    assert!(decode_hires_offset(0x0400u16) == 0x0100u16);
+    // HIRES row 191 (text row 23 = group 2, subrow 7; fine 7), col 39
+    // offset = (7 << 10) | (7 << 7) | (80 + 39) = 0x1C00 | 0x0380 | 0x0077 = 0x1FF7
+    assert!(decode_hires_offset(0x1FF7u16) == 0xBF27u16);
+
+    let mut hd: HiresDirty = HiresDirty::new();
+    assert!(hd.is_clean());
+    hd.mark(10u8, 12u8);
+    hd.mark(10u8, 5u8);
+    hd.mark(10u8, 20u8);
+    assert!(!hd.is_clean());
+    assert!(hd.min_col[10u16] == 5u8);
+    assert!(hd.max_col[10u16] == 20u8);
+    hd.clear();
+    assert!(hd.is_clean());
+}

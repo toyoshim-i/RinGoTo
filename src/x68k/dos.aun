@@ -1,0 +1,189 @@
+// Sharp X68000 Human68k DOS call wrappers (F-Line $FFxx).
+// Designed as a standalone, board-neutral library module on top of Aun's m68k `asm!`.
+
+pub fn exit() {
+    unsafe {
+        asm!(".word $FF00");
+    }
+}
+
+pub fn exit2(code: u16) {
+    unsafe {
+        asm!(
+            "move.w d1, -(sp)\n.word $FF4C",
+            in("d1") code,
+            clobbers(d0, d1)
+        );
+    }
+}
+
+// _PRINT ($FF09): print NUL-terminated string at `ptr`.
+pub fn print(ptr: u32) {
+    unsafe {
+        asm!(
+            "move.l d1, -(sp)\n.word $FF09\naddq.l #4, sp",
+            in("d1") ptr,
+            clobbers(d0, d1)
+        );
+    }
+}
+
+// _PUTCHAR ($FF02): output a single byte to stdout.
+pub fn putchar(ch: u8) {
+    let w: u16 = ch as u16;
+    unsafe {
+        asm!(
+            "move.w d1, -(sp)\n.word $FF02\naddq.l #2, sp",
+            in("d1") w,
+            clobbers(d0, d1)
+        );
+    }
+}
+
+// _SUPER ($FF20): pass 0 to enter supervisor mode (returns old SSP),
+// or pass the saved SSP to return to user mode.
+pub fn super_mode(ssp: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d1, -(sp)\n.word $FF20\naddq.l #4, sp",
+            in("d1") ssp,
+            out("d0") ret,
+            clobbers(d1)
+        );
+    }
+    ret
+}
+
+// _INTVCS ($FF25): set interrupt vector `vec` to `handler`, returning previous handler.
+pub fn intvcs(vec: u16, handler: u32) -> u32 {
+    let mut old: u32 = 0u32;
+    unsafe {
+        asm!(
+            "move.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF25\naddq.l #6, sp",
+            in("d1") vec,
+            in("d2") handler,
+            out("d0") old,
+            clobbers(d1, d2)
+        );
+    }
+    old
+}
+
+// _INTVCG ($FF35): get current interrupt vector handler address.
+pub fn intvcg(vec: u16) -> u32 {
+    let mut old: u32 = 0u32;
+    unsafe {
+        asm!(
+            "move.w d1, -(sp)\n.word $FF35\naddq.l #2, sp",
+            in("d1") vec,
+            out("d0") old,
+            clobbers(d1)
+        );
+    }
+    old
+}
+
+// _OPEN ($FF3D): open file (mode: 0=read, 1=write, 2=r/w). Returns handle or negative error.
+pub fn open(path_ptr: u32, mode: u16) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.w d2, -(sp)\nmove.l d1, -(sp)\n.word $FF3D\naddq.l #6, sp",
+            in("d1") path_ptr,
+            in("d2") mode,
+            out("d0") ret,
+            clobbers(d1, d2)
+        );
+    }
+    ret
+}
+
+// _CLOSE ($FF3E): close file handle.
+pub fn close(handle: u16) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.w d1, -(sp)\n.word $FF3E\naddq.l #2, sp",
+            in("d1") handle,
+            out("d0") ret,
+            clobbers(d1)
+        );
+    }
+    ret
+}
+
+// _READ ($FF3F): read up to `len` bytes into `buf_ptr`.
+pub fn read(handle: u16, buf_ptr: u32, len: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d3, -(sp)\nmove.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF3F\nlea 10(sp), sp",
+            in("d1") handle,
+            in("d2") buf_ptr,
+            in("d3") len,
+            out("d0") ret,
+            clobbers(d1, d2, d3)
+        );
+    }
+    ret
+}
+
+// _WRITE ($FF40): write `len` bytes from `buf_ptr`.
+pub fn write(handle: u16, buf_ptr: u32, len: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d3, -(sp)\nmove.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF40\nlea 10(sp), sp",
+            in("d1") handle,
+            in("d2") buf_ptr,
+            in("d3") len,
+            out("d0") ret,
+            clobbers(d1, d2, d3)
+        );
+    }
+    ret
+}
+
+// _MALLOC ($FF48): allocate `size` bytes from main memory.
+pub fn malloc(size: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d1, -(sp)\n.word $FF48\naddq.l #4, sp",
+            in("d1") size,
+            out("d0") ret,
+            clobbers(d1)
+        );
+    }
+    ret
+}
+
+// _MALLOC2 ($FF88): allocate with mode (0=low, 1=min, 2=high; 0x80+ for high memory if available).
+pub fn malloc2(mode: u16, size: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF88\naddq.l #6, sp",
+            in("d1") mode,
+            in("d2") size,
+            out("d0") ret,
+            clobbers(d1, d2)
+        );
+    }
+    ret
+}
+
+// _MFREE ($FF49): free memory block allocated by _MALLOC / _MALLOC2.
+pub fn mfree(ptr: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d1, -(sp)\n.word $FF49\naddq.l #4, sp",
+            in("d1") ptr,
+            out("d0") ret,
+            clobbers(d1)
+        );
+    }
+    ret
+}

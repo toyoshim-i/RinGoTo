@@ -1,0 +1,413 @@
+// Apple II / IIe MMU (128KB physical RAM: Main 64KB + Aux 64KB), Language Card
+// ($C080-$C08F 2-read write-enable state machine), soft switches, and dirty tracking.
+
+use super::video_dirty::{
+    HiresDirty, TextDirty, decode_hires_offset, decode_text_offset,
+};
+
+// Soft-switch flags (II Plus + IIe)
+pub struct SoftSwitches {
+    // Video modes
+    text: bool,
+    mixed: bool,
+    page2: bool,
+    hires: bool,
+    col80: bool,
+    altcharset: bool,
+    dhires: bool,
+
+    // IIe MMU switches
+    store80: bool,
+    ramrd: bool,
+    ramwrt: bool,
+    altzp: bool,
+    intcxrom: bool,
+    slotc3rom: bool,
+    intc8rom: bool,
+
+    // Language Card ($D000-$FFFF) state
+    lc_read_ram: bool,
+    lc_write_ram: bool,
+    lc_bank2: bool,
+    lc_prewrite: bool,
+
+    // Keyboard latch ($C000 / $C010)
+    key_latch: u8,
+    key_down: bool,
+
+    // Speaker toggle counter (placeholder for event log)
+    speaker_toggles: u32,
+}
+
+impl SoftSwitches {
+    pub fn new() -> Self {
+        Self {
+            text: true,
+            mixed: false,
+            page2: false,
+            hires: false,
+            col80: false,
+            altcharset: false,
+            dhires: false,
+            store80: false,
+            ramrd: false,
+            ramwrt: false,
+            altzp: false,
+            intcxrom: false,
+            slotc3rom: false,
+            intc8rom: false,
+            lc_read_ram: false,
+            lc_write_ram: true,
+            lc_bank2: true,
+            lc_prewrite: false,
+            key_latch: 0u8,
+            key_down: false,
+            speaker_toggles: 0u32,
+        }
+    }
+
+    // Handle Language Card $C080-$C08F access (is_write: true for write, false for read).
+    pub fn access_lc(&mut self, reg: u8, is_write: bool) {
+        let r: u8 = reg & 0x0Fu8;
+        self.lc_bank2 = (r & 0x08u8) == 0u8;
+
+        let mode: u8 = r & 0x03u8;
+        // Read RAM when mode == 0 or mode == 3
+        self.lc_read_ram = (mode == 0u8) || (mode == 3u8);
+
+        if (mode & 0x01u8) != 0u8 {
+            // Odd addresses ($C081/$C083/$C089/$C08B): 2 consecutive reads enable write
+            if !is_write {
+                if self.lc_prewrite {
+                    self.lc_write_ram = true;
+                }
+                self.lc_prewrite = true;
+            } else {
+                self.lc_prewrite = false;
+            }
+        } else {
+            // Even addresses ($C080/$C082/$C088/$C08A): disable write & clear prewrite
+            self.lc_write_ram = false;
+            self.lc_prewrite = false;
+        }
+    }
+}
+
+// Physical memory banks (kept as module-level statics rather than embedded in a
+// >64KB struct, keeping Mmu lightweight and aligned with future high-memory buffers).
+static mut MAIN_RAM: [u8; 49152] = [0u8; 49152];   // $0000-$BFFF (48KB)
+static mut MAIN_LC_HI: [u8; 12288] = [0u8; 12288]; // Bank2 $D000-$DFFF + $E000-$FFFF
+static mut MAIN_LC_B1: [u8; 4096] = [0u8; 4096];   // Bank1 $D000-$DFFF
+
+static mut AUX_RAM: [u8; 49152] = [0u8; 49152];    // Aux $0000-$BFFF (48KB, IIe)
+static mut AUX_LC_HI: [u8; 12288] = [0u8; 12288];
+static mut AUX_LC_B1: [u8; 4096] = [0u8; 4096];
+
+static mut SYS_ROM: [u8; 12288] = [0u8; 12288];    // System ROM $D000-$FFFF (12KB)
+
+// Physical-memory-based dirty trackers (shared interface with VSYNC renderers)
+static mut DIRTY_TEXT_MAIN: TextDirty;
+static mut DIRTY_TEXT_AUX: TextDirty;
+static mut DIRTY_HIRES1_MAIN: HiresDirty;
+static mut DIRTY_HIRES2_MAIN: HiresDirty;
+static mut DIRTY_HIRES1_AUX: HiresDirty;
+
+pub struct Mmu {
+    sw: SoftSwitches,
+}
+
+impl Mmu {
+    pub fn reset(&mut self) {
+        self.sw = SoftSwitches::new();
+        DIRTY_TEXT_MAIN.clear();
+        DIRTY_TEXT_AUX.clear();
+        DIRTY_HIRES1_MAIN.clear();
+        DIRTY_HIRES2_MAIN.clear();
+        DIRTY_HIRES1_AUX.clear();
+    }
+
+    pub fn is_text_main_clean(&self) -> bool {
+        DIRTY_TEXT_MAIN.is_clean()
+    }
+
+    pub fn is_text_aux_clean(&self) -> bool {
+        DIRTY_TEXT_AUX.is_clean()
+    }
+
+    pub fn set_rom_byte(&mut self, offset: u16, val: u8) {
+        SYS_ROM[offset] = val;
+    }
+
+    pub fn press_key(&mut self, ascii7: u8) {
+        self.sw.key_latch = 0x80u8 | (ascii7 & 0x7Fu8);
+        self.sw.key_down = true;
+    }
+
+    pub fn release_key(&mut self) {
+        self.sw.key_down = false;
+    }
+
+    fn use_aux_for_read(&self, addr: u16) -> bool {
+        if addr < 0x0200u16 {
+            return self.sw.altzp;
+        }
+        if self.sw.store80 {
+            if addr >= 0x0400u16 && addr < 0x0800u16 {
+                return self.sw.page2;
+            }
+            if self.sw.hires && addr >= 0x2000u16 && addr < 0x4000u16 {
+                return self.sw.page2;
+            }
+        }
+        self.sw.ramrd
+    }
+
+    fn use_aux_for_write(&self, addr: u16) -> bool {
+        if addr < 0x0200u16 {
+            return self.sw.altzp;
+        }
+        if self.sw.store80 {
+            if addr >= 0x0400u16 && addr < 0x0800u16 {
+                return self.sw.page2;
+            }
+            if self.sw.hires && addr >= 0x2000u16 && addr < 0x4000u16 {
+                return self.sw.page2;
+            }
+        }
+        self.sw.ramwrt
+    }
+
+    fn read_io(&mut self, reg: u8) -> u8 {
+        if reg >= 0x80u8 && reg <= 0x8Fu8 {
+            self.sw.access_lc(reg, false);
+            return 0u8;
+        }
+        match reg {
+            0x00u8 => self.sw.key_latch,
+            0x10u8 => {
+                self.sw.key_latch = self.sw.key_latch & 0x7Fu8;
+                if self.sw.key_down { 0x80u8 } else { 0u8 }
+            }
+            // IIe soft-switch readbacks ($C011-$C01F)
+            0x11u8 => if self.sw.lc_bank2 { 0x80u8 } else { 0u8 },
+            0x12u8 => if self.sw.lc_read_ram { 0x80u8 } else { 0u8 },
+            0x13u8 => if self.sw.ramrd { 0x80u8 } else { 0u8 },
+            0x14u8 => if self.sw.ramwrt { 0x80u8 } else { 0u8 },
+            0x15u8 => if self.sw.intcxrom { 0x80u8 } else { 0u8 },
+            0x16u8 => if self.sw.altzp { 0x80u8 } else { 0u8 },
+            0x17u8 => if self.sw.slotc3rom { 0x80u8 } else { 0u8 },
+            0x18u8 => if self.sw.store80 { 0x80u8 } else { 0u8 },
+            0x1Au8 => if self.sw.text { 0x80u8 } else { 0u8 },
+            0x1Bu8 => if self.sw.mixed { 0x80u8 } else { 0u8 },
+            0x1Cu8 => if self.sw.page2 { 0x80u8 } else { 0u8 },
+            0x1Du8 => if self.sw.hires { 0x80u8 } else { 0u8 },
+            0x1Eu8 => if self.sw.altcharset { 0x80u8 } else { 0u8 },
+            0x1Fu8 => if self.sw.col80 { 0x80u8 } else { 0u8 },
+            // Speaker toggle
+            0x30u8 => {
+                self.sw.speaker_toggles = self.sw.speaker_toggles +% 1u32;
+                0u8
+            }
+            // Video soft switches
+            0x50u8 => { self.sw.text = false; 0u8 }
+            0x51u8 => { self.sw.text = true; 0u8 }
+            0x52u8 => { self.sw.mixed = false; 0u8 }
+            0x53u8 => { self.sw.mixed = true; 0u8 }
+            0x54u8 => { self.sw.page2 = false; 0u8 }
+            0x55u8 => { self.sw.page2 = true; 0u8 }
+            0x56u8 => { self.sw.hires = false; 0u8 }
+            0x57u8 => { self.sw.hires = true; 0u8 }
+            _ => 0u8,
+        }
+    }
+
+    fn write_io(&mut self, reg: u8, _val: u8) {
+        if reg >= 0x80u8 && reg <= 0x8Fu8 {
+            self.sw.access_lc(reg, true);
+            return;
+        }
+        match reg {
+            0x00u8 => { self.sw.store80 = false; }
+            0x01u8 => { self.sw.store80 = true; }
+            0x02u8 => { self.sw.ramrd = false; }
+            0x03u8 => { self.sw.ramrd = true; }
+            0x04u8 => { self.sw.ramwrt = false; }
+            0x05u8 => { self.sw.ramwrt = true; }
+            0x06u8 => { self.sw.intcxrom = false; }
+            0x07u8 => { self.sw.intcxrom = true; }
+            0x08u8 => { self.sw.altzp = false; }
+            0x09u8 => { self.sw.altzp = true; }
+            0x0Au8 => { self.sw.slotc3rom = false; }
+            0x0Bu8 => { self.sw.slotc3rom = true; }
+            0x0Cu8 => { self.sw.col80 = false; }
+            0x0Du8 => { self.sw.col80 = true; }
+            0x0Eu8 => { self.sw.altcharset = false; }
+            0x0Fu8 => { self.sw.altcharset = true; }
+            0x10u8 => { self.sw.key_latch = self.sw.key_latch & 0x7Fu8; }
+            0x30u8 => { self.sw.speaker_toggles = self.sw.speaker_toggles +% 1u32; }
+            0x50u8 => { self.sw.text = false; }
+            0x51u8 => { self.sw.text = true; }
+            0x52u8 => { self.sw.mixed = false; }
+            0x53u8 => { self.sw.mixed = true; }
+            0x54u8 => { self.sw.page2 = false; }
+            0x55u8 => { self.sw.page2 = true; }
+            0x56u8 => { self.sw.hires = false; }
+            0x57u8 => { self.sw.hires = true; }
+            _ => {}
+        }
+    }
+
+    #[hot]
+    pub fn read_u8(&mut self, addr: u16) -> u8 {
+        if addr < 0xC000u16 {
+            if self.use_aux_for_read(addr) {
+                return AUX_RAM[addr];
+            } else {
+                return MAIN_RAM[addr];
+            }
+        }
+        if addr < 0xC100u16 {
+            return self.read_io((addr & 0x00FFu16) as u8);
+        }
+        if addr < 0xD000u16 {
+            // Slot / internal CX ROM (placeholder: 0x00 until ROMs mounted)
+            if addr == 0xCFFFu16 {
+                self.sw.intc8rom = false;
+            } else if !self.sw.slotc3rom && addr >= 0xC300u16 && addr < 0xC400u16 {
+                self.sw.intc8rom = true;
+            }
+            return 0u8;
+        }
+        // $D000-$FFFF: Language Card RAM or System ROM
+        let off: u16 = addr -% 0xD000u16;
+        if self.sw.lc_read_ram {
+            if addr < 0xE000u16 && !self.sw.lc_bank2 {
+                if self.sw.altzp {
+                    return AUX_LC_B1[off];
+                } else {
+                    return MAIN_LC_B1[off];
+                }
+            }
+            if self.sw.altzp {
+                return AUX_LC_HI[off];
+            } else {
+                return MAIN_LC_HI[off];
+            }
+        }
+        SYS_ROM[off]
+    }
+
+    #[hot]
+    pub fn write_u8(&mut self, addr: u16, val: u8) {
+        if addr < 0xC000u16 {
+            let aux: bool = self.use_aux_for_write(addr);
+            if aux {
+                let prev: u8 = AUX_RAM[addr];
+                if prev == val {
+                    return;
+                }
+                AUX_RAM[addr] = val;
+                if addr >= 0x0400u16 && addr < 0x0800u16 {
+                    let rc: u16 = decode_text_offset(addr -% 0x0400u16);
+                    if rc != 0xFFFFu16 {
+                        DIRTY_TEXT_AUX.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
+                    }
+                } else if addr >= 0x2000u16 && addr < 0x4000u16 {
+                    let rc: u16 = decode_hires_offset(addr -% 0x2000u16);
+                    if rc != 0xFFFFu16 {
+                        DIRTY_HIRES1_AUX.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
+                    }
+                }
+            } else {
+                let prev: u8 = MAIN_RAM[addr];
+                if prev == val {
+                    return;
+                }
+                MAIN_RAM[addr] = val;
+                if addr >= 0x0400u16 && addr < 0x0800u16 {
+                    let rc: u16 = decode_text_offset(addr -% 0x0400u16);
+                    if rc != 0xFFFFu16 {
+                        DIRTY_TEXT_MAIN.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
+                    }
+                } else if addr >= 0x2000u16 && addr < 0x4000u16 {
+                    let rc: u16 = decode_hires_offset(addr -% 0x2000u16);
+                    if rc != 0xFFFFu16 {
+                        DIRTY_HIRES1_MAIN.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
+                    }
+                } else if addr >= 0x4000u16 && addr < 0x6000u16 {
+                    let rc: u16 = decode_hires_offset(addr -% 0x4000u16);
+                    if rc != 0xFFFFu16 {
+                        DIRTY_HIRES2_MAIN.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
+                    }
+                }
+            }
+            return;
+        }
+        if addr < 0xC100u16 {
+            self.write_io((addr & 0x00FFu16) as u8, val);
+            return;
+        }
+        if addr < 0xD000u16 {
+            return;
+        }
+        // $D000-$FFFF: Language Card RAM write if enabled
+        if self.sw.lc_write_ram {
+            let off: u16 = addr -% 0xD000u16;
+            if addr < 0xE000u16 && !self.sw.lc_bank2 {
+                if self.sw.altzp {
+                    AUX_LC_B1[off] = val;
+                } else {
+                    MAIN_LC_B1[off] = val;
+                }
+            } else {
+                if self.sw.altzp {
+                    AUX_LC_HI[off] = val;
+                } else {
+                    MAIN_LC_HI[off] = val;
+                }
+            }
+        }
+    }
+}
+
+static mut TEST_MMU: Mmu;
+
+#[test]
+fn mmu_language_card_two_read_and_iie_80store() {
+    TEST_MMU.reset();
+    TEST_MMU.set_rom_byte(0u16, 0xAAu8); // $D000 ROM
+
+    // Initially reading ROM
+    assert!(TEST_MMU.read_u8(0xD000u16) == 0xAAu8);
+
+    // Disable write via $C080, then test 2-read sequence on $C083 (Bank2, Read+Write RAM)
+    let _r0: u8 = TEST_MMU.read_u8(0xC080u16);
+    assert!(!TEST_MMU.sw.lc_write_ram);
+    assert!(TEST_MMU.sw.lc_read_ram);
+
+    // 1st read of $C083: sets prewrite, write still disabled
+    let _r1: u8 = TEST_MMU.read_u8(0xC083u16);
+    assert!(!TEST_MMU.sw.lc_write_ram);
+    TEST_MMU.write_u8(0xD000u16, 0x55u8);
+    assert!(TEST_MMU.read_u8(0xD000u16) == 0x00u8); // not written
+
+    // 2nd consecutive read of $C083: enables write
+    let _r2: u8 = TEST_MMU.read_u8(0xC083u16);
+    assert!(TEST_MMU.sw.lc_write_ram);
+    TEST_MMU.write_u8(0xD000u16, 0x55u8);
+    assert!(TEST_MMU.read_u8(0xD000u16) == 0x55u8);
+
+    // Test IIe 80STORE + PAGE2 routing $0400 to Aux & dirty tracking
+    TEST_MMU.write_u8(0x0400u16, 0xC1u8); // Main 'A'
+    assert!(!TEST_MMU.is_text_main_clean());
+    assert!(TEST_MMU.is_text_aux_clean());
+
+    TEST_MMU.write_u8(0xC001u16, 0u8); // 80STORE ON
+    TEST_MMU.write_u8(0xC055u16, 0u8); // PAGE2 ON
+    TEST_MMU.write_u8(0x0400u16, 0xC2u8); // Aux 'B'
+    assert!(TEST_MMU.read_u8(0x0400u16) == 0xC2u8);
+    assert!(!TEST_MMU.is_text_aux_clean());
+
+    TEST_MMU.write_u8(0xC054u16, 0u8); // PAGE2 OFF -> back to Main 'A'
+    assert!(TEST_MMU.read_u8(0x0400u16) == 0xC1u8);
+}

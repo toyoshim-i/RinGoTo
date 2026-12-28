@@ -1,0 +1,564 @@
+// Cycle-accurate NMOS 6502 CPU core (all 151 official opcodes).
+// Designed in pure Aun first; ready for 65C02 extension in Phase 7.
+
+use super::mmu::Mmu;
+
+pub const FLAG_C: u8 = 0x01u8;
+pub const FLAG_Z: u8 = 0x02u8;
+pub const FLAG_I: u8 = 0x04u8;
+pub const FLAG_D: u8 = 0x08u8;
+pub const FLAG_B: u8 = 0x10u8;
+pub const FLAG_U: u8 = 0x20u8;
+pub const FLAG_V: u8 = 0x40u8;
+pub const FLAG_N: u8 = 0x80u8;
+
+pub struct Cpu6502 {
+    pc: u16,
+    a: u8,
+    x: u8,
+    y: u8,
+    sp: u8,
+    p: u8,          // C, Z, I, D, B, U, V, N
+    cycles_left: i16,
+    total_cycles: u32,
+}
+
+impl Cpu6502 {
+    pub fn new() -> Self {
+        Self {
+            pc: 0x0000u16,
+            a: 0u8,
+            x: 0u8,
+            y: 0u8,
+            sp: 0xFDu8,
+            p: FLAG_U | FLAG_I,
+            cycles_left: 0i16,
+            total_cycles: 0u32,
+        }
+    }
+
+    pub fn reset(&mut self, mmu: &mut Mmu) {
+        let lo: u16 = mmu.read_u8(0xFFFCu16) as u16;
+        let hi: u16 = mmu.read_u8(0xFFFDu16) as u16;
+        self.pc = lo | (hi << 8u16);
+        self.sp = 0xFDu8;
+        self.p = FLAG_U | FLAG_I;
+    }
+
+    fn set_nz(&mut self, v: u8) {
+        let mut p: u8 = self.p & !(FLAG_N | FLAG_Z);
+        if v == 0u8 {
+            p = p | FLAG_Z;
+        }
+        if (v & 0x80u8) != 0u8 {
+            p = p | FLAG_N;
+        }
+        self.p = p;
+    }
+
+    fn set_flag(&mut self, mask: u8, cond: bool) {
+        if cond {
+            self.p = self.p | mask;
+        } else {
+            self.p = self.p & !mask;
+        }
+    }
+
+    fn fetch_u8(&mut self, mmu: &mut Mmu) -> u8 {
+        let v: u8 = mmu.read_u8(self.pc);
+        self.pc = self.pc +% 1u16;
+        v
+    }
+
+    fn fetch_u16(&mut self, mmu: &mut Mmu) -> u16 {
+        let lo: u16 = self.fetch_u8(mmu) as u16;
+        let hi: u16 = self.fetch_u8(mmu) as u16;
+        lo | (hi << 8u16)
+    }
+
+    fn push(&mut self, mmu: &mut Mmu, v: u8) {
+        mmu.write_u8(0x0100u16 | (self.sp as u16), v);
+        self.sp = self.sp -% 1u8;
+    }
+
+    fn pull(&mut self, mmu: &mut Mmu) -> u8 {
+        self.sp = self.sp +% 1u8;
+        mmu.read_u8(0x0100u16 | (self.sp as u16))
+    }
+
+    // Addressing mode helpers
+    fn addr_zp(&mut self, mmu: &mut Mmu) -> u16 {
+        self.fetch_u8(mmu) as u16
+    }
+
+    fn addr_zpx(&mut self, mmu: &mut Mmu) -> u16 {
+        (self.fetch_u8(mmu) +% self.x) as u16
+    }
+
+    fn addr_zpy(&mut self, mmu: &mut Mmu) -> u16 {
+        (self.fetch_u8(mmu) +% self.y) as u16
+    }
+
+    fn addr_abs(&mut self, mmu: &mut Mmu) -> u16 {
+        self.fetch_u16(mmu)
+    }
+
+    fn addr_absx(&mut self, mmu: &mut Mmu, page_penalty: bool) -> u16 {
+        let base: u16 = self.fetch_u16(mmu);
+        let addr: u16 = base +% (self.x as u16);
+        if page_penalty && ((base & 0xFF00u16) != (addr & 0xFF00u16)) {
+            self.cycles_left = self.cycles_left -% 1i16;
+            self.total_cycles = self.total_cycles +% 1u32;
+        }
+        addr
+    }
+
+    fn addr_absy(&mut self, mmu: &mut Mmu, page_penalty: bool) -> u16 {
+        let base: u16 = self.fetch_u16(mmu);
+        let addr: u16 = base +% (self.y as u16);
+        if page_penalty && ((base & 0xFF00u16) != (addr & 0xFF00u16)) {
+            self.cycles_left = self.cycles_left -% 1i16;
+            self.total_cycles = self.total_cycles +% 1u32;
+        }
+        addr
+    }
+
+    fn addr_indx(&mut self, mmu: &mut Mmu) -> u16 {
+        let zp: u8 = self.fetch_u8(mmu) +% self.x;
+        let lo: u16 = mmu.read_u8(zp as u16) as u16;
+        let hi: u16 = mmu.read_u8((zp +% 1u8) as u16) as u16;
+        lo | (hi << 8u16)
+    }
+
+    fn addr_indy(&mut self, mmu: &mut Mmu, page_penalty: bool) -> u16 {
+        let zp: u8 = self.fetch_u8(mmu);
+        let lo: u16 = mmu.read_u8(zp as u16) as u16;
+        let hi: u16 = mmu.read_u8((zp +% 1u8) as u16) as u16;
+        let base: u16 = lo | (hi << 8u16);
+        let addr: u16 = base +% (self.y as u16);
+        if page_penalty && ((base & 0xFF00u16) != (addr & 0xFF00u16)) {
+            self.cycles_left = self.cycles_left -% 1i16;
+            self.total_cycles = self.total_cycles +% 1u32;
+        }
+        addr
+    }
+
+    // ALU helpers
+    fn do_adc(&mut self, val: u8) {
+        let c: u16 = if (self.p & FLAG_C) != 0u8 { 1u16 } else { 0u16 };
+        let a: u16 = self.a as u16;
+        let v: u16 = val as u16;
+        if (self.p & FLAG_D) == 0u8 {
+            let sum: u16 = a +% v +% c;
+            let res: u8 = (sum & 0x00FFu16) as u8;
+            let overflow: bool = ((!(self.a ^ val)) & (self.a ^ res) & 0x80u8) != 0u8;
+            self.set_flag(FLAG_C, sum > 0x00FFu16);
+            self.set_flag(FLAG_V, overflow);
+            self.a = res;
+            self.set_nz(res);
+        } else {
+            // NMOS 6502 BCD ADC
+            let bin_sum: u16 = a +% v +% c;
+            let mut lo: u16 = (a & 0x000Fu16) +% (v & 0x000Fu16) +% c;
+            if lo > 9u16 {
+                lo = lo +% 6u16;
+            }
+            let mut hi: u16 = (a >> 4u16) +% (v >> 4u16) +% (if lo > 15u16 { 1u16 } else { 0u16 });
+            let z_flag: bool = (bin_sum & 0x00FFu16) == 0u16;
+            let n_flag: bool = (hi & 0x0008u16) != 0u16;
+            let tmp_hi: u8 = ((hi << 4u16) & 0x00F0u16) as u8;
+            let v_flag: bool = ((!(self.a ^ val)) & (self.a ^ tmp_hi) & 0x80u8) != 0u8;
+            if hi > 9u16 {
+                hi = hi +% 6u16;
+            }
+            self.set_flag(FLAG_C, hi > 15u16);
+            self.set_flag(FLAG_Z, z_flag);
+            self.set_flag(FLAG_N, n_flag);
+            self.set_flag(FLAG_V, v_flag);
+            self.a = (((hi & 0x000Fu16) << 4u16) | (lo & 0x000Fu16)) as u8;
+        }
+    }
+
+    fn do_sbc(&mut self, val: u8) {
+        let c: u16 = if (self.p & FLAG_C) != 0u8 { 1u16 } else { 0u16 };
+        let inv: u8 = !val;
+        if (self.p & FLAG_D) == 0u8 {
+            let sum: u16 = (self.a as u16) +% (inv as u16) +% c;
+            let res: u8 = (sum & 0x00FFu16) as u8;
+            let overflow: bool = ((!(self.a ^ inv)) & (self.a ^ res) & 0x80u8) != 0u8;
+            self.set_flag(FLAG_C, sum > 0x00FFu16);
+            self.set_flag(FLAG_V, overflow);
+            self.a = res;
+            self.set_nz(res);
+        } else {
+            // NMOS 6502 BCD SBC
+            let borrow: i16 = if c == 1u16 { 0i16 } else { 1i16 };
+            let bin_diff: u16 = (self.a as u16) +% (inv as u16) +% c;
+            let bin_res: u8 = (bin_diff & 0x00FFu16) as u8;
+            let overflow: bool = ((!(self.a ^ inv)) & (self.a ^ bin_res) & 0x80u8) != 0u8;
+            let mut lo: i16 = ((self.a & 0x0Fu8) as i16) -% ((val & 0x0Fu8) as i16) -% borrow;
+            let mut hi: i16 = ((self.a >> 4u8) as i16) -% ((val >> 4u8) as i16);
+            if lo < 0i16 {
+                lo = lo -% 6i16;
+                hi = hi -% 1i16;
+            }
+            if hi < 0i16 {
+                hi = hi -% 6i16;
+            }
+            self.set_flag(FLAG_C, bin_diff > 0x00FFu16);
+            self.set_flag(FLAG_V, overflow);
+            self.set_nz(bin_res);
+            self.a = ((((hi as u16) & 0x000Fu16) << 4u16) | ((lo as u16) & 0x000Fu16)) as u8;
+        }
+    }
+
+    fn do_cmp(&mut self, reg: u8, val: u8) {
+        self.set_flag(FLAG_C, reg >= val);
+        self.set_nz(reg -% val);
+    }
+
+    fn do_branch(&mut self, mmu: &mut Mmu, cond: bool) {
+        let rel: i8 = self.fetch_u8(mmu) as i8;
+        if cond {
+            let old_pc: u16 = self.pc;
+            let new_pc: u16 = old_pc +% (rel as i16 as u16);
+            self.pc = new_pc;
+            let extra: u8 = if (old_pc & 0xFF00u16) != (new_pc & 0xFF00u16) { 2u8 } else { 1u8 };
+            self.cycles_left = self.cycles_left -% (extra as i16);
+            self.total_cycles = self.total_cycles +% (extra as u32);
+        }
+    }
+
+    fn tick(&mut self, cyc: u8) {
+        self.cycles_left = self.cycles_left -% (cyc as i16);
+        self.total_cycles = self.total_cycles +% (cyc as u32);
+    }
+
+    #[hot]
+    pub fn step(&mut self, mmu: &mut Mmu) {
+        let op: u8 = self.fetch_u8(mmu);
+        match op {
+            // --- Load / Store ---
+            0xA9u8 => { let v: u8 = self.fetch_u8(mmu); self.a = v; self.set_nz(v); self.tick(2u8); }
+            0xA5u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.a = v; self.set_nz(v); self.tick(3u8); }
+            0xB5u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a); self.a = v; self.set_nz(v); self.tick(4u8); }
+            0xADu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.a = v; self.set_nz(v); self.tick(4u8); }
+            0xBDu8 => { let a: u16 = self.addr_absx(mmu, true); let v: u8 = mmu.read_u8(a); self.a = v; self.set_nz(v); self.tick(4u8); }
+            0xB9u8 => { let a: u16 = self.addr_absy(mmu, true); let v: u8 = mmu.read_u8(a); self.a = v; self.set_nz(v); self.tick(4u8); }
+            0xA1u8 => { let a: u16 = self.addr_indx(mmu); let v: u8 = mmu.read_u8(a); self.a = v; self.set_nz(v); self.tick(6u8); }
+            0xB1u8 => { let a: u16 = self.addr_indy(mmu, true); let v: u8 = mmu.read_u8(a); self.a = v; self.set_nz(v); self.tick(5u8); }
+
+            0xA2u8 => { let v: u8 = self.fetch_u8(mmu); self.x = v; self.set_nz(v); self.tick(2u8); }
+            0xA6u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.x = v; self.set_nz(v); self.tick(3u8); }
+            0xB6u8 => { let a: u16 = self.addr_zpy(mmu); let v: u8 = mmu.read_u8(a); self.x = v; self.set_nz(v); self.tick(4u8); }
+            0xAEu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.x = v; self.set_nz(v); self.tick(4u8); }
+            0xBEu8 => { let a: u16 = self.addr_absy(mmu, true); let v: u8 = mmu.read_u8(a); self.x = v; self.set_nz(v); self.tick(4u8); }
+
+            0xA0u8 => { let v: u8 = self.fetch_u8(mmu); self.y = v; self.set_nz(v); self.tick(2u8); }
+            0xA4u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.y = v; self.set_nz(v); self.tick(3u8); }
+            0xB4u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a); self.y = v; self.set_nz(v); self.tick(4u8); }
+            0xACu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.y = v; self.set_nz(v); self.tick(4u8); }
+            0xBCu8 => { let a: u16 = self.addr_absx(mmu, true); let v: u8 = mmu.read_u8(a); self.y = v; self.set_nz(v); self.tick(4u8); }
+
+            0x85u8 => { let a: u16 = self.addr_zp(mmu); mmu.write_u8(a, self.a); self.tick(3u8); }
+            0x95u8 => { let a: u16 = self.addr_zpx(mmu); mmu.write_u8(a, self.a); self.tick(4u8); }
+            0x8Du8 => { let a: u16 = self.addr_abs(mmu); mmu.write_u8(a, self.a); self.tick(4u8); }
+            0x9Du8 => { let a: u16 = self.addr_absx(mmu, false); mmu.write_u8(a, self.a); self.tick(5u8); }
+            0x99u8 => { let a: u16 = self.addr_absy(mmu, false); mmu.write_u8(a, self.a); self.tick(5u8); }
+            0x81u8 => { let a: u16 = self.addr_indx(mmu); mmu.write_u8(a, self.a); self.tick(6u8); }
+            0x91u8 => { let a: u16 = self.addr_indy(mmu, false); mmu.write_u8(a, self.a); self.tick(6u8); }
+
+            0x86u8 => { let a: u16 = self.addr_zp(mmu); mmu.write_u8(a, self.x); self.tick(3u8); }
+            0x96u8 => { let a: u16 = self.addr_zpy(mmu); mmu.write_u8(a, self.x); self.tick(4u8); }
+            0x8Eu8 => { let a: u16 = self.addr_abs(mmu); mmu.write_u8(a, self.x); self.tick(4u8); }
+
+            0x84u8 => { let a: u16 = self.addr_zp(mmu); mmu.write_u8(a, self.y); self.tick(3u8); }
+            0x94u8 => { let a: u16 = self.addr_zpx(mmu); mmu.write_u8(a, self.y); self.tick(4u8); }
+            0x8Cu8 => { let a: u16 = self.addr_abs(mmu); mmu.write_u8(a, self.y); self.tick(4u8); }
+
+            // --- Register Transfers ---
+            0xAAu8 => { self.x = self.a; self.set_nz(self.x); self.tick(2u8); }
+            0xA8u8 => { self.y = self.a; self.set_nz(self.y); self.tick(2u8); }
+            0x8Au8 => { self.a = self.x; self.set_nz(self.a); self.tick(2u8); }
+            0x98u8 => { self.a = self.y; self.set_nz(self.a); self.tick(2u8); }
+            0xBAu8 => { self.x = self.sp; self.set_nz(self.x); self.tick(2u8); }
+            0x9Au8 => { self.sp = self.x; self.tick(2u8); }
+
+            // --- Stack ---
+            0x48u8 => { self.push(mmu, self.a); self.tick(3u8); }
+            0x08u8 => { self.push(mmu, self.p | FLAG_B | FLAG_U); self.tick(3u8); }
+            0x68u8 => { let v: u8 = self.pull(mmu); self.a = v; self.set_nz(v); self.tick(4u8); }
+            0x28u8 => { let v: u8 = self.pull(mmu); self.p = (v & !FLAG_B) | FLAG_U; self.tick(4u8); }
+
+            // --- Logical (AND, EOR, ORA, BIT) ---
+            0x29u8 => { let v: u8 = self.fetch_u8(mmu); self.a = self.a & v; self.set_nz(self.a); self.tick(2u8); }
+            0x25u8 => { let a: u16 = self.addr_zp(mmu); self.a = self.a & mmu.read_u8(a); self.set_nz(self.a); self.tick(3u8); }
+            0x35u8 => { let a: u16 = self.addr_zpx(mmu); self.a = self.a & mmu.read_u8(a); self.set_nz(self.a); self.tick(4u8); }
+            0x2Du8 => { let a: u16 = self.addr_abs(mmu); self.a = self.a & mmu.read_u8(a); self.set_nz(self.a); self.tick(4u8); }
+            0x3Du8 => { let a: u16 = self.addr_absx(mmu, true); self.a = self.a & mmu.read_u8(a); self.set_nz(self.a); self.tick(4u8); }
+            0x39u8 => { let a: u16 = self.addr_absy(mmu, true); self.a = self.a & mmu.read_u8(a); self.set_nz(self.a); self.tick(4u8); }
+            0x21u8 => { let a: u16 = self.addr_indx(mmu); self.a = self.a & mmu.read_u8(a); self.set_nz(self.a); self.tick(6u8); }
+            0x31u8 => { let a: u16 = self.addr_indy(mmu, true); self.a = self.a & mmu.read_u8(a); self.set_nz(self.a); self.tick(5u8); }
+
+            0x49u8 => { let v: u8 = self.fetch_u8(mmu); self.a = self.a ^ v; self.set_nz(self.a); self.tick(2u8); }
+            0x45u8 => { let a: u16 = self.addr_zp(mmu); self.a = self.a ^ mmu.read_u8(a); self.set_nz(self.a); self.tick(3u8); }
+            0x55u8 => { let a: u16 = self.addr_zpx(mmu); self.a = self.a ^ mmu.read_u8(a); self.set_nz(self.a); self.tick(4u8); }
+            0x4Du8 => { let a: u16 = self.addr_abs(mmu); self.a = self.a ^ mmu.read_u8(a); self.set_nz(self.a); self.tick(4u8); }
+            0x5Du8 => { let a: u16 = self.addr_absx(mmu, true); self.a = self.a ^ mmu.read_u8(a); self.set_nz(self.a); self.tick(4u8); }
+            0x59u8 => { let a: u16 = self.addr_absy(mmu, true); self.a = self.a ^ mmu.read_u8(a); self.set_nz(self.a); self.tick(4u8); }
+            0x41u8 => { let a: u16 = self.addr_indx(mmu); self.a = self.a ^ mmu.read_u8(a); self.set_nz(self.a); self.tick(6u8); }
+            0x51u8 => { let a: u16 = self.addr_indy(mmu, true); self.a = self.a ^ mmu.read_u8(a); self.set_nz(self.a); self.tick(5u8); }
+
+            0x09u8 => { let v: u8 = self.fetch_u8(mmu); self.a = self.a | v; self.set_nz(self.a); self.tick(2u8); }
+            0x05u8 => { let a: u16 = self.addr_zp(mmu); self.a = self.a | mmu.read_u8(a); self.set_nz(self.a); self.tick(3u8); }
+            0x15u8 => { let a: u16 = self.addr_zpx(mmu); self.a = self.a | mmu.read_u8(a); self.set_nz(self.a); self.tick(4u8); }
+            0x0Du8 => { let a: u16 = self.addr_abs(mmu); self.a = self.a | mmu.read_u8(a); self.set_nz(self.a); self.tick(4u8); }
+            0x1Du8 => { let a: u16 = self.addr_absx(mmu, true); self.a = self.a | mmu.read_u8(a); self.set_nz(self.a); self.tick(4u8); }
+            0x19u8 => { let a: u16 = self.addr_absy(mmu, true); self.a = self.a | mmu.read_u8(a); self.set_nz(self.a); self.tick(4u8); }
+            0x01u8 => { let a: u16 = self.addr_indx(mmu); self.a = self.a | mmu.read_u8(a); self.set_nz(self.a); self.tick(6u8); }
+            0x11u8 => { let a: u16 = self.addr_indy(mmu, true); self.a = self.a | mmu.read_u8(a); self.set_nz(self.a); self.tick(5u8); }
+
+            0x24u8 => {
+                let a: u16 = self.addr_zp(mmu);
+                let v: u8 = mmu.read_u8(a);
+                self.set_flag(FLAG_Z, (self.a & v) == 0u8);
+                self.set_flag(FLAG_N, (v & 0x80u8) != 0u8);
+                self.set_flag(FLAG_V, (v & 0x40u8) != 0u8);
+                self.tick(3u8);
+            }
+            0x2Cu8 => {
+                let a: u16 = self.addr_abs(mmu);
+                let v: u8 = mmu.read_u8(a);
+                self.set_flag(FLAG_Z, (self.a & v) == 0u8);
+                self.set_flag(FLAG_N, (v & 0x80u8) != 0u8);
+                self.set_flag(FLAG_V, (v & 0x40u8) != 0u8);
+                self.tick(4u8);
+            }
+
+            // --- Arithmetic (ADC, SBC, CMP, CPX, CPY) ---
+            0x69u8 => { let v: u8 = self.fetch_u8(mmu); self.do_adc(v); self.tick(2u8); }
+            0x65u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.do_adc(v); self.tick(3u8); }
+            0x75u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a); self.do_adc(v); self.tick(4u8); }
+            0x6Du8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.do_adc(v); self.tick(4u8); }
+            0x7Du8 => { let a: u16 = self.addr_absx(mmu, true); let v: u8 = mmu.read_u8(a); self.do_adc(v); self.tick(4u8); }
+            0x79u8 => { let a: u16 = self.addr_absy(mmu, true); let v: u8 = mmu.read_u8(a); self.do_adc(v); self.tick(4u8); }
+            0x61u8 => { let a: u16 = self.addr_indx(mmu); let v: u8 = mmu.read_u8(a); self.do_adc(v); self.tick(6u8); }
+            0x71u8 => { let a: u16 = self.addr_indy(mmu, true); let v: u8 = mmu.read_u8(a); self.do_adc(v); self.tick(5u8); }
+
+            0xE9u8 => { let v: u8 = self.fetch_u8(mmu); self.do_sbc(v); self.tick(2u8); }
+            0xE5u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.do_sbc(v); self.tick(3u8); }
+            0xF5u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a); self.do_sbc(v); self.tick(4u8); }
+            0xEDu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.do_sbc(v); self.tick(4u8); }
+            0xFDu8 => { let a: u16 = self.addr_absx(mmu, true); let v: u8 = mmu.read_u8(a); self.do_sbc(v); self.tick(4u8); }
+            0xF9u8 => { let a: u16 = self.addr_absy(mmu, true); let v: u8 = mmu.read_u8(a); self.do_sbc(v); self.tick(4u8); }
+            0xE1u8 => { let a: u16 = self.addr_indx(mmu); let v: u8 = mmu.read_u8(a); self.do_sbc(v); self.tick(6u8); }
+            0xF1u8 => { let a: u16 = self.addr_indy(mmu, true); let v: u8 = mmu.read_u8(a); self.do_sbc(v); self.tick(5u8); }
+
+            0xC9u8 => { let v: u8 = self.fetch_u8(mmu); self.do_cmp(self.a, v); self.tick(2u8); }
+            0xC5u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.do_cmp(self.a, v); self.tick(3u8); }
+            0xD5u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a); self.do_cmp(self.a, v); self.tick(4u8); }
+            0xCDu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.do_cmp(self.a, v); self.tick(4u8); }
+            0xDDu8 => { let a: u16 = self.addr_absx(mmu, true); let v: u8 = mmu.read_u8(a); self.do_cmp(self.a, v); self.tick(4u8); }
+            0xD9u8 => { let a: u16 = self.addr_absy(mmu, true); let v: u8 = mmu.read_u8(a); self.do_cmp(self.a, v); self.tick(4u8); }
+            0xC1u8 => { let a: u16 = self.addr_indx(mmu); let v: u8 = mmu.read_u8(a); self.do_cmp(self.a, v); self.tick(6u8); }
+            0xD1u8 => { let a: u16 = self.addr_indy(mmu, true); let v: u8 = mmu.read_u8(a); self.do_cmp(self.a, v); self.tick(5u8); }
+
+            0xE0u8 => { let v: u8 = self.fetch_u8(mmu); self.do_cmp(self.x, v); self.tick(2u8); }
+            0xE4u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.do_cmp(self.x, v); self.tick(3u8); }
+            0xECu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.do_cmp(self.x, v); self.tick(4u8); }
+
+            0xC0u8 => { let v: u8 = self.fetch_u8(mmu); self.do_cmp(self.y, v); self.tick(2u8); }
+            0xC4u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.do_cmp(self.y, v); self.tick(3u8); }
+            0xCCu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.do_cmp(self.y, v); self.tick(4u8); }
+
+            // --- Inc / Dec ---
+            0xE6u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a) +% 1u8; mmu.write_u8(a, v); self.set_nz(v); self.tick(5u8); }
+            0xF6u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a) +% 1u8; mmu.write_u8(a, v); self.set_nz(v); self.tick(6u8); }
+            0xEEu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a) +% 1u8; mmu.write_u8(a, v); self.set_nz(v); self.tick(6u8); }
+            0xFEu8 => { let a: u16 = self.addr_absx(mmu, false); let v: u8 = mmu.read_u8(a) +% 1u8; mmu.write_u8(a, v); self.set_nz(v); self.tick(7u8); }
+
+            0xC6u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a) -% 1u8; mmu.write_u8(a, v); self.set_nz(v); self.tick(5u8); }
+            0xD6u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a) -% 1u8; mmu.write_u8(a, v); self.set_nz(v); self.tick(6u8); }
+            0xCEu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a) -% 1u8; mmu.write_u8(a, v); self.set_nz(v); self.tick(6u8); }
+            0xDEu8 => { let a: u16 = self.addr_absx(mmu, false); let v: u8 = mmu.read_u8(a) -% 1u8; mmu.write_u8(a, v); self.set_nz(v); self.tick(7u8); }
+
+            0xE8u8 => { self.x = self.x +% 1u8; self.set_nz(self.x); self.tick(2u8); }
+            0xC8u8 => { self.y = self.y +% 1u8; self.set_nz(self.y); self.tick(2u8); }
+            0xCAu8 => { self.x = self.x -% 1u8; self.set_nz(self.x); self.tick(2u8); }
+            0x88u8 => { self.y = self.y -% 1u8; self.set_nz(self.y); self.tick(2u8); }
+
+            // --- Shifts / Rotates ---
+            0x0Au8 => { self.set_flag(FLAG_C, (self.a & 0x80u8) != 0u8); self.a = self.a << 1u8; self.set_nz(self.a); self.tick(2u8); }
+            0x06u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.set_flag(FLAG_C, (v & 0x80u8) != 0u8); let r: u8 = v << 1u8; mmu.write_u8(a, r); self.set_nz(r); self.tick(5u8); }
+            0x16u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a); self.set_flag(FLAG_C, (v & 0x80u8) != 0u8); let r: u8 = v << 1u8; mmu.write_u8(a, r); self.set_nz(r); self.tick(6u8); }
+            0x0Eu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.set_flag(FLAG_C, (v & 0x80u8) != 0u8); let r: u8 = v << 1u8; mmu.write_u8(a, r); self.set_nz(r); self.tick(6u8); }
+            0x1Eu8 => { let a: u16 = self.addr_absx(mmu, false); let v: u8 = mmu.read_u8(a); self.set_flag(FLAG_C, (v & 0x80u8) != 0u8); let r: u8 = v << 1u8; mmu.write_u8(a, r); self.set_nz(r); self.tick(7u8); }
+
+            0x4Au8 => { self.set_flag(FLAG_C, (self.a & 0x01u8) != 0u8); self.a = self.a >> 1u8; self.set_nz(self.a); self.tick(2u8); }
+            0x46u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.set_flag(FLAG_C, (v & 0x01u8) != 0u8); let r: u8 = v >> 1u8; mmu.write_u8(a, r); self.set_nz(r); self.tick(5u8); }
+            0x56u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a); self.set_flag(FLAG_C, (v & 0x01u8) != 0u8); let r: u8 = v >> 1u8; mmu.write_u8(a, r); self.set_nz(r); self.tick(6u8); }
+            0x4Eu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.set_flag(FLAG_C, (v & 0x01u8) != 0u8); let r: u8 = v >> 1u8; mmu.write_u8(a, r); self.set_nz(r); self.tick(6u8); }
+            0x5Eu8 => { let a: u16 = self.addr_absx(mmu, false); let v: u8 = mmu.read_u8(a); self.set_flag(FLAG_C, (v & 0x01u8) != 0u8); let r: u8 = v >> 1u8; mmu.write_u8(a, r); self.set_nz(r); self.tick(7u8); }
+
+            0x2Au8 => { let old_c: u8 = self.p & FLAG_C; self.set_flag(FLAG_C, (self.a & 0x80u8) != 0u8); self.a = (self.a << 1u8) | old_c; self.set_nz(self.a); self.tick(2u8); }
+            0x26u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); let old_c: u8 = self.p & FLAG_C; self.set_flag(FLAG_C, (v & 0x80u8) != 0u8); let r: u8 = (v << 1u8) | old_c; mmu.write_u8(a, r); self.set_nz(r); self.tick(5u8); }
+            0x36u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a); let old_c: u8 = self.p & FLAG_C; self.set_flag(FLAG_C, (v & 0x80u8) != 0u8); let r: u8 = (v << 1u8) | old_c; mmu.write_u8(a, r); self.set_nz(r); self.tick(6u8); }
+            0x2Eu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); let old_c: u8 = self.p & FLAG_C; self.set_flag(FLAG_C, (v & 0x80u8) != 0u8); let r: u8 = (v << 1u8) | old_c; mmu.write_u8(a, r); self.set_nz(r); self.tick(6u8); }
+            0x3Eu8 => { let a: u16 = self.addr_absx(mmu, false); let v: u8 = mmu.read_u8(a); let old_c: u8 = self.p & FLAG_C; self.set_flag(FLAG_C, (v & 0x80u8) != 0u8); let r: u8 = (v << 1u8) | old_c; mmu.write_u8(a, r); self.set_nz(r); self.tick(7u8); }
+
+            0x6Au8 => { let old_c: u8 = if (self.p & FLAG_C) != 0u8 { 0x80u8 } else { 0u8 }; self.set_flag(FLAG_C, (self.a & 0x01u8) != 0u8); self.a = (self.a >> 1u8) | old_c; self.set_nz(self.a); self.tick(2u8); }
+            0x66u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); let old_c: u8 = if (self.p & FLAG_C) != 0u8 { 0x80u8 } else { 0u8 }; self.set_flag(FLAG_C, (v & 0x01u8) != 0u8); let r: u8 = (v >> 1u8) | old_c; mmu.write_u8(a, r); self.set_nz(r); self.tick(5u8); }
+            0x76u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a); let old_c: u8 = if (self.p & FLAG_C) != 0u8 { 0x80u8 } else { 0u8 }; self.set_flag(FLAG_C, (v & 0x01u8) != 0u8); let r: u8 = (v >> 1u8) | old_c; mmu.write_u8(a, r); self.set_nz(r); self.tick(6u8); }
+            0x6Eu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); let old_c: u8 = if (self.p & FLAG_C) != 0u8 { 0x80u8 } else { 0u8 }; self.set_flag(FLAG_C, (v & 0x01u8) != 0u8); let r: u8 = (v >> 1u8) | old_c; mmu.write_u8(a, r); self.set_nz(r); self.tick(6u8); }
+            0x7Eu8 => { let a: u16 = self.addr_absx(mmu, false); let v: u8 = mmu.read_u8(a); let old_c: u8 = if (self.p & FLAG_C) != 0u8 { 0x80u8 } else { 0u8 }; self.set_flag(FLAG_C, (v & 0x01u8) != 0u8); let r: u8 = (v >> 1u8) | old_c; mmu.write_u8(a, r); self.set_nz(r); self.tick(7u8); }
+
+            // --- Jumps / Calls ---
+            0x4Cu8 => { self.pc = self.fetch_u16(mmu); self.tick(3u8); }
+            0x6Cu8 => {
+                // NMOS 6502 JMP ($xxFF) page-wrap bug
+                let ptr: u16 = self.fetch_u16(mmu);
+                let lo: u16 = mmu.read_u8(ptr) as u16;
+                let hi_addr: u16 = (ptr & 0xFF00u16) | (((ptr as u8) +% 1u8) as u16);
+                let hi: u16 = mmu.read_u8(hi_addr) as u16;
+                self.pc = lo | (hi << 8u16);
+                self.tick(5u8);
+            }
+            0x20u8 => {
+                let dst: u16 = self.fetch_u16(mmu);
+                let ret: u16 = self.pc -% 1u16;
+                self.push(mmu, (ret >> 8u16) as u8);
+                self.push(mmu, (ret & 0x00FFu16) as u8);
+                self.pc = dst;
+                self.tick(6u8);
+            }
+            0x60u8 => {
+                let lo: u16 = self.pull(mmu) as u16;
+                let hi: u16 = self.pull(mmu) as u16;
+                self.pc = (lo | (hi << 8u16)) +% 1u16;
+                self.tick(6u8);
+            }
+            0x40u8 => {
+                let st: u8 = self.pull(mmu);
+                self.p = (st & !FLAG_B) | FLAG_U;
+                let lo: u16 = self.pull(mmu) as u16;
+                let hi: u16 = self.pull(mmu) as u16;
+                self.pc = lo | (hi << 8u16);
+                self.tick(6u8);
+            }
+
+            // --- Branches ---
+            0x90u8 => { self.do_branch(mmu, (self.p & FLAG_C) == 0u8); self.tick(2u8); }
+            0xB0u8 => { self.do_branch(mmu, (self.p & FLAG_C) != 0u8); self.tick(2u8); }
+            0xF0u8 => { self.do_branch(mmu, (self.p & FLAG_Z) != 0u8); self.tick(2u8); }
+            0x30u8 => { self.do_branch(mmu, (self.p & FLAG_N) != 0u8); self.tick(2u8); }
+            0xD0u8 => { self.do_branch(mmu, (self.p & FLAG_Z) == 0u8); self.tick(2u8); }
+            0x10u8 => { self.do_branch(mmu, (self.p & FLAG_N) == 0u8); self.tick(2u8); }
+            0x50u8 => { self.do_branch(mmu, (self.p & FLAG_V) == 0u8); self.tick(2u8); }
+            0x70u8 => { self.do_branch(mmu, (self.p & FLAG_V) != 0u8); self.tick(2u8); }
+
+            // --- Flags ---
+            0x18u8 => { self.p = self.p & !FLAG_C; self.tick(2u8); }
+            0xD8u8 => { self.p = self.p & !FLAG_D; self.tick(2u8); }
+            0x58u8 => { self.p = self.p & !FLAG_I; self.tick(2u8); }
+            0xB8u8 => { self.p = self.p & !FLAG_V; self.tick(2u8); }
+            0x38u8 => { self.p = self.p | FLAG_C; self.tick(2u8); }
+            0xF8u8 => { self.p = self.p | FLAG_D; self.tick(2u8); }
+            0x78u8 => { self.p = self.p | FLAG_I; self.tick(2u8); }
+
+            // --- System ---
+            0x00u8 => {
+                // BRK
+                self.pc = self.pc +% 1u16;
+                self.push(mmu, (self.pc >> 8u16) as u8);
+                self.push(mmu, (self.pc & 0x00FFu16) as u8);
+                self.push(mmu, self.p | FLAG_B | FLAG_U);
+                self.p = self.p | FLAG_I;
+                let lo: u16 = mmu.read_u8(0xFFFEu16) as u16;
+                let hi: u16 = mmu.read_u8(0xFFFFu16) as u16;
+                self.pc = lo | (hi << 8u16);
+                self.tick(7u8);
+            }
+            0xEAu8 => { self.tick(2u8); }
+
+            _ => {
+                // Unofficial opcodes: 2-cycle NOP fallback for now
+                self.tick(2u8);
+            }
+        }
+    }
+
+    pub fn run_slice(&mut self, mmu: &mut Mmu, budget: i16) -> u16 {
+        let start: u32 = self.total_cycles;
+        self.cycles_left = budget;
+        while self.cycles_left > 0i16 {
+            self.step(mmu);
+        }
+        (self.total_cycles -% start) as u16
+    }
+}
+
+static mut CPU_TEST_MMU: Mmu;
+
+#[test]
+fn cpu6502_bcd_stack_branch_and_jmp_wrap() {
+    CPU_TEST_MMU.reset();
+    let mut cpu: Cpu6502 = Cpu6502::new();
+
+    // Test 1: BCD ADC ($15 + $27 = $42) & SBC ($50 - $01 = $49)
+    // $0200: SED; CLC; LDA #$15; ADC #$27; STA $10; SEC; LDA #$50; SBC #$01; STA $11; CLD
+    let prog: [u8; 16] = [
+        0xF8u8,             // SED (2)
+        0x18u8,             // CLC (2)
+        0xA9u8, 0x15u8,     // LDA #$15 (2)
+        0x69u8, 0x27u8,     // ADC #$27 (2)
+        0x85u8, 0x10u8,     // STA $10 (3)
+        0x38u8,             // SEC (2)
+        0xA9u8, 0x50u8,     // LDA #$50 (2)
+        0xE9u8, 0x01u8,     // SBC #$01 (2)
+        0x85u8, 0x11u8,     // STA $11 (3)
+        0xD8u8,             // CLD (2)
+    ];
+    let mut i: u16 = 0u16;
+    while i < 16u16 {
+        CPU_TEST_MMU.write_u8(0x0200u16 +% i, prog[i]);
+        i = i +% 1u16;
+    }
+    cpu.pc = 0x0200u16;
+    let cyc: u16 = cpu.run_slice(&mut CPU_TEST_MMU, 22i16);
+    assert!(cyc == 22u16);
+    assert!(CPU_TEST_MMU.read_u8(0x0010u16) == 0x42u8);
+    assert!(CPU_TEST_MMU.read_u8(0x0011u16) == 0x49u8);
+
+    // Test 2: NMOS JMP ($03FF) page-wrap bug -> reads lo from $03FF, hi from $0300
+    CPU_TEST_MMU.write_u8(0x03FFu16, 0x34u8);
+    CPU_TEST_MMU.write_u8(0x0300u16, 0x12u8);
+    CPU_TEST_MMU.write_u8(0x0400u16, 0x99u8); // must NOT be read
+    CPU_TEST_MMU.write_u8(0x0220u16, 0x6Cu8); // JMP ($03FF)
+    CPU_TEST_MMU.write_u8(0x0221u16, 0xFFu8);
+    CPU_TEST_MMU.write_u8(0x0222u16, 0x03u8);
+    cpu.pc = 0x0220u16;
+    cpu.step(&mut CPU_TEST_MMU);
+    assert!(cpu.pc == 0x1234u16);
+
+    // Test 3: JSR / RTS & loop with BNE
+    // $0500: LDX #$03; JSR $0510; NOP
+    // $0510: DEX; BNE $0510; RTS
+    CPU_TEST_MMU.write_u8(0x0500u16, 0xA2u8);
+    CPU_TEST_MMU.write_u8(0x0501u16, 0x03u8);
+    CPU_TEST_MMU.write_u8(0x0502u16, 0x20u8);
+    CPU_TEST_MMU.write_u8(0x0503u16, 0x10u8);
+    CPU_TEST_MMU.write_u8(0x0504u16, 0x05u8);
+    CPU_TEST_MMU.write_u8(0x0505u16, 0xEAu8);
+
+    CPU_TEST_MMU.write_u8(0x0510u16, 0xCAu8); // DEX (2)
+    CPU_TEST_MMU.write_u8(0x0511u16, 0xD0u8); // BNE -3 (3 taken x2, 2 not taken)
+    CPU_TEST_MMU.write_u8(0x0512u16, 0xFDu8);
+    CPU_TEST_MMU.write_u8(0x0513u16, 0x60u8); // RTS (6)
+
+    cpu.pc = 0x0500u16;
+    // LDX(2) + JSR(6) + [DEX(2)+BNE(3)]*2 + DEX(2)+BNE(2) + RTS(6) + NOP(2) = 30 cycles
+    let cyc2: u16 = cpu.run_slice(&mut CPU_TEST_MMU, 30i16);
+    assert!(cyc2 == 30u16);
+    assert!(cpu.x == 0u8);
+    assert!(cpu.pc == 0x0506u16);
+}

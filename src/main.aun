@@ -1,0 +1,47 @@
+// RinGoTo — X68000 Apple II / IIe Emulator entry point.
+
+target x68000 : m68k {
+    space Rom @ 0x000000..0x03FFFF;
+    space Ram @ 0x040000..0x1FEFFF;
+    stack Ssp @ 0x1FF000..0x1FFFFE;
+}
+
+mod cpu6502;
+mod disk2;
+mod mmu;
+mod timing;
+mod video_dirty;
+
+use cpu6502::Cpu6502;
+use disk2::Disk2Ctrl;
+use mmu::Mmu;
+use timing::{SyncCtrl, SyncMode, TimeKeeper};
+
+static mut CPU: Cpu6502 = Cpu6502 {
+    pc: 0u16,
+    a: 0u8,
+    x: 0u8,
+    y: 0u8,
+    sp: 0xFDu8,
+    p: 0x24u8,
+    cycles_left: 0i16,
+    total_cycles: 0u32,
+};
+
+static mut SYNC_CTRL: SyncCtrl = SyncCtrl::Sync;
+static mut MMU: Mmu;
+
+pub fn main() {
+    MMU.reset();
+    let mut disk: Disk2Ctrl = Disk2Ctrl::new();
+    let mut tk: TimeKeeper = TimeKeeper::new_31khz(512i16);
+
+    CPU.reset(&mut MMU);
+    let mode: SyncMode = tk.on_host_vsync(&mut SYNC_CTRL);
+    let budget: i16 = tk.next_slice_budget(mode);
+    if budget > 0i16 {
+        let used: u16 = CPU.run_slice(&mut MMU, budget);
+        tk.consume(used);
+        disk.normalize_rotation(tk.total_cycles);
+    }
+}

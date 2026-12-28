@@ -1,0 +1,77 @@
+// Sharp X68000 IOCS call wrappers (TRAP #15).
+// Designed as a standalone, board-neutral library module on top of Aun's m68k `asm!`.
+
+// _B_KEYSNS ($01): check keyboard buffer (0 if empty).
+pub fn b_keysns() -> u32 {
+    let mut ret: u32 = 0u32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x01u32,
+            out("d0") ret,
+            clobbers(a0)
+        );
+    }
+    ret
+}
+
+// _BITSNS ($04): read key matrix group `group` (0..14).
+pub fn bitsns(group: u8) -> u8 {
+    let g: u32 = group as u32;
+    let mut ret: u32 = 0u32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x04u32,
+            in("d1") g,
+            out("d0") ret,
+            clobbers(a0, d1)
+        );
+    }
+    (ret & 0xFFu32) as u8
+}
+
+// _CRTMOD ($10): set/get CRT screen mode (-1 to query current mode).
+pub fn crtmod(mode: i32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x10i32,
+            in("d1") mode,
+            out("d0") ret,
+            clobbers(a0, d1)
+        );
+    }
+    ret
+}
+
+// _JOYGET ($3B): read joystick port `port` (0 or 1).
+pub fn joyget(port: u8) -> u8 {
+    let p: u32 = port as u32;
+    let mut ret: u32 = 0u32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x3Bu32,
+            in("d1") p,
+            out("d0") ret,
+            clobbers(a0, d1)
+        );
+    }
+    (ret & 0xFFu32) as u8
+}
+
+// _ONTIME ($7F): get elapsed time since midnight in 1/100 sec ticks (D0).
+pub fn ontime() -> u32 {
+    let mut ret: u32 = 0u32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x7Fu32,
+            out("d0") ret,
+            clobbers(a0, d1)
+        );
+    }
+    ret
+}
