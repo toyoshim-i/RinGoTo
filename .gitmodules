@@ -7,3 +7,6 @@
 [submodule "third_party/65x02"]
 	path = third_party/65x02
 	url = https://github.com/SingleStepTests/65x02.git
+[submodule "third_party/msx68k"]
+	path = third_party/msx68k
+	url = https://github.com/toyoshim-i/msx68k.git
