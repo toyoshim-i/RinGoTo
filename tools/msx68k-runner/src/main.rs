@@ -305,7 +305,7 @@ fn main() {
         for r in 0..rounds {
             vm.run_steps(20_000_000);
             let bss_base = vm.cpu_state.a[5].wrapping_sub(32768);
-            let data_base = bss_base.wrapping_sub(42); // CPU(16B) + SLOT6_DISK2(26B)
+            let data_base = bss_base.wrapping_sub(56); // CPU(16B) + SLOT6_DISK2(40B)
             let rd_u32 = |vm: &mut X68kVm, a: u32| -> u32 {
                 let b0 = vm.bus.read_u8(a, true).unwrap_or(0) as u32;
                 let b1 = vm.bus.read_u8(a + 1, true).unwrap_or(0) as u32;
@@ -392,7 +392,7 @@ fn main() {
         // Locate CPU struct at __aun_data_base = (__aun_bss_base - 16), where a5 = __aun_bss_base + 32768
         // Cpu6502 layout (16B even-aligned): total_cycles(0..4), pc(4..6), cycles_left(6..8), a..p(8..13)
         let bss_base = vm.cpu_state.a[5].wrapping_sub(32768);
-        let cpu_base = bss_base.wrapping_sub(16);
+        let cpu_base = bss_base.wrapping_sub(56);
         let read_apple_cyc = |vm: &mut X68kVm| -> u32 {
             let b0 = vm.bus.read_u8(cpu_base, true).unwrap_or(0) as u32;
             let b1 = vm.bus.read_u8(cpu_base + 1, true).unwrap_or(0) as u32;
