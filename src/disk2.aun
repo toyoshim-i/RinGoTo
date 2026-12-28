@@ -16,13 +16,12 @@ pub const TRACK_UNLOADED: u8 = 0xFFu8;
 static mut DISK1_TRACK: [u8; 6656];
 static mut DISK2_TRACK: [u8; 6656];
 
-// Shared 4KB raw track I/O staging buffer + 6-and-2 sector scratch buffers.
-// TODO(toyoshim-i/aun#1005): Keep module-level statics until m68k folded FieldAddr val_addr panic is fixed.
+// Shared 4KB raw track I/O staging buffer + 6-and-2 sector scratch buffers (kept static to bound stack usage).
 static mut TRACK_IO_BUF: [u8; 4096];
 static mut SEC_TMP: [u8; 256];
 static mut NIB_TMP: [u8; 343];
 
-// TODO(toyoshim-i/aun#1005): Move back to a field inside Mmu once m68k folded FieldAddr val_addr panic is fixed.
+// Slot 6 Disk II controller state.
 static mut SLOT6_DISK2: Disk2Ctrl = Disk2Ctrl {
     base_cycle: 0u32,
     last_read_nibble_tick: 0u32,
@@ -233,8 +232,7 @@ pub fn encode_sector_6and2(sector: &[u8; 256], out: &mut [u8; 343]) {
     }
 
     let mut prev: u8 = 0u8;
-    // TODO(toyoshim-i/aun#1006): Can use u16 index once m68k IVSR 32-bit pointer truncation (move.w) is fixed.
-    let mut out_idx: u32 = 0u32;
+    let mut out_idx: u16 = 0u16;
     // 86 aux bytes in forward order (0..85): DISK2.ROM loads them into $0355..$0300
     // and consumes from $0355 down to $0300 during post-nibblization.
     let mut a: u16 = 0u16;
@@ -242,7 +240,7 @@ pub fn encode_sector_6and2(sector: &[u8; 256], out: &mut [u8; 343]) {
         let v: u8 = aux[a] & 0x3Fu8;
         out[out_idx] = WRITE_TABLE_6AND2[(v ^ prev) as u16];
         prev = v;
-        out_idx = out_idx +% 1u32;
+        out_idx = out_idx +% 1u16;
         a = a +% 1u16;
     }
     // 256 primary 6-bit values (0..255)
@@ -251,11 +249,11 @@ pub fn encode_sector_6and2(sector: &[u8; 256], out: &mut [u8; 343]) {
         let v: u8 = sector[p] >> 2u8;
         out[out_idx] = WRITE_TABLE_6AND2[(v ^ prev) as u16];
         prev = v;
-        out_idx = out_idx +% 1u32;
+        out_idx = out_idx +% 1u16;
         p = p +% 1u16;
     }
     // Checksum nibble
-    out[342u32] = WRITE_TABLE_6AND2[prev as u16];
+    out[342u16] = WRITE_TABLE_6AND2[prev as u16];
 }
 
 // Decode 343 disk nibbles back into a 256-byte sector (division-free). Returns true if checksum matches.
