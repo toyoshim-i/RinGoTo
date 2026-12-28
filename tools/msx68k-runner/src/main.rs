@@ -263,6 +263,85 @@ fn main() {
         return;
     }
 
+    if args.get(1).map(String::as_str) == Some("--boot-prodos") {
+        let msx68k_dir = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("."));
+        let share_dir = PathBuf::from(args.get(3).map(String::as_str).unwrap_or("build"));
+        let out_ppm = PathBuf::from(args.get(4).map(String::as_str).unwrap_or("build/prodos_screen.ppm"));
+        let rounds: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(15);
+
+        let ipl = std::fs::read(msx68k_dir.join("roms/IPLROM.DAT")).expect("read IPLROM.DAT");
+        let cgrom = std::fs::read(msx68k_dir.join("roms/CGROM.DAT")).expect("read CGROM.DAT");
+        let human = std::fs::read(msx68k_dir.join("disks/HUMAN302.XDF")).expect("read HUMAN302.XDF");
+
+        let mut vm = X68kVm::new(
+            VmConfig::app_vm()
+                .with_speed_mode(CpuSpeedMode::Burst)
+                .with_ram_mb(4),
+        );
+        vm.bus.load_ipl_rom(&ipl);
+        vm.bus.load_cgrom(&cgrom);
+        assert!(vm.bus.insert_floppy(0, human, false));
+        vm.bus.install_host_remote_drives(vec![share_dir]);
+        vm.reset().unwrap();
+
+        vm.run_steps(18_000_000);
+        type_text(&mut vm, "C:\r", 400_000);
+        vm.run_steps(2_000_000);
+        type_text(&mut vm, "RINGOTO\r", 400_000);
+
+        for r in 0..rounds {
+            vm.run_steps(20_000_000);
+            let bss_base = vm.cpu_state.a[5].wrapping_sub(32768);
+            let data_base = bss_base.wrapping_sub(36); // CPU(16B) + SLOT6_DISK2(20B)
+            let rd_u32 = |vm: &mut X68kVm, a: u32| -> u32 {
+                let b0 = vm.bus.read_u8(a, true).unwrap_or(0) as u32;
+                let b1 = vm.bus.read_u8(a + 1, true).unwrap_or(0) as u32;
+                let b2 = vm.bus.read_u8(a + 2, true).unwrap_or(0) as u32;
+                let b3 = vm.bus.read_u8(a + 3, true).unwrap_or(0) as u32;
+                (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+            };
+            let rd_u16 = |vm: &mut X68kVm, a: u32| -> u16 {
+                let b0 = vm.bus.read_u8(a, true).unwrap_or(0) as u16;
+                let b1 = vm.bus.read_u8(a + 1, true).unwrap_or(0) as u16;
+                (b0 << 8) | b1
+            };
+            let a_cyc = rd_u32(&mut vm, data_base);
+            let a_pc = rd_u16(&mut vm, data_base + 4);
+            let d2_htrk = vm.bus.read_u8(data_base + 16 + 10, true).unwrap_or(0);
+            let d2_mot = vm.bus.read_u8(data_base + 16 + 12, true).unwrap_or(0);
+            let d2_ins = vm.bus.read_u8(data_base + 16 + 17, true).unwrap_or(0);
+            let d2_lat = vm.bus.read_u8(data_base + 16 + 19, true).unwrap_or(0);
+            let px = dump_gvram_page2_ppm(&mut vm, &out_ppm);
+            eprintln!(
+                "[prodos] round {:2}/{}: 6502_PC=${:04X} cyc={} htrk={} mot={} ins={} latch=${:02X} Page2_px={}",
+                r + 1,
+                rounds,
+                a_pc,
+                a_cyc,
+                d2_htrk,
+                d2_mot,
+                d2_ins,
+                d2_lat,
+                px
+            );
+        }
+        // Dump Apple II MAIN_RAM ($0800..$081F, $0900..$091F, $003A..$003B Monitor PCL/PCH)
+        let bss_base = vm.cpu_state.a[5].wrapping_sub(32768);
+        let main_ram = bss_base.wrapping_add(0x0000_C9AE);
+        let pcl = vm.bus.read_u8(main_ram + 0x003A, true).unwrap_or(0);
+        let pch = vm.bus.read_u8(main_ram + 0x003B, true).unwrap_or(0);
+        eprintln!("[prodos] Monitor saved PC=${:02X}{:02X}", pch, pcl);
+        for &base in &[0x0800u32, 0x0900u32, 0x2000u32] {
+            let mut hex = String::new();
+            for i in 0..16u32 {
+                let v = vm.bus.read_u8(main_ram + base + i, true).unwrap_or(0);
+                hex.push_str(&format!("{v:02X} "));
+            }
+            eprintln!("[prodos] RAM ${base:04X}: {hex}");
+        }
+        return;
+    }
+
     if args.get(1).map(String::as_str) == Some("--bench") {
         let msx68k_dir = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("."));
         let share_dir = PathBuf::from(args.get(3).map(String::as_str).unwrap_or("build"));
