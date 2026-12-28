@@ -9,23 +9,29 @@ pub const DSK_IMAGE_BYTES: u32 = 143360u32;   // 35 * 16 * 256
 pub const CYCLES_PER_NIBBLE_SHIFT: u32 = 5u32; // 32 cycles per nibble
 pub const MAX_HALF_TRACK: u8 = 69u8;           // 35 tracks * 2 - 1
 
-// Drive 1 nibblized track buffer (35 tracks x 6656 bytes = 232,960 bytes in .bss).
+// Drive 1 & Drive 2 nibblized track buffers (35 tracks x 6656 bytes = 232,960 bytes each in .bss).
 static mut DISK1_NIBBLES: [u8; 232960];
+static mut DISK2_NIBBLES: [u8; 232960];
 
 // TODO(toyoshim-i/aun#1005): Move back to a field inside Mmu once m68k folded FieldAddr val_addr panic is fixed.
 static mut SLOT6_DISK2: Disk2Ctrl = Disk2Ctrl {
     base_cycle: 0u32,
     last_read_nibble_tick: 0u32,
     base_pos: 0u16,
-    half_track: 0u8,
+    half_track0: 0u8,
+    half_track1: 0u8,
     phase_mask: 0u8,
     motor_on: false,
     drive_sel: 0u8,
     q6: false,
     q7: false,
     has_read: false,
-    disk_inserted: false,
-    write_protect: true,
+    buf0: 0u8,
+    buf1: 1u8,
+    inserted0: false,
+    inserted1: false,
+    wp0: false,
+    wp1: false,
     latch: 0u8,
 };
 
@@ -33,8 +39,16 @@ pub fn slot6_reset() {
     SLOT6_DISK2 = Disk2Ctrl::new();
 }
 
-pub fn slot6_set_inserted(inserted: bool) {
-    SLOT6_DISK2.set_disk_inserted(inserted);
+pub fn slot6_set_inserted(drive: u8, inserted: bool) {
+    SLOT6_DISK2.set_disk_inserted(drive, inserted);
+}
+
+pub fn slot6_set_write_protect(drive: u8, wp: bool) {
+    SLOT6_DISK2.set_write_protect(drive, wp);
+}
+
+pub fn slot6_swap_drives() {
+    SLOT6_DISK2.swap_drives();
 }
 
 pub fn slot6_is_motor_on() -> bool {
@@ -47,6 +61,22 @@ pub fn slot6_read_io(reg: u8, now_cycle: u32) -> u8 {
 
 pub fn slot6_write_io(reg: u8, val: u8, now_cycle: u32) {
     SLOT6_DISK2.write_io(reg, val, now_cycle);
+}
+
+fn write_disk_buf(buf_id: u8, idx: u32, val: u8) {
+    if buf_id == 0u8 {
+        DISK1_NIBBLES[idx] = val;
+    } else {
+        DISK2_NIBBLES[idx] = val;
+    }
+}
+
+fn read_disk_buf(buf_id: u8, idx: u32) -> u8 {
+    if buf_id == 0u8 {
+        DISK1_NIBBLES[idx]
+    } else {
+        DISK2_NIBBLES[idx]
+    }
 }
 
 // 6-and-2 disk write translate table (64 valid Disk II nibbles)
@@ -170,10 +200,10 @@ pub fn decode_sector_6and2(nibbles: &[u8; 343], out: &mut [u8; 256]) -> bool {
 static mut SEC_TMP: [u8; 256];
 static mut NIB_TMP: [u8; 343];
 
-// Nibblize a single 16-sector track (4096 bytes) into DISK1_NIBBLES[track * 6656..].
+// Nibblize a single 16-sector track (4096 bytes) into Drive 1 (buf_id=0) or Drive 2 (buf_id=1).
 // Each physical sector takes exactly 416 nibbles (48 sync + 14 addr + 5 sync + 349 data),
 // totaling 16 * 416 = 6656 nibbles per track.
-pub fn nibblize_track(track: u8, track_data: &[u8; 4096], is_po: bool) {
+pub fn nibblize_track(buf_id: u8, track: u8, track_data: &[u8; 4096], is_po: bool) {
     let mut dst: u32 = (track as u32) *% (NIBBLES_PER_TRACK as u32);
     let vol: u8 = 254u8;
 
@@ -182,32 +212,32 @@ pub fn nibblize_track(track: u8, track_data: &[u8; 4096], is_po: bool) {
         // Gap 1: 48 self-sync 0xFF bytes
         let mut g: u16 = 0u16;
         while g < 48u16 {
-            DISK1_NIBBLES[dst] = 0xFFu8;
+            write_disk_buf(buf_id, dst, 0xFFu8);
             dst = dst +% 1u32;
             g = g +% 1u16;
         }
 
         // Address field (14 bytes): D5 AA 96 + 4-and-4 (vol, trk, sec, chk) + DE AA EB
         let chk: u8 = vol ^ track ^ phys;
-        DISK1_NIBBLES[dst] = 0xD5u8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = 0xAAu8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = 0x96u8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = (vol >> 1u8) | 0xAAu8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = vol | 0xAAu8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = (track >> 1u8) | 0xAAu8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = track | 0xAAu8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = (phys >> 1u8) | 0xAAu8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = phys | 0xAAu8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = (chk >> 1u8) | 0xAAu8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = chk | 0xAAu8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = 0xDEu8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = 0xAAu8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = 0xEBu8; dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, 0xD5u8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, 0xAAu8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, 0x96u8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, (vol >> 1u8) | 0xAAu8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, vol | 0xAAu8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, (track >> 1u8) | 0xAAu8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, track | 0xAAu8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, (phys >> 1u8) | 0xAAu8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, phys | 0xAAu8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, (chk >> 1u8) | 0xAAu8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, chk | 0xAAu8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, 0xDEu8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, 0xAAu8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, 0xEBu8); dst = dst +% 1u32;
 
         // Gap 2: 5 sync 0xFF bytes
         let mut g2: u16 = 0u16;
         while g2 < 5u16 {
-            DISK1_NIBBLES[dst] = 0xFFu8;
+            write_disk_buf(buf_id, dst, 0xFFu8);
             dst = dst +% 1u32;
             g2 = g2 +% 1u16;
         }
@@ -226,18 +256,18 @@ pub fn nibblize_track(track: u8, track_data: &[u8; 4096], is_po: bool) {
         }
         encode_sector_6and2(&SEC_TMP, &mut NIB_TMP);
 
-        DISK1_NIBBLES[dst] = 0xD5u8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = 0xAAu8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = 0xADu8; dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, 0xD5u8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, 0xAAu8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, 0xADu8); dst = dst +% 1u32;
         let mut n: u16 = 0u16;
         while n < 343u16 {
-            DISK1_NIBBLES[dst] = NIB_TMP[n];
+            write_disk_buf(buf_id, dst, NIB_TMP[n]);
             dst = dst +% 1u32;
             n = n +% 1u16;
         }
-        DISK1_NIBBLES[dst] = 0xDEu8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = 0xAAu8; dst = dst +% 1u32;
-        DISK1_NIBBLES[dst] = 0xEBu8; dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, 0xDEu8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, 0xAAu8); dst = dst +% 1u32;
+        write_disk_buf(buf_id, dst, 0xEBu8); dst = dst +% 1u32;
 
         phys = phys +% 1u8;
     }
@@ -254,15 +284,20 @@ pub struct Disk2Ctrl {
     base_cycle: u32,
     last_read_nibble_tick: u32,
     base_pos: u16,
-    half_track: u8,
+    half_track0: u8,
+    half_track1: u8,
     phase_mask: u8,
     motor_on: bool,
     drive_sel: u8,
     q6: bool,
     q7: bool,
     has_read: bool,
-    disk_inserted: bool,
-    write_protect: bool,
+    buf0: u8,
+    buf1: u8,
+    inserted0: bool,
+    inserted1: bool,
+    wp0: bool,
+    wp1: bool,
     latch: u8,
 }
 
@@ -272,26 +307,81 @@ impl Disk2Ctrl {
             base_cycle: 0u32,
             last_read_nibble_tick: 0u32,
             base_pos: 0u16,
-            half_track: 0u8,
+            half_track0: 0u8,
+            half_track1: 0u8,
             phase_mask: 0u8,
             motor_on: false,
             drive_sel: 0u8,
             q6: false,
             q7: false,
             has_read: false,
-            disk_inserted: false,
-            write_protect: true,
+            buf0: 0u8,
+            buf1: 1u8,
+            inserted0: false,
+            inserted1: false,
+            wp0: false,
+            wp1: false,
             latch: 0u8,
         }
     }
 
-    pub fn set_disk_inserted(&mut self, inserted: bool) {
-        self.disk_inserted = inserted;
+    pub fn set_disk_inserted(&mut self, drive: u8, inserted: bool) {
+        if drive == 0u8 {
+            self.inserted0 = inserted;
+        } else {
+            self.inserted1 = inserted;
+        }
+        self.has_read = false;
+    }
+
+    pub fn set_write_protect(&mut self, drive: u8, wp: bool) {
+        if drive == 0u8 {
+            self.wp0 = wp;
+        } else {
+            self.wp1 = wp;
+        }
+    }
+
+    // O(1) swap of the disks mounted in Drive 1 and Drive 2 (no buffer copy).
+    pub fn swap_drives(&mut self) {
+        let tb: u8 = self.buf0;
+        self.buf0 = self.buf1;
+        self.buf1 = tb;
+        let ti: bool = self.inserted0;
+        self.inserted0 = self.inserted1;
+        self.inserted1 = ti;
+        let tw: bool = self.wp0;
+        self.wp0 = self.wp1;
+        self.wp1 = tw;
         self.has_read = false;
     }
 
     pub fn is_motor_on(&self) -> bool {
         self.motor_on
+    }
+
+    fn cur_half_track(&self) -> u8 {
+        if self.drive_sel == 0u8 { self.half_track0 } else { self.half_track1 }
+    }
+
+    fn set_cur_half_track(&mut self, ht: u8) {
+        if self.drive_sel == 0u8 {
+            self.half_track0 = ht;
+        } else {
+            self.half_track1 = ht;
+        }
+    }
+
+    fn cur_inserted(&self) -> bool {
+        if self.drive_sel == 0u8 { self.inserted0 } else { self.inserted1 }
+    }
+
+    fn cur_wp(&self) -> bool {
+        if self.drive_sel == 0u8 { self.wp0 } else { self.wp1 }
+    }
+
+    fn cur_buf_id(&self) -> u8 {
+        if self.drive_sel == 0u8 { self.buf0 } else { self.buf1 }
     }
 
     // Normalize base_cycle / base_pos periodically so elapsed / 32 never overflows 16-bit division.
@@ -338,13 +428,13 @@ impl Disk2Ctrl {
             let bit: u8 = 1u8 << phase;
             if is_on {
                 self.phase_mask = self.phase_mask | bit;
-                // Step toward excited phase relative to current half_track mod 4
-                let cur: u8 = self.half_track & 3u8;
+                let ht: u8 = self.cur_half_track();
+                let cur: u8 = ht & 3u8;
                 let diff: u8 = (phase -% cur) & 3u8;
-                if diff == 1u8 && self.half_track < MAX_HALF_TRACK {
-                    self.half_track = self.half_track +% 1u8;
-                } else if diff == 3u8 && self.half_track > 0u8 {
-                    self.half_track = self.half_track -% 1u8;
+                if diff == 1u8 && ht < MAX_HALF_TRACK {
+                    self.set_cur_half_track(ht +% 1u8);
+                } else if diff == 3u8 && ht > 0u8 {
+                    self.set_cur_half_track(ht -% 1u8);
                 }
             } else {
                 self.phase_mask = self.phase_mask & !bit;
@@ -373,27 +463,39 @@ impl Disk2Ctrl {
         }
     }
 
+    fn commit_write_nibble(&mut self, now_cycle: u32) {
+        if !self.cur_inserted() || self.cur_wp() {
+            return;
+        }
+        let track: u32 = (self.cur_half_track() >> 1u8) as u32;
+        let pos: u32 = self.current_nibble_pos(now_cycle) as u32;
+        let idx: u32 = (track *% (NIBBLES_PER_TRACK as u32)) +% pos;
+        write_disk_buf(self.cur_buf_id(), idx, self.latch);
+    }
+
     // Read from Slot 6 I/O ($C0E0-$C0EF).
     pub fn read_io(&mut self, reg: u8, now_cycle: u32) -> u8 {
         self.access_switch(reg, now_cycle);
         if (reg & 1u8) != 0u8 {
             return 0u8;
         }
-        // Even addresses ($C0EC / $C0EE etc.) return shift register / status
         if !self.q7 {
             if self.q6 {
                 // Q6H + Q7L: sense write-protect status in bit 7
-                return if self.write_protect { 0x80u8 } else { 0x00u8 };
+                return if self.cur_wp() { 0x80u8 } else { 0x00u8 };
             }
-            // Q6L + Q7L: read next nibble from disk
-            if !self.disk_inserted || self.drive_sel != 0u8 {
+            // Q6L + Q7L: read next nibble from active drive
+            if !self.cur_inserted() {
                 return 0xFFu8;
             }
-            let track: u32 = (self.half_track >> 1u8) as u32;
+            let track: u32 = (self.cur_half_track() >> 1u8) as u32;
             let pos: u32 = self.current_nibble_pos(now_cycle) as u32;
-            let nib: u8 = DISK1_NIBBLES[(track *% (NIBBLES_PER_TRACK as u32)) +% pos];
+            let nib: u8 = read_disk_buf(self.cur_buf_id(), (track *% (NIBBLES_PER_TRACK as u32)) +% pos);
             self.latch = self.read_latch(nib, now_cycle);
             return self.latch;
+        } else if !self.q6 {
+            // Q7H + Q6L: shift out latched write nibble to track
+            self.commit_write_nibble(now_cycle);
         }
         0u8
     }
@@ -401,8 +503,12 @@ impl Disk2Ctrl {
     // Write to Slot 6 I/O ($C0E0-$C0EF).
     pub fn write_io(&mut self, reg: u8, val: u8, now_cycle: u32) {
         self.access_switch(reg, now_cycle);
-        if self.q7 && self.q6 {
-            self.latch = val;
+        if self.q7 {
+            if self.q6 {
+                self.latch = val;
+            } else {
+                self.commit_write_nibble(now_cycle);
+            }
         }
     }
 }
@@ -430,9 +536,9 @@ fn disk2_6and2_roundtrip_and_lazy_rotation() {
     let mut d: Disk2Ctrl = Disk2Ctrl::new();
     d.access_switch(3u8, 0u32); // Phase 1 ON -> half_track 1
     d.access_switch(5u8, 10u32); // Phase 2 ON -> half_track 2
-    assert!(d.half_track == 2u8);
+    assert!(d.half_track0 == 2u8);
     d.access_switch(3u8, 20u32); // Phase 1 ON -> half_track 1
-    assert!(d.half_track == 1u8);
+    assert!(d.half_track0 == 1u8);
 
     // Lazy rotation & 32-cycle valid window
     d.access_switch(9u8, 100u32); // Motor ON at cycle 100
@@ -444,4 +550,41 @@ fn disk2_6and2_roundtrip_and_lazy_rotation() {
     assert!(first == 0xD5u8);
     assert!(second == 0x55u8); // MSB cleared
     assert!(next == 0xAAu8);
+}
+
+#[test]
+fn disk2_two_drives_write_and_swap() {
+    slot6_reset();
+    DISK1_NIBBLES[0u32] = 0xD5u8;
+    DISK2_NIBBLES[0u32] = 0xAAu8;
+    slot6_set_inserted(0u8, true);
+    slot6_set_inserted(1u8, true);
+    slot6_set_write_protect(0u8, true);
+    slot6_set_write_protect(1u8, false);
+
+    // Drive 1: write-protected -> Q6H + Q7L returns 0x80
+    let _s0: u8 = slot6_read_io(10u8, 0u32); // drive 1
+    let _m: u8 = slot6_read_io(9u8, 0u32);   // motor on (resets has_read)
+    let _q6h: u8 = slot6_read_io(13u8, 0u32);
+    let wp1: u8 = slot6_read_io(14u8, 0u32); // Q7L (even) -> sense WP
+    assert!(wp1 == 0x80u8);
+
+    // Drive 1 read returns 0xD5
+    let r1: u8 = slot6_read_io(12u8, 0u32); // Q6L + Q7L
+    assert!(r1 == 0xD5u8);
+
+    // Swap drives: Drive 1 now has DISK2 (0xAA, writable), Drive 2 has DISK1 (0xD5, WP)
+    slot6_swap_drives();
+    let _q6h2: u8 = slot6_read_io(13u8, 32u32);
+    let wp_after: u8 = slot6_read_io(14u8, 32u32);
+    assert!(wp_after == 0x00u8);
+    let r_after: u8 = slot6_read_io(12u8, 0u32);
+    assert!(r_after == 0xAAu8);
+
+    // Write 0x96 to Drive 1 (currently DISK2_NIBBLES[0]) at cycle 0
+    slot6_write_io(15u8, 0u8, 0u32);   // Q7H (write mode)
+    slot6_write_io(13u8, 0x96u8, 0u32); // Q6H (load latch = 0x96)
+    let _c: u8 = slot6_read_io(12u8, 0u32); // Q6L (shift out to track)
+    assert!(DISK2_NIBBLES[0u32] == 0x96u8);
+    assert!(DISK1_NIBBLES[0u32] == 0xD5u8); // Drive 2 untouched
 }

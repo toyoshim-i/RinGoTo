@@ -1,6 +1,49 @@
 // Sharp X68000 Human68k DOS call wrappers (F-Line $FFxx).
 // Designed as a standalone, board-neutral library module on top of Aun's m68k `asm!`.
 
+// _GETPDB ($FF51): return address of current Process Descriptor Block (PDB = MCB + 0x10).
+// Command line buffer pointer is stored at (pdb + 0x10): [len: u8, chars..., 0].
+pub fn get_pdb() -> u32 {
+    let mut pdb: u32 = 0u32;
+    unsafe {
+        asm!(
+            ".word $FF51",
+            out("d0") pdb,
+            clobbers()
+        );
+    }
+    pdb
+}
+
+// Read a 32-bit big-endian value from an arbitrary memory address.
+pub fn read_mem_u32(addr: u32) -> u32 {
+    let mut val: u32 = 0u32;
+    unsafe {
+        asm!(
+            "move.l d1, a0\nmove.l (a0), d0",
+            in("d1") addr,
+            out("d0") val,
+            clobbers(a0)
+        );
+    }
+    val
+}
+
+// Read an 8-bit value from an arbitrary memory address.
+pub fn read_mem_u8(addr: u32) -> u8 {
+    let mut val: u32 = 0u32;
+    unsafe {
+        asm!(
+            "move.l d1, a0\nmoveq #0, d0\nmove.b (a0), d0",
+            in("d1") addr,
+            out("d0") val,
+            clobbers(a0)
+        );
+    }
+    val as u8
+}
+
+// _EXIT ($FF00)
 pub fn exit() {
     unsafe {
         asm!(".word $FF00");

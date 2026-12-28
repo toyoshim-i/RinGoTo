@@ -30,7 +30,18 @@ const DISK1_FILENAME: [u8; 10] = [
     b'D', b'I', b'S', b'K', b'1', b'.', b'D', b'S', b'K', 0u8,
 ];
 
+const DISK2_FILENAME: [u8; 10] = [
+    b'D', b'I', b'S', b'K', b'2', b'.', b'D', b'S', b'K', 0u8,
+];
+
 static mut TRACK_TMP: [u8; 4096];
+static mut ARG_TMP: [u8; 64];
+static mut ARG_DISK1: [u8; 64];
+static mut ARG_DISK2: [u8; 64];
+static mut HAS_ARG_DISK1: bool = false;
+static mut HAS_ARG_DISK2: bool = false;
+static mut WP_DRIVE1: bool = false;
+static mut WP_DRIVE2: bool = false;
 
 const MSG_NO_ROM: [u8; 32] = [
     b'E', b'r', b'r', b'o', b'r', b':', b' ', b'c', b'a', b'n', b'n', b'o', b't', b' ',
@@ -83,8 +94,85 @@ fn load_disk2_rom() -> bool {
     false
 }
 
-fn load_disk1_image() -> bool {
-    let fname_ptr: u32 = addr_of(DISK1_FILENAME[0u16]) as u32;
+fn parse_cli_args() {
+    let pdb: u32 = dos::get_pdb();
+    if pdb == 0u32 {
+        return;
+    }
+    let cmd_ptr: u32 = dos::read_mem_u32(pdb +% 0x10u32);
+    if cmd_ptr == 0u32 {
+        return;
+    }
+    let total_len: u16 = dos::read_mem_u8(cmd_ptr) as u16;
+    let mut i: u16 = 0u16;
+    while i < total_len {
+        let mut ch: u8 = dos::read_mem_u8(cmd_ptr +% 1u32 +% (i as u32));
+        while i < total_len && ch <= 0x20u8 && ch != 0u8 {
+            i = i +% 1u16;
+            if i < total_len {
+                ch = dos::read_mem_u8(cmd_ptr +% 1u32 +% (i as u32));
+            }
+        }
+        if i >= total_len || ch == 0u8 {
+            break;
+        }
+        let mut tlen: u16 = 0u16;
+        while i < total_len {
+            let c: u8 = dos::read_mem_u8(cmd_ptr +% 1u32 +% (i as u32));
+            if c <= 0x20u8 {
+                break;
+            }
+            if tlen < 63u16 {
+                ARG_TMP[tlen] = c;
+                tlen = tlen +% 1u16;
+            }
+            i = i +% 1u16;
+        }
+        ARG_TMP[tlen] = 0u8;
+        if tlen == 0u16 {
+            continue;
+        }
+        // Check -ro, -ro1, -ro2 (case-insensitive)
+        let is_dash: bool = ARG_TMP[0u16] == b'-' || ARG_TMP[0u16] == b'/';
+        if is_dash
+            && (tlen == 3u16 || tlen == 4u16)
+            && (ARG_TMP[1u16] == b'r' || ARG_TMP[1u16] == b'R')
+            && (ARG_TMP[2u16] == b'o' || ARG_TMP[2u16] == b'O')
+        {
+            if tlen == 3u16 {
+                WP_DRIVE1 = true;
+                WP_DRIVE2 = true;
+                continue;
+            }
+            if ARG_TMP[3u16] == b'1' {
+                WP_DRIVE1 = true;
+                continue;
+            }
+            if ARG_TMP[3u16] == b'2' {
+                WP_DRIVE2 = true;
+                continue;
+            }
+        }
+        // Positional disk filename
+        if !HAS_ARG_DISK1 {
+            let mut k: u16 = 0u16;
+            while k <= tlen {
+                ARG_DISK1[k] = ARG_TMP[k];
+                k = k +% 1u16;
+            }
+            HAS_ARG_DISK1 = true;
+        } else if !HAS_ARG_DISK2 {
+            let mut k: u16 = 0u16;
+            while k <= tlen {
+                ARG_DISK2[k] = ARG_TMP[k];
+                k = k +% 1u16;
+            }
+            HAS_ARG_DISK2 = true;
+        }
+    }
+}
+
+fn load_disk_image(drive: u8, fname_ptr: u32) -> bool {
     let handle: i32 = dos::open(fname_ptr, 0u16);
     if handle < 0i32 {
         return false;
@@ -102,21 +190,35 @@ fn load_disk1_image() -> bool {
         if trk == 0u8 {
             is_po = disk2::detect_prodos_order(&TRACK_TMP);
         }
-        disk2::nibblize_track(trk, &TRACK_TMP, is_po);
+        disk2::nibblize_track(drive, trk, &TRACK_TMP, is_po);
         trk = trk +% 1u8;
     }
     let _c: i32 = dos::close(h);
-    MMU.set_disk1_inserted(true);
+    MMU.set_disk_inserted(drive, true);
     true
 }
 
 pub fn main() -> u16 {
     MMU.reset();
+    parse_cli_args();
     if !load_rom() {
         return 1u16;
     }
     if load_disk2_rom() {
-        let _d: bool = load_disk1_image();
+        let d1_ptr: u32 = if HAS_ARG_DISK1 {
+            addr_of(ARG_DISK1[0u16]) as u32
+        } else {
+            addr_of(DISK1_FILENAME[0u16]) as u32
+        };
+        let d2_ptr: u32 = if HAS_ARG_DISK2 {
+            addr_of(ARG_DISK2[0u16]) as u32
+        } else {
+            addr_of(DISK2_FILENAME[0u16]) as u32
+        };
+        let _d1: bool = load_disk_image(0u8, d1_ptr);
+        let _d2: bool = load_disk_image(1u8, d2_ptr);
+        MMU.set_disk_write_protect(0u8, WP_DRIVE1);
+        MMU.set_disk_write_protect(1u8, WP_DRIVE2);
     }
 
     // Save current screen mode and switch to 512x512 16-color (31kHz)
@@ -134,12 +236,12 @@ pub fn main() -> u16 {
 
     CPU.reset(&mut MMU);
 
-    // Main loop: run 6502 slices, flush dirty TEXT cells to GVRAM, blink FLASH cursor, poll keyboard
+    // Main loop: run 6502 slices, flush dirty video to GVRAM, blink FLASH cursor, poll keyboard
     let mut flash_on: bool = true;
     let mut flash_tick: u16 = 0u16;
     loop {
         let _used: u16 = CPU.run_slice(&mut MMU, 2048i16);
-        video_x68k::render_text_dirty(&mut MMU, flash_on);
+        video_x68k::render_video_dirty(&mut MMU, flash_on);
 
         flash_tick = flash_tick +% 1u16;
         if flash_tick >= 128u16 {
@@ -157,10 +259,14 @@ pub fn main() -> u16 {
                 break;
             }
             if ch == 0u8 {
-                // Map X68000 cursor keys to Apple II left ($08) / right ($15)
-                if scan == 0x3Bu8 {
+                if scan == 0x63u8 {
+                    // F1: swap Drive 1 and Drive 2 disks in-place
+                    MMU.swap_disks();
+                } else if scan == 0x3Bu8 {
+                    // Left arrow -> Apple II BS ($08)
                     ch = 0x08u8;
                 } else if scan == 0x3Du8 {
+                    // Right arrow -> Apple II NAK ($15)
                     ch = 0x15u8;
                 }
             }

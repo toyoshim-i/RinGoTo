@@ -149,8 +149,16 @@ impl Mmu {
         }
     }
 
-    pub fn set_disk1_inserted(&mut self, inserted: bool) {
-        disk2::slot6_set_inserted(inserted);
+    pub fn set_disk_inserted(&mut self, drive: u8, inserted: bool) {
+        disk2::slot6_set_inserted(drive, inserted);
+    }
+
+    pub fn set_disk_write_protect(&mut self, drive: u8, wp: bool) {
+        disk2::slot6_set_write_protect(drive, wp);
+    }
+
+    pub fn swap_disks(&mut self) {
+        disk2::slot6_swap_drives();
     }
 
     pub fn is_disk_motor_on(&self) -> bool {
@@ -187,6 +195,66 @@ impl Mmu {
 
     pub fn clear_text_main_dirty(&mut self) {
         DIRTY_TEXT_MAIN.clear();
+    }
+
+    pub fn mark_text_main_all(&mut self) {
+        DIRTY_TEXT_MAIN.mark_all();
+    }
+
+    pub fn is_text(&self) -> bool {
+        self.sw.text
+    }
+
+    pub fn is_mixed(&self) -> bool {
+        self.sw.mixed
+    }
+
+    pub fn is_page2(&self) -> bool {
+        self.sw.page2
+    }
+
+    pub fn is_hires(&self) -> bool {
+        self.sw.hires
+    }
+
+    pub fn is_hires1_main_clean(&self) -> bool {
+        DIRTY_HIRES1_MAIN.is_clean()
+    }
+
+    pub fn hires1_main_bitmap_word(&self, w: u16) -> u32 {
+        DIRTY_HIRES1_MAIN.bitmap_word(w)
+    }
+
+    pub fn hires1_main_min_col(&self, r: u16) -> u8 {
+        DIRTY_HIRES1_MAIN.min_col_at(r)
+    }
+
+    pub fn hires1_main_max_col(&self, r: u16) -> u8 {
+        DIRTY_HIRES1_MAIN.max_col_at(r)
+    }
+
+    pub fn clear_hires1_main_dirty(&mut self) {
+        DIRTY_HIRES1_MAIN.clear();
+    }
+
+    pub fn is_hires2_main_clean(&self) -> bool {
+        DIRTY_HIRES2_MAIN.is_clean()
+    }
+
+    pub fn hires2_main_bitmap_word(&self, w: u16) -> u32 {
+        DIRTY_HIRES2_MAIN.bitmap_word(w)
+    }
+
+    pub fn hires2_main_min_col(&self, r: u16) -> u8 {
+        DIRTY_HIRES2_MAIN.min_col_at(r)
+    }
+
+    pub fn hires2_main_max_col(&self, r: u16) -> u8 {
+        DIRTY_HIRES2_MAIN.max_col_at(r)
+    }
+
+    pub fn clear_hires2_main_dirty(&mut self) {
+        DIRTY_HIRES2_MAIN.clear();
     }
 
     pub fn peek_main_ram(&self, addr: u16) -> u8 {

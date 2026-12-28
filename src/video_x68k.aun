@@ -5,12 +5,23 @@ use super::mmu::Mmu;
 
 // X68000 CRTC ($E80000..$E80028), Graphic Palette ($E82000..$E8201E),
 // VICON R2 ($E82600), System Port 4 ($E8E007, bit 1 = HRL dot-clock select),
-// and GVRAM Page 2 ($D00000: 512x512 16-color, 1 pixel = 1 word).
+// and 4-page GVRAM (512x512 16-color, 1 pixel = 1 word):
+//   Page 0 ($C00000): HIRES PAGE1
+//   Page 1 ($C80000): HIRES PAGE2
+//   Page 2 ($D00000): TEXT / LORES
+//   Page 3 ($D80000): MIXED bottom 4 text rows (top 160 lines stay transparent 0)
 volatile static mut CRTC_REGS: [u16; 21] @ 0x00E80000;
 volatile static mut GPAL: [u16; 16] @ 0x00E82000;
 volatile static mut VICON_R2: u16 @ 0x00E82600;
 volatile static mut SYSPORT_HRL: u8 @ 0x00E8E007;
+volatile static mut GVRAM_P0: [u16; 262144] @ 0x00C00000;
+volatile static mut GVRAM_P1: [u16; 262144] @ 0x00C80000;
 volatile static mut GVRAM_P2: [u16; 262144] @ 0x00D00000;
+volatile static mut GVRAM_P3: [u16; 262144] @ 0x00D80000;
+
+static mut PREV_LORES_MODE: bool = false;
+static mut PREV_MIXED_MODE: bool = false;
+static mut PREV_VICON_R2: u16 = 0u16;
 
 // GVRAM 16-color 512x512 base addresses (1 pixel = 1 word, 512 words/line = 1024 bytes/line)
 pub const GVRAM_PAGE0: u32 = 0x00C00000u32; // HIRES PAGE1
@@ -212,6 +223,9 @@ pub fn init_palette() {
 
 // Enable GVRAM page 2 (TEXT/LORES) via VICON R2 (bit 2 = G2 ON).
 pub fn show_text_page() {
+    PREV_LORES_MODE = false;
+    PREV_MIXED_MODE = false;
+    PREV_VICON_R2 = 0x0004u16;
     VICON_R2 = 0x0004u16;
 }
 
@@ -229,48 +243,232 @@ fn draw_text_cell(row: u16, col: u16, ch: u8, flash_on: bool) {
 
     let x0: u32 = (ORIGIN_X +% (col *% 7u16)) as u32;
     let y0: u32 = (ORIGIN_Y +% (row << 3u16)) as u32;
+    let dup_mixed: bool = row >= 20u16;
 
     let mut dy: u16 = 0u16;
     while dy < 8u16 {
         let bits: u8 = FONT_5X7[glyph_base +% dy];
         let base: u32 = ((y0 +% (dy as u32)) << 9u32) +% x0;
+        let p1: u16 = if (bits & 0x10u8) != 0u8 { fg } else { bg };
+        let p2: u16 = if (bits & 0x08u8) != 0u8 { fg } else { bg };
+        let p3: u16 = if (bits & 0x04u8) != 0u8 { fg } else { bg };
+        let p4: u16 = if (bits & 0x02u8) != 0u8 { fg } else { bg };
+        let p5: u16 = if (bits & 0x01u8) != 0u8 { fg } else { bg };
         // 7 pixels wide: 1 left margin (bg) + 5 glyph pixels + 1 right margin (bg)
         GVRAM_P2[base] = bg;
-        GVRAM_P2[base +% 1u32] = if (bits & 0x10u8) != 0u8 { fg } else { bg };
-        GVRAM_P2[base +% 2u32] = if (bits & 0x08u8) != 0u8 { fg } else { bg };
-        GVRAM_P2[base +% 3u32] = if (bits & 0x04u8) != 0u8 { fg } else { bg };
-        GVRAM_P2[base +% 4u32] = if (bits & 0x02u8) != 0u8 { fg } else { bg };
-        GVRAM_P2[base +% 5u32] = if (bits & 0x01u8) != 0u8 { fg } else { bg };
+        GVRAM_P2[base +% 1u32] = p1;
+        GVRAM_P2[base +% 2u32] = p2;
+        GVRAM_P2[base +% 3u32] = p3;
+        GVRAM_P2[base +% 4u32] = p4;
+        GVRAM_P2[base +% 5u32] = p5;
         GVRAM_P2[base +% 6u32] = bg;
+        if dup_mixed {
+            GVRAM_P3[base] = bg;
+            GVRAM_P3[base +% 1u32] = p1;
+            GVRAM_P3[base +% 2u32] = p2;
+            GVRAM_P3[base +% 3u32] = p3;
+            GVRAM_P3[base +% 4u32] = p4;
+            GVRAM_P3[base +% 5u32] = p5;
+            GVRAM_P3[base +% 6u32] = bg;
+        }
         dy = dy +% 1u16;
     }
 }
 
-// Render only dirty TEXT rows/columns to GVRAM Page 2 using ctz(mask) sparse bitmask iteration.
-// Zero VRAM writes on static frames.
-pub fn render_text_dirty(mmu: &mut Mmu, flash_on: bool) {
-    if mmu.is_text_main_clean() {
+fn draw_lores_cell(row: u16, col: u16, ch: u8) {
+    let top_c: u16 = (ch & 0x0Fu8) as u16;
+    let bot_c: u16 = ((ch >> 4u8) & 0x0Fu8) as u16;
+    let x0: u32 = (ORIGIN_X +% (col *% 7u16)) as u32;
+    let y0: u32 = (ORIGIN_Y +% (row << 3u16)) as u32;
+
+    let mut dy: u16 = 0u16;
+    while dy < 8u16 {
+        let c: u16 = if dy < 4u16 { top_c } else { bot_c };
+        let base: u32 = ((y0 +% (dy as u32)) << 9u32) +% x0;
+        GVRAM_P2[base] = c;
+        GVRAM_P2[base +% 1u32] = c;
+        GVRAM_P2[base +% 2u32] = c;
+        GVRAM_P2[base +% 3u32] = c;
+        GVRAM_P2[base +% 4u32] = c;
+        GVRAM_P2[base +% 5u32] = c;
+        GVRAM_P2[base +% 6u32] = c;
+        dy = dy +% 1u16;
+    }
+}
+
+fn hires_row_addr(base_addr: u16, y: u16) -> u16 {
+    let sub: u16 = (y & 7u16) << 10u16;
+    let mid: u16 = ((y >> 3u16) & 7u16) << 7u16;
+    let grp: u16 = (y >> 6u16) *% 40u16;
+    base_addr +% sub +% mid +% grp
+}
+
+fn draw_hires_byte(page: u8, y: u16, col: u16, prev_b: u8, cur_b: u8, next_b: u8) {
+    let left_bit: u16 = ((prev_b >> 6u8) & 1u8) as u16;
+    let mid_bits: u16 = (cur_b & 0x7Fu8) as u16;
+    let right_bit: u16 = (next_b & 1u8) as u16;
+    // 9-bit window: bit 0 = left neighbor, bits 1..7 = cur_b[0..6], bit 8 = right neighbor
+    let win: u16 = left_bit | (mid_bits << 1u16) | (right_bit << 8u16);
+    let hi_pal: bool = (cur_b & 0x80u8) != 0u8;
+    let even_c: u16 = if hi_pal { 6u16 } else { 3u16 };  // Blue / Purple
+    let odd_c: u16 = if hi_pal { 9u16 } else { 12u16 };  // Orange / Green
+
+    let x0: u32 = (ORIGIN_X +% (col *% 7u16)) as u32;
+    let dst_base: u32 = (((ORIGIN_Y +% y) as u32) << 9u32) +% x0;
+    let mut x_odd: bool = ((col *% 7u16) & 1u16) != 0u16;
+
+    let mut k: u32 = 0u32;
+    while k < 7u32 {
+        let shift: u16 = (k as u16) +% 1u16;
+        let cur_on: bool = ((win >> shift) & 1u16) != 0u16;
+        let px: u16 = if !cur_on {
+            0u16
+        } else if (((win >> (shift -% 1u16)) & 1u16) != 0u16)
+            || (((win >> (shift +% 1u16)) & 1u16) != 0u16)
+        {
+            15u16 // Adjacent ON -> White
+        } else if x_odd {
+            odd_c
+        } else {
+            even_c
+        };
+        if page == 0u8 {
+            GVRAM_P0[dst_base +% k] = px;
+        } else {
+            GVRAM_P1[dst_base +% k] = px;
+        }
+        x_odd = !x_odd;
+        k = k +% 1u32;
+    }
+}
+
+fn render_hires_page(mmu: &mut Mmu, page: u8) {
+    let clean: bool = if page == 0u8 {
+        mmu.is_hires1_main_clean()
+    } else {
+        mmu.is_hires2_main_clean()
+    };
+    if clean {
         return;
     }
-    let mut mask: u32 = mmu.text_main_dirty_bitmap();
-    while mask != 0u32 {
-        let r: u16 = ctz(mask) as u16;
-        mask = mask & (mask -% 1u32);
-        let mut col: u16 = mmu.text_main_min_col(r) as u16;
-        let end: u16 = mmu.text_main_max_col(r) as u16;
-        let row_addr: u16 = TEXT_ROW_BASE[r];
-        while col <= end {
-            let ch: u8 = mmu.peek_main_ram(row_addr +% col);
-            draw_text_cell(r, col, ch, flash_on);
-            col = col +% 1u16;
+    let ram_base: u16 = if page == 0u8 { 0x2000u16 } else { 0x4000u16 };
+    let mut w: u16 = 0u16;
+    while w < 6u16 {
+        let mut mask: u32 = if page == 0u8 {
+            mmu.hires1_main_bitmap_word(w)
+        } else {
+            mmu.hires2_main_bitmap_word(w)
+        };
+        while mask != 0u32 {
+            let bit: u16 = ctz(mask) as u16;
+            mask = mask & (mask -% 1u32);
+            let y: u16 = (w << 5u16) +% bit;
+            let raw_min: u16 = if page == 0u8 {
+                mmu.hires1_main_min_col(y) as u16
+            } else {
+                mmu.hires2_main_min_col(y) as u16
+            };
+            let raw_max: u16 = if page == 0u8 {
+                mmu.hires1_main_max_col(y) as u16
+            } else {
+                mmu.hires2_main_max_col(y) as u16
+            };
+            // Expand by 1 byte on each side for Apple II HIRES adjacent-pixel color bleed
+            let start_col: u16 = if raw_min > 0u16 { raw_min -% 1u16 } else { 0u16 };
+            let end_col: u16 = if raw_max < 39u16 { raw_max +% 1u16 } else { 39u16 };
+            let row_addr: u16 = hires_row_addr(ram_base, y);
+
+            let mut col: u16 = start_col;
+            while col <= end_col {
+                let prev_b: u8 = if col > 0u16 {
+                    mmu.peek_main_ram(row_addr +% col -% 1u16)
+                } else {
+                    0u8
+                };
+                let cur_b: u8 = mmu.peek_main_ram(row_addr +% col);
+                let next_b: u8 = if col < 39u16 {
+                    mmu.peek_main_ram(row_addr +% col +% 1u16)
+                } else {
+                    0u8
+                };
+                draw_hires_byte(page, y, col, prev_b, cur_b, next_b);
+                col = col +% 1u16;
+            }
         }
+        w = w +% 1u16;
     }
-    mmu.clear_text_main_dirty();
+    if page == 0u8 {
+        mmu.clear_hires1_main_dirty();
+    } else {
+        mmu.clear_hires2_main_dirty();
+    }
+}
+
+// Render all dirty video planes (TEXT/LORES, HIRES1, HIRES2) and update VICON_R2 page visibility.
+// Zero VRAM writes on static frames.
+pub fn render_video_dirty(mmu: &mut Mmu, flash_on: bool) {
+    let text_mode: bool = mmu.is_text();
+    let hires_mode: bool = mmu.is_hires();
+    let mixed_mode: bool = mmu.is_mixed();
+    let page2_mode: bool = mmu.is_page2();
+    let lores_mode: bool = !text_mode && !hires_mode;
+
+    if lores_mode != PREV_LORES_MODE || (lores_mode && mixed_mode != PREV_MIXED_MODE) {
+        PREV_LORES_MODE = lores_mode;
+        PREV_MIXED_MODE = mixed_mode;
+        mmu.mark_text_main_all();
+    }
+
+    // 1. TEXT / LORES dirty rows -> Page 2 (+ Page 3 for rows 20..23)
+    if !mmu.is_text_main_clean() {
+        let mut mask: u32 = mmu.text_main_dirty_bitmap();
+        while mask != 0u32 {
+            let r: u16 = ctz(mask) as u16;
+            mask = mask & (mask -% 1u32);
+            let mut col: u16 = mmu.text_main_min_col(r) as u16;
+            let end: u16 = mmu.text_main_max_col(r) as u16;
+            let row_addr: u16 = TEXT_ROW_BASE[r];
+            let as_lores: bool = lores_mode && (!mixed_mode || r < 20u16);
+            while col <= end {
+                let ch: u8 = mmu.peek_main_ram(row_addr +% col);
+                if as_lores {
+                    draw_lores_cell(r, col, ch);
+                } else {
+                    draw_text_cell(r, col, ch, flash_on);
+                }
+                col = col +% 1u16;
+            }
+        }
+        mmu.clear_text_main_dirty();
+    }
+
+    // 2. HIRES PAGE1 & PAGE2 dirty rows -> Page 0 / Page 1
+    render_hires_page(mmu, 0u8);
+    render_hires_page(mmu, 1u8);
+
+    // 3. Switch displayed GVRAM pages via VICON_R2 (zero redraw for HIRES/TEXT/PAGE2/MIXED switch)
+    let want_r2: u16 = if text_mode || !hires_mode {
+        0x0004u16 // Page 2 (TEXT or LORES)
+    } else if !page2_mode {
+        if mixed_mode { 0x0009u16 } else { 0x0001u16 } // Page 0 (+ Page 3 if MIXED)
+    } else {
+        if mixed_mode { 0x000Au16 } else { 0x0002u16 } // Page 1 (+ Page 3 if MIXED)
+    };
+    if want_r2 != PREV_VICON_R2 {
+        PREV_VICON_R2 = want_r2;
+        VICON_R2 = want_r2;
+    }
 }
 
 // Redraw only FLASH attribute cells (0x40..0x7F, e.g. cursor 0x60) when blink phase toggles.
 pub fn render_text_flash(mmu: &Mmu, flash_on: bool) {
-    let mut r: u16 = 0u16;
+    let text_mode: bool = mmu.is_text();
+    let mixed_mode: bool = mmu.is_mixed();
+    if !text_mode && !mixed_mode {
+        return;
+    }
+    let start_row: u16 = if text_mode { 0u16 } else { 20u16 };
+    let mut r: u16 = start_row;
     while r < 24u16 {
         let row_addr: u16 = TEXT_ROW_BASE[r];
         let mut col: u16 = 0u16;

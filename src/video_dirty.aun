@@ -111,6 +111,18 @@ impl HiresDirty {
             w = w +% 1u16;
         }
     }
+
+    pub fn bitmap_word(&self, w: u16) -> u32 {
+        self.bitmap[w]
+    }
+
+    pub fn min_col_at(&self, r: u16) -> u8 {
+        self.min_col[r]
+    }
+
+    pub fn max_col_at(&self, r: u16) -> u8 {
+        self.max_col[r]
+    }
 }
 
 // Decode Apple II TEXT/LORES offset (0x000..0x3FF) to (row, col).
