@@ -140,6 +140,30 @@ impl Mmu {
         DIRTY_TEXT_AUX.is_clean()
     }
 
+    pub fn text_main_dirty_bitmap(&self) -> u32 {
+        DIRTY_TEXT_MAIN.bitmap
+    }
+
+    pub fn text_main_min_col(&self, row: u16) -> u8 {
+        DIRTY_TEXT_MAIN.min_col[row]
+    }
+
+    pub fn text_main_max_col(&self, row: u16) -> u8 {
+        DIRTY_TEXT_MAIN.max_col[row]
+    }
+
+    pub fn clear_text_main_dirty(&mut self) {
+        DIRTY_TEXT_MAIN.clear();
+    }
+
+    pub fn peek_main_ram(&self, addr: u16) -> u8 {
+        MAIN_RAM[addr]
+    }
+
+    pub fn rom_ptr(&self) -> u32 {
+        addr_of(SYS_ROM[0u16]) as u32
+    }
+
     pub fn set_rom_byte(&mut self, offset: u16, val: u8) {
         SYS_ROM[offset] = val;
     }

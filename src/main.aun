@@ -1,9 +1,7 @@
-// RinGoTo — X68000 Apple II / IIe Emulator entry point.
+// RinGoTo — X68000 Apple II / IIe Emulator (Phase 2: Applesoft BASIC boot on X68000 / msx68k).
 
 target x68000 : m68k {
-    space Rom @ 0x000000..0x03FFFF;
-    space Ram @ 0x040000..0x1FEFFF;
-    stack Ssp @ 0x1FF000..0x1FFFFE;
+    space Ram @ 0x000000..0x1FEFFF;
 }
 
 mod cpu6502;
@@ -12,11 +10,23 @@ mod mmu;
 mod sst_6502_test;
 mod timing;
 mod video_dirty;
+mod video_x68k;
+mod x68k;
 
 use cpu6502::Cpu6502;
-use disk2::Disk2Ctrl;
 use mmu::Mmu;
-use timing::{SyncCtrl, SyncMode, TimeKeeper};
+use x68k::dos;
+use x68k::iocs;
+
+const ROM_FILENAME: [u8; 11] = [
+    b'A', b'P', b'P', b'L', b'E', b'2', b'.', b'R', b'O', b'M', 0u8,
+];
+
+const MSG_NO_ROM: [u8; 32] = [
+    b'E', b'r', b'r', b'o', b'r', b':', b' ', b'c', b'a', b'n', b'n', b'o', b't', b' ',
+    b'o', b'p', b'e', b'n', b' ', b'A', b'P', b'P', b'L', b'E', b'2', b'.', b'R', b'O',
+    b'M', 0x0Du8, 0x0Au8, 0u8,
+];
 
 static mut CPU: Cpu6502 = Cpu6502 {
     pc: 0u16,
@@ -29,20 +39,68 @@ static mut CPU: Cpu6502 = Cpu6502 {
     total_cycles: 0u32,
 };
 
-static mut SYNC_CTRL: SyncCtrl = SyncCtrl::Sync;
 static mut MMU: Mmu;
 
-pub fn main() {
+fn load_rom() -> bool {
+    let fname_ptr: u32 = addr_of(ROM_FILENAME[0u16]) as u32;
+    let handle: i32 = dos::open(fname_ptr, 0u16);
+    if handle < 0i32 {
+        dos::print(addr_of(MSG_NO_ROM[0u16]) as u32);
+        return false;
+    }
+    let h: u16 = handle as u16;
+    let n: i32 = dos::read(h, MMU.rom_ptr(), 12288u32);
+    let _c: i32 = dos::close(h);
+    n == 12288i32
+}
+
+pub fn main() -> u16 {
     MMU.reset();
-    let mut disk: Disk2Ctrl = Disk2Ctrl::new();
-    let mut tk: TimeKeeper = TimeKeeper::new_31khz(512i16);
+    if !load_rom() {
+        return 1u16;
+    }
+
+    // Save current screen mode and switch to 512x512 16-color (31kHz)
+    let old_mode: i32 = iocs::crtmod(-1i32);
+    let _m: i32 = iocs::crtmod(4i32);
+    iocs::g_clr_on();
+    iocs::b_curoff();
+
+    // Enter supervisor mode for direct GVRAM / Palette / VICON access
+    let old_ssp: i32 = dos::super_mode(0u32);
+
+    video_x68k::init_palette();
+    video_x68k::show_text_page();
 
     CPU.reset(&mut MMU);
-    let mode: SyncMode = tk.on_host_vsync(&mut SYNC_CTRL);
-    let budget: i16 = tk.next_slice_budget(mode);
-    if budget > 0i16 {
-        let used: u16 = CPU.run_slice(&mut MMU, budget);
-        tk.consume(used);
-        disk.normalize_rotation(tk.total_cycles);
+
+    // Main loop: run 6502 slices, flush dirty TEXT cells to GVRAM, poll keyboard
+    loop {
+        let _used: u16 = CPU.run_slice(&mut MMU, 2048i16);
+        video_x68k::render_text_dirty(&mut MMU);
+
+        if iocs::b_keysns() != 0u32 {
+            let k: u16 = iocs::b_keyinp();
+            let mut ch: u8 = (k & 0x00FFu16) as u8;
+            if ch == 0x1Bu8 {
+                // ESC exits cleanly back to Human68k
+                break;
+            }
+            if ch != 0u8 {
+                // Apple II Plus expects uppercase ASCII
+                if ch >= b'a' && ch <= b'z' {
+                    ch = ch -% 32u8;
+                }
+                MMU.press_key(ch);
+            }
+        }
     }
+
+    // Restore supervisor mode and original CRT mode
+    if old_ssp >= 0i32 {
+        let _r: i32 = dos::super_mode(old_ssp as u32);
+    }
+    let _rm: i32 = iocs::crtmod(old_mode);
+    iocs::b_curon();
+    0u16
 }

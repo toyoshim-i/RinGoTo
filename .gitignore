@@ -13,3 +13,5 @@
 *.x
 *.X
 build/
+__pycache__/
+*.pyc
