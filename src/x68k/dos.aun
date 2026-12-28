@@ -204,6 +204,66 @@ pub fn seek(handle: u16, offset: i32, mode: u16) -> i32 {
     ret
 }
 
+// _CHDIR ($FF3B): change current directory to NUL-terminated path at `path_ptr`.
+pub fn chdir(path_ptr: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d1, -(sp)\n.word $FF3B\naddq.l #4, sp",
+            in("d1") path_ptr,
+            out("d0") ret,
+            clobbers(d1)
+        );
+    }
+    ret
+}
+
+// _CURDIR ($FF47): get current directory path for `drive` (0=current, 1=A:, ...) into `buf_ptr` (64B+).
+pub fn curdir(drive: u16, buf_ptr: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF47\naddq.l #6, sp",
+            in("d1") drive,
+            in("d2") buf_ptr,
+            out("d0") ret,
+            clobbers(d1, d2)
+        );
+    }
+    ret
+}
+
+// _FILES ($FF4E): find first matching file/dir entry into 53-byte `filbuf_ptr`.
+// Returns 0 on match, negative on no match / error.
+pub fn files(filbuf_ptr: u32, pattern_ptr: u32, attr: u16) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.w d3, -(sp)\nmove.l d2, -(sp)\nmove.l d1, -(sp)\n.word $FF4E\nlea 10(sp), sp",
+            in("d1") filbuf_ptr,
+            in("d2") pattern_ptr,
+            in("d3") attr,
+            out("d0") ret,
+            clobbers(d1, d2, d3)
+        );
+    }
+    ret
+}
+
+// _NFILES ($FF4F): find next matching file/dir entry using `filbuf_ptr` from _FILES.
+pub fn nfiles(filbuf_ptr: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d1, -(sp)\n.word $FF4F\naddq.l #4, sp",
+            in("d1") filbuf_ptr,
+            out("d0") ret,
+            clobbers(d1)
+        );
+    }
+    ret
+}
+
 // _MALLOC ($FF48): allocate `size` bytes from main memory.
 pub fn malloc(size: u32) -> i32 {
     let mut ret: i32 = 0i32;

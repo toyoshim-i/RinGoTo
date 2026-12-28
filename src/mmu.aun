@@ -178,6 +178,18 @@ impl Mmu {
         disk2::slot6_flush_and_close_all();
     }
 
+    pub fn unmount_disk(&mut self, drive: u8) {
+        disk2::slot6_unmount_drive(drive);
+    }
+
+    pub fn is_disk_inserted(&self, drive: u8) -> bool {
+        disk2::slot6_is_inserted(drive)
+    }
+
+    pub fn is_disk_wp(&self, drive: u8) -> bool {
+        disk2::slot6_is_wp(drive)
+    }
+
     pub fn is_disk_motor_on(&self) -> bool {
         disk2::slot6_is_motor_on()
     }

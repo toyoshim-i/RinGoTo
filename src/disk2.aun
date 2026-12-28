@@ -76,6 +76,18 @@ pub fn slot6_flush_and_close_all() {
     SLOT6_DISK2.flush_and_close_all();
 }
 
+pub fn slot6_unmount_drive(drive: u8) {
+    SLOT6_DISK2.unmount_drive(drive);
+}
+
+pub fn slot6_is_inserted(drive: u8) -> bool {
+    if drive == 0u8 { SLOT6_DISK2.inserted0 } else { SLOT6_DISK2.inserted1 }
+}
+
+pub fn slot6_is_wp(drive: u8) -> bool {
+    if drive == 0u8 { SLOT6_DISK2.wp0 } else { SLOT6_DISK2.wp1 }
+}
+
 pub fn slot6_is_motor_on() -> bool {
     SLOT6_DISK2.is_motor_on()
 }
@@ -581,6 +593,28 @@ impl Disk2Ctrl {
             let _w1: i32 = dos::write(h, buf_ptr, TRACK_RAW_BYTES);
         }
         if is_d0 { self.dirty0 = false; } else { self.dirty1 = false; }
+    }
+
+    pub fn unmount_drive(&mut self, drive: u8) {
+        self.flush_drive(drive);
+        if drive == 0u8 {
+            if self.handle0 >= 0i32 {
+                let _c: i32 = dos::close(self.handle0 as u16);
+                self.handle0 = -1i32;
+            }
+            self.inserted0 = false;
+            self.cached_track0 = TRACK_UNLOADED;
+            self.dirty0 = false;
+        } else {
+            if self.handle1 >= 0i32 {
+                let _c: i32 = dos::close(self.handle1 as u16);
+                self.handle1 = -1i32;
+            }
+            self.inserted1 = false;
+            self.cached_track1 = TRACK_UNLOADED;
+            self.dirty1 = false;
+        }
+        self.has_read = false;
     }
 
     pub fn flush_and_close_all(&mut self) {

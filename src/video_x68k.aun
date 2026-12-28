@@ -18,6 +18,9 @@ volatile static mut GVRAM_P0: [u16; 262144] @ 0x00C00000;
 volatile static mut GVRAM_P1: [u16; 262144] @ 0x00C80000;
 volatile static mut GVRAM_P2: [u16; 262144] @ 0x00D00000;
 volatile static mut GVRAM_P3: [u16; 262144] @ 0x00D80000;
+volatile static mut TVRAM_P0: [u8; 32768] @ 0x00E00000;
+volatile static mut TVRAM_P1: [u8; 32768] @ 0x00E20000;
+volatile static mut TPAL: [u16; 16] @ 0x00E82200;
 
 static mut PREV_LORES_MODE: bool = false;
 static mut PREV_MIXED_MODE: bool = false;
@@ -480,5 +483,103 @@ pub fn render_text_flash(mmu: &Mmu, flash_on: bool) {
             col = col +% 1u16;
         }
         r = r +% 1u16;
+    }
+}
+
+// ============================================================================
+// TVRAM Overlay Menu Primitives (48 cols x 24 rows, 8x10 cell on 384x256)
+// Leaves GVRAM Pages 0..3 completely untouched; VICON_R2 restores instantly.
+// ============================================================================
+
+pub fn menu_clear() {
+    let mut y: u32 = 0u32;
+    while y < 256u32 {
+        let base: u32 = y << 7u32; // 128 bytes per TVRAM line
+        let mut x: u32 = 0u32;
+        while x < 48u32 {
+            TVRAM_P0[base +% x] = 0u8;
+            TVRAM_P1[base +% x] = 0u8;
+            x = x +% 1u32;
+        }
+        y = y +% 1u32;
+    }
+}
+
+pub fn menu_open_overlay() {
+    // Text palette (GRB5551): 0=Black, 1=White, 2=Cyan, 3=Yellow
+    TPAL[0u16] = 0x0000u16;
+    TPAL[1u16] = 0xFFFEu16;
+    TPAL[2u16] = 0xD7FEu16;
+    TPAL[3u16] = 0xFFC0u16;
+    menu_clear();
+    VICON_R2 = 0x0020u16; // Text plane only
+}
+
+pub fn menu_close_overlay() {
+    VICON_R2 = PREV_VICON_R2;
+}
+
+pub fn menu_draw_char(row: u16, col: u16, ch: u8, color: u8) {
+    if row >= 24u16 || col >= 48u16 {
+        return;
+    }
+    let mut c: u8 = ch;
+    if c >= b'a' && c <= b'z' {
+        c = c -% 32u8;
+    }
+    let glyph_idx: u16 = if c >= 0x20u8 && c <= 0x5Fu8 {
+        (c -% 0x20u8) as u16
+    } else if c == b'\\' {
+        (b'/' -% 0x20u8) as u16
+    } else if c == b'_' {
+        (b'-' -% 0x20u8) as u16
+    } else {
+        0u16
+    };
+    let font_off: u16 = glyph_idx << 3u16;
+    let y0: u32 = 8u32 +% ((row as u32) *% 10u32);
+    let col32: u32 = col as u32;
+    let p0_on: bool = (color & 1u8) != 0u8;
+    let p1_on: bool = (color & 2u8) != 0u8;
+
+    let mut dy: u32 = 0u32;
+    while dy < 8u32 {
+        let bits: u8 = FONT_5X7[font_off +% (dy as u16)] << 2u8;
+        let addr: u32 = ((y0 +% dy) << 7u32) +% col32;
+        TVRAM_P0[addr] = if p0_on { bits } else { 0u8 };
+        TVRAM_P1[addr] = if p1_on { bits } else { 0u8 };
+        dy = dy +% 1u32;
+    }
+}
+
+pub fn menu_draw_str(row: u16, col: u16, ptr: u32, color: u8) {
+    let mut i: u32 = 0u32;
+    let mut c: u16 = col;
+    while c < 48u16 {
+        let ch: u8 = super::x68k::dos::read_mem_u8(ptr +% i);
+        if ch == 0u8 {
+            break;
+        }
+        menu_draw_char(row, c, ch, color);
+        i = i +% 1u32;
+        c = c +% 1u16;
+    }
+}
+
+pub fn menu_clear_row(row: u16) {
+    if row >= 24u16 {
+        return;
+    }
+    let y0: u32 = 8u32 +% ((row as u32) *% 10u32);
+    let mut dy: u32 = 0u32;
+    while dy < 8u32 {
+        let base: u32 = (y0 +% dy) << 7u32;
+        let mut x: u32 = 0u32;
+        while x < 48u32 {
+            TVRAM_P0[base +% x] = 0u8;
+            TVRAM_P1[base +% x] = 0u8;
+            x = x +% 1u32;
+        }
+        dy = dy +% 1u32;
     }
 }

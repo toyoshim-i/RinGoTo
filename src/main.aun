@@ -7,6 +7,7 @@ target x68000 : m68k {
 mod cpu6502;
 mod cpu6502_m68k;
 mod disk2;
+mod menu_x68k;
 mod mmu;
 mod sst_6502_test;
 mod timing;
@@ -175,13 +176,9 @@ fn parse_cli_args() {
 
 fn mount_disk_image(drive: u8, fname_ptr: u32, force_ro: bool) -> bool {
     let mut wp: bool = force_ro;
-    let mut handle: i32 = if wp {
-        dos::open(fname_ptr, 0u16)
-    } else {
-        dos::open(fname_ptr, 2u16)
-    };
-    if handle < 0i32 && !wp {
-        // Fallback to read-only if file is write-protected on host media
+    // Open R/W when possible so user can toggle RO/RW live in the ESC menu; fallback to R/O.
+    let mut handle: i32 = dos::open(fname_ptr, 2u16);
+    if handle < 0i32 {
         handle = dos::open(fname_ptr, 0u16);
         wp = true;
     }
@@ -198,6 +195,7 @@ fn mount_disk_image(drive: u8, fname_ptr: u32, force_ro: bool) -> bool {
     }
     let is_po: bool = disk2::detect_prodos_order(&TRACK_TMP);
     MMU.mount_disk_file(drive, handle, is_po, wp);
+    menu_x68k::set_drive_name_from_ptr(drive, fname_ptr);
     true
 }
 
@@ -257,13 +255,21 @@ pub fn main() -> u16 {
             let scan: u8 = (k >> 8u16) as u8;
             let mut ch: u8 = (k & 0x00FFu16) as u8;
             if ch == 0x1Bu8 {
-                // ESC exits cleanly back to Human68k
-                break;
+                // ESC opens TVRAM overlay menu (disk browser, swap, WP, reset, quit)
+                let act: u8 = menu_x68k::run_menu(&mut MMU);
+                if act == menu_x68k::MENU_QUIT {
+                    break;
+                } else if act == menu_x68k::MENU_RESET {
+                    CPU.reset(&mut MMU);
+                    cpu6502_m68k::sync_ctx(&MMU);
+                }
+                continue;
             }
             if ch == 0u8 {
                 if scan == 0x63u8 {
                     // F1: swap Drive 1 and Drive 2 disks in-place
                     MMU.swap_disks();
+                    menu_x68k::swap_drive_names();
                 } else if scan == 0x3Bu8 {
                     // Left arrow -> Apple II BS ($08)
                     ch = 0x08u8;
