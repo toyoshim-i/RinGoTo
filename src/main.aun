@@ -9,6 +9,7 @@ target x68000 : m68k {
 mod cpu6502;
 mod disk2;
 mod mmu;
+mod sst_6502_test;
 mod timing;
 mod video_dirty;
 

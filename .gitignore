@@ -1,0 +1,15 @@
+*.ROM
+*.rom
+*.DSK
+*.dsk
+*.DO
+*.do
+*.PO
+*.po
+*.NIB
+*.nib
+*.WOZ
+*.woz
+*.x
+*.X
+build/

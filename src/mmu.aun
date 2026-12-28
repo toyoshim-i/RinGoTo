@@ -114,16 +114,22 @@ static mut DIRTY_HIRES1_AUX: HiresDirty;
 
 pub struct Mmu {
     sw: SoftSwitches,
+    flat_mode: bool,
 }
 
 impl Mmu {
     pub fn reset(&mut self) {
         self.sw = SoftSwitches::new();
+        self.flat_mode = false;
         DIRTY_TEXT_MAIN.clear();
         DIRTY_TEXT_AUX.clear();
         DIRTY_HIRES1_MAIN.clear();
         DIRTY_HIRES2_MAIN.clear();
         DIRTY_HIRES1_AUX.clear();
+    }
+
+    pub fn set_flat_mode(&mut self, enable: bool) {
+        self.flat_mode = enable;
     }
 
     pub fn is_text_main_clean(&self) -> bool {
@@ -259,6 +265,15 @@ impl Mmu {
 
     #[hot]
     pub fn read_u8(&mut self, addr: u16) -> u8 {
+        if self.flat_mode {
+            if addr < 0xC000u16 {
+                return MAIN_RAM[addr];
+            } else if addr < 0xD000u16 {
+                return MAIN_LC_B1[addr -% 0xC000u16];
+            } else {
+                return MAIN_LC_HI[addr -% 0xD000u16];
+            }
+        }
         if addr < 0xC000u16 {
             if self.use_aux_for_read(addr) {
                 return AUX_RAM[addr];
@@ -299,6 +314,16 @@ impl Mmu {
 
     #[hot]
     pub fn write_u8(&mut self, addr: u16, val: u8) {
+        if self.flat_mode {
+            if addr < 0xC000u16 {
+                MAIN_RAM[addr] = val;
+            } else if addr < 0xD000u16 {
+                MAIN_LC_B1[addr -% 0xC000u16] = val;
+            } else {
+                MAIN_LC_HI[addr -% 0xD000u16] = val;
+            }
+            return;
+        }
         if addr < 0xC000u16 {
             let aux: bool = self.use_aux_for_write(addr);
             if aux {

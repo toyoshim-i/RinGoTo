@@ -424,11 +424,14 @@ impl Cpu6502 {
                 self.tick(5u8);
             }
             0x20u8 => {
-                let dst: u16 = self.fetch_u16(mmu);
-                let ret: u16 = self.pc -% 1u16;
+                // 6502 JSR fetches low byte, pushes return address (PC at high byte),
+                // then fetches high byte (matters if PC overlaps stack page $01xx).
+                let lo: u16 = self.fetch_u8(mmu) as u16;
+                let ret: u16 = self.pc;
                 self.push(mmu, (ret >> 8u16) as u8);
                 self.push(mmu, (ret & 0x00FFu16) as u8);
-                self.pc = dst;
+                let hi: u16 = self.fetch_u8(mmu) as u16;
+                self.pc = lo | (hi << 8u16);
                 self.tick(6u8);
             }
             0x60u8 => {
