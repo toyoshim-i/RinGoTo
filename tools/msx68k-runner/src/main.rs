@@ -80,6 +80,14 @@ fn dump_gvram_page2_ppm(vm: &mut X68kVm, path: &PathBuf) -> usize {
     }
 
     let vicon_r2 = vm.bus.read_u16(0x00E8_2600, true).unwrap_or(0x0004);
+    let mut tpal = [(0u8, 0u8, 0u8); 16];
+    for i in 0..16u32 {
+        let w = vm.bus.read_u16(0x00E8_2200 + i * 2, true).unwrap_or(0);
+        let g = (((w >> 11) & 0x1F) * 255 / 31) as u8;
+        let r = (((w >> 6) & 0x1F) * 255 / 31) as u8;
+        let b = (((w >> 1) & 0x1F) * 255 / 31) as u8;
+        tpal[i as usize] = (r, g, b);
+    }
     let pages: [u32; 4] = [0x00C0_0000, 0x00C8_0000, 0x00D0_0000, 0x00D8_0000];
     let (rw, rh) = vm.bus.crtc.active_resolution();
     let w = (rw as usize).clamp(256, 512);
@@ -90,24 +98,37 @@ fn dump_gvram_page2_ppm(vm: &mut X68kVm, path: &PathBuf) -> usize {
         let line_off = (y as u32) << 10;
         for x in 0..w {
             let x_off = (x as u32) << 1;
-            let mut px = 0usize;
-            // Composite enabled GVRAM pages in priority order (Page 3 > 2 > 1 > 0)
-            for p in (0..4).rev() {
-                if (vicon_r2 & (1u16 << p)) != 0 {
-                    let v = (vm.bus.read_u16(pages[p] + line_off + x_off, true).unwrap_or(0) & 0x0F) as usize;
-                    if v != 0 {
-                        px = v;
-                        break;
+            let mut color = (0u8, 0u8, 0u8);
+            let mut drawn = false;
+            if (vicon_r2 & 0x0020) != 0 {
+                let t_off = ((y as u32) << 7) + ((x as u32) >> 3);
+                let bit = 7 - (x & 7);
+                let p0 = (vm.bus.read_u8(0x00E0_0000 + t_off, true).unwrap_or(0) >> bit) & 1;
+                let p1 = (vm.bus.read_u8(0x00E2_0000 + t_off, true).unwrap_or(0) >> bit) & 1;
+                let tidx = (p0 | (p1 << 1)) as usize;
+                if tidx != 0 {
+                    color = tpal[tidx];
+                    drawn = true;
+                }
+            }
+            if !drawn {
+                for p in (0..4).rev() {
+                    if (vicon_r2 & (1u16 << p)) != 0 {
+                        let v = (vm.bus.read_u16(pages[p] + line_off + x_off, true).unwrap_or(0) & 0x0F) as usize;
+                        if v != 0 {
+                            color = pal[v];
+                            drawn = true;
+                            break;
+                        }
                     }
                 }
             }
-            if px != 0 {
+            if drawn {
                 non_black += 1;
             }
-            let (r, g, b) = pal[px];
-            rgb.push(r);
-            rgb.push(g);
-            rgb.push(b);
+            rgb.push(color.0);
+            rgb.push(color.1);
+            rgb.push(color.2);
         }
     }
     eprintln!("[runner] Active CRTC resolution: {rw}x{rh} VICON_R2=${vicon_r2:04X} (dumped {w}x{h})");
@@ -272,6 +293,38 @@ fn main() {
         } else {
             println!("[verify-hda] FAILED! DOS _FILES(C:\\*.*) returned {ret}");
         }
+        return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("--test-menu") {
+        let msx68k_dir = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("."));
+        let share_dir = PathBuf::from(args.get(3).map(String::as_str).unwrap_or("build"));
+        let ipl = std::fs::read(msx68k_dir.join("roms/IPLROM.DAT")).expect("read IPLROM.DAT");
+        let cgrom = std::fs::read(msx68k_dir.join("roms/CGROM.DAT")).expect("read CGROM.DAT");
+        let human = std::fs::read(msx68k_dir.join("disks/HUMAN302.XDF")).expect("read HUMAN302.XDF");
+        let mut vm = X68kVm::new(
+            VmConfig::app_vm().with_speed_mode(CpuSpeedMode::Burst).with_ram_mb(4),
+        );
+        vm.bus.load_ipl_rom(&ipl);
+        vm.bus.load_cgrom(&cgrom);
+        assert!(vm.bus.insert_floppy(0, human, false));
+        vm.bus.install_host_remote_drives(vec![share_dir]);
+        vm.reset().unwrap();
+        vm.run_steps(18_000_000);
+        type_text(&mut vm, "C:\r", 400_000);
+        vm.run_steps(2_000_000);
+        type_text(&mut vm, "RINGOTO\r", 400_000);
+        vm.run_steps(8_000_000);
+        // Open ESC menu
+        type_text(&mut vm, "\x1b", 400_000);
+        vm.run_steps(4_000_000);
+        let px1 = dump_gvram_page2_ppm(&mut vm, &PathBuf::from("build/menu_main.ppm"));
+        eprintln!("[menu] Main menu px={px1}");
+        // Open Drive 1 file browser
+        type_text(&mut vm, "1", 400_000);
+        vm.run_steps(4_000_000);
+        let px2 = dump_gvram_page2_ppm(&mut vm, &PathBuf::from("build/menu_browse.ppm"));
+        eprintln!("[menu] File browser px={px2}");
         return;
     }
 
