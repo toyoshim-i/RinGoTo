@@ -1,0 +1,1923 @@
+// High-speed m68k assembly 6502 CPU core (temporary accelerator until Aun m68k
+// compiler optimizations #996-#1004 close the gap with hand-written assembly).
+//
+// Keeps all 6502 registers in m68k registers across the entire slice:
+//   d2.b = P (flags), d3.w = 0x0100 | SP, d4.b = A, d5.b = X, d6.b = Y,
+//   d7.w = cycles_left, a1 = physical PC ptr, a2 = MAIN_RAM base,
+//   a3 = ROM/LC read base - $D000 (or 0 for slow path), a4 = jump table base,
+//   a5 = Aun BSS base (untouched!), a6 = &FAST_CTX.
+//
+// Falls back to pure-Aun Mmu::read_u8 / write_u8 only for I/O ($C000-$CFFF),
+// video dirty writes ($0400-$07FF, $2000-$5FFF), Aux RAM, Language Card Bank 1,
+// and BCD mode ADC/SBC.
+
+use super::cpu6502::{Cpu6502, FLAG_C, FLAG_D, FLAG_N, FLAG_V, FLAG_Z};
+use super::disk2;
+use super::mmu::Mmu;
+
+struct FastCtx {
+    main_ram: u32,         // offset 0
+    rom_lc_adj: u32,       // offset 4
+    pc_virt_delta: u32,    // offset 8
+    slice_end_cycles: u32, // offset 12
+    cpu_ptr: u32,          // offset 16
+    any_aux_read: u8,      // offset 20
+    any_aux_write: u8,     // offset 21
+    _pad0: u8,             // offset 22
+    _pad1: u8,             // offset 23
+    key_latch_ptr: u32,    // offset 24
+    c0ec_track_ptr: u32,   // offset 28
+    c0ec_base_cycle: u32,  // offset 32
+    c0ec_base_pos: u16,    // offset 36
+    c0ec_has_read: u8,     // offset 38
+    _pad2: u8,             // offset 39
+}
+
+static mut FAST_CTX: FastCtx = FastCtx {
+    main_ram: 0u32,
+    rom_lc_adj: 0u32,
+    pc_virt_delta: 0u32,
+    slice_end_cycles: 0u32,
+    cpu_ptr: 0u32,
+    any_aux_read: 0u8,
+    any_aux_write: 0u8,
+    _pad0: 0u8,
+    _pad1: 0u8,
+    key_latch_ptr: 0u32,
+    c0ec_track_ptr: 0u32,
+    c0ec_base_cycle: 0u32,
+    c0ec_base_pos: 0u16,
+    c0ec_has_read: 0u8,
+    _pad2: 0u8,
+};
+
+fn flush_fast_c0ec() {
+    if FAST_CTX.c0ec_track_ptr != 0u32 {
+        disk2::slot6_sync_back_rotation(
+            FAST_CTX.c0ec_base_cycle,
+            FAST_CTX.c0ec_base_pos,
+            FAST_CTX.c0ec_has_read != 0u8,
+        );
+        FAST_CTX.c0ec_track_ptr = 0u32;
+    }
+}
+
+pub fn sync_ctx(mmu: &Mmu) {
+    FAST_CTX.main_ram = mmu.main_ram_ptr();
+    FAST_CTX.key_latch_ptr = mmu.key_latch_ptr();
+    FAST_CTX.any_aux_read = if mmu.is_any_aux_read() { 1u8 } else { 0u8 };
+    FAST_CTX.any_aux_write = if mmu.is_any_aux_write() { 1u8 } else { 0u8 };
+    if mmu.is_any_aux_read() {
+        FAST_CTX.rom_lc_adj = 0u32;
+    } else if !mmu.is_lc_read_ram() {
+        FAST_CTX.rom_lc_adj = mmu.rom_ptr() -% 0xD000u32;
+    } else if mmu.is_lc_bank2() {
+        FAST_CTX.rom_lc_adj = mmu.lc_hi_ptr() -% 0xD000u32;
+    } else {
+        // Bank 1 ($D000-$DFFF) differs from $E000-$FFFF -> route $D000+ reads through slow path
+        FAST_CTX.rom_lc_adj = 0u32;
+    }
+}
+
+// Cold-path bridge: resolve physical PC pointer for any 16-bit virtual PC and update pc_virt_delta.
+pub fn bridge_recalc_pc(virt_pc: u16) -> u32 {
+    let phys: u32 = if virt_pc < 0xC000u16 {
+        super::MMU.main_ram_ptr() +% (virt_pc as u32)
+    } else if virt_pc >= 0xC600u16 && virt_pc < 0xC700u16 && super::MMU.is_disk2_rom_loaded() {
+        super::MMU.disk2_rom_ptr() +% ((virt_pc -% 0xC600u16) as u32)
+    } else if virt_pc >= 0xD000u16 {
+        if !super::MMU.is_lc_read_ram() {
+            super::MMU.rom_ptr() +% ((virt_pc -% 0xD000u16) as u32)
+        } else if virt_pc < 0xE000u16 && !super::MMU.is_lc_bank2() {
+            super::MMU.lc_b1_ptr() +% ((virt_pc -% 0xD000u16) as u32)
+        } else {
+            super::MMU.lc_hi_ptr() +% ((virt_pc -% 0xD000u16) as u32)
+        }
+    } else {
+        super::MMU.main_ram_ptr()
+    };
+    FAST_CTX.pc_virt_delta = (virt_pc as u32) -% phys;
+    phys
+}
+
+// Cold-path bridge: slow memory/I/O read with exact Disk II cycle sync.
+pub fn bridge_slow_read(addr: u16, now_cycle: u32) -> u8 {
+    flush_fast_c0ec();
+    if likely(addr == 0xC0ECu16) {
+        let v: u8 = disk2::slot6_read_c0ec(now_cycle);
+        let ptr: u32 = disk2::slot6_c0ec_track_ptr();
+        if ptr != 0u32 {
+            FAST_CTX.c0ec_track_ptr = ptr;
+            FAST_CTX.c0ec_base_cycle = disk2::slot6_get_base_cycle();
+            FAST_CTX.c0ec_base_pos = disk2::slot6_get_base_pos();
+            FAST_CTX.c0ec_has_read = 1u8;
+        }
+        return v;
+    }
+    super::MMU.set_disk_cycle(now_cycle);
+    let v: u8 = super::MMU.read_u8(addr);
+    if addr >= 0xC080u16 && addr <= 0xC08Fu16 {
+        sync_ctx(&super::MMU);
+    }
+    v
+}
+
+// Cold-path bridge: slow memory/video-dirty/I/O write with exact Disk II cycle sync.
+pub fn bridge_slow_write(addr: u16, val: u8, now_cycle: u32) {
+    flush_fast_c0ec();
+    super::MMU.set_disk_cycle(now_cycle);
+    super::MMU.write_u8(addr, val);
+    if addr >= 0xC000u16 && addr <= 0xC08Fu16 {
+        sync_ctx(&super::MMU);
+    }
+}
+
+// Cold-path bridge: exact NMOS BCD ADC -> returns (new_p << 8) | new_a.
+pub fn bridge_bcd_adc(a: u8, val: u8, p: u8) -> u16 {
+    let c: u16 = if (p & FLAG_C) != 0u8 { 1u16 } else { 0u16 };
+    let bin_sum: u16 = (a as u16) +% (val as u16) +% c;
+    let mut lo: u16 = ((a & 0x0Fu8) as u16) +% ((val & 0x0Fu8) as u16) +% c;
+    if lo > 9u16 {
+        lo = lo +% 6u16;
+    }
+    let mut hi: u16 = ((a >> 4u8) as u16) +% ((val >> 4u8) as u16) +% (if lo > 15u16 { 1u16 } else { 0u16 });
+    let mut np: u8 = p & !(FLAG_C | FLAG_V | FLAG_N | FLAG_Z);
+    if (bin_sum & 0x00FFu16) == 0u16 {
+        np = np | FLAG_Z;
+    }
+    if (hi & 0x08u16) != 0u16 {
+        np = np | FLAG_N;
+    }
+    let hi_byte: u8 = ((hi << 4u16) & 0xFFu16) as u8;
+    if ((!(a ^ val)) & (a ^ hi_byte) & 0x80u8) != 0u8 {
+        np = np | FLAG_V;
+    }
+    if hi > 9u16 {
+        hi = hi +% 6u16;
+    }
+    if hi > 15u16 {
+        np = np | FLAG_C;
+    }
+    let na: u8 = (((hi & 0x0Fu16) << 4u16) | (lo & 0x0Fu16)) as u8;
+    ((np as u16) << 8u16) | (na as u16)
+}
+
+// Cold-path bridge: exact NMOS BCD SBC -> returns (new_p << 8) | new_a.
+pub fn bridge_bcd_sbc(a: u8, val: u8, p: u8) -> u16 {
+    let c: u16 = if (p & FLAG_C) != 0u8 { 1u16 } else { 0u16 };
+    let borrow: i16 = if c != 0u16 { 0i16 } else { 1i16 };
+    let inv: u8 = val ^ 0xFFu8;
+    let bin_diff: u16 = (a as u16) +% (inv as u16) +% c;
+    let bin_res: u8 = (bin_diff & 0x00FFu16) as u8;
+    let mut lo: i16 = ((a & 0x0Fu8) as i16) -% ((val & 0x0Fu8) as i16) -% borrow;
+    let mut hi: i16 = ((a >> 4u8) as i16) -% ((val >> 4u8) as i16);
+    if lo < 0i16 {
+        lo = lo -% 6i16;
+        hi = hi -% 1i16;
+    }
+    if hi < 0i16 {
+        hi = hi -% 6i16;
+    }
+    let mut np: u8 = p & !(FLAG_C | FLAG_V | FLAG_N | FLAG_Z);
+    if bin_diff > 0x00FFu16 {
+        np = np | FLAG_C;
+    }
+    if ((!(a ^ inv)) & (a ^ bin_res) & 0x80u8) != 0u8 {
+        np = np | FLAG_V;
+    }
+    if bin_res == 0u8 {
+        np = np | FLAG_Z;
+    }
+    if (bin_res & 0x80u8) != 0u8 {
+        np = np | FLAG_N;
+    }
+    let na: u8 = ((((hi as u16) & 0x000Fu16) << 4u16) | ((lo as u16) & 0x000Fu16)) as u8;
+    ((np as u16) << 8u16) | (na as u16)
+}
+
+// Keep cold bridges live with non-constant args (2 call sites each) so Aun emits standalone symbols.
+static mut BRIDGE_KEEP: u32 = 0u32;
+
+pub fn init_fast_core(cpu: &mut Cpu6502, mmu: &Mmu) {
+    FAST_CTX.cpu_ptr = addr_of(*cpu) as u32;
+    sync_ctx(mmu);
+    if unlikely(BRIDGE_KEEP == 0xDEADBEEFu32) {
+        let a16: u16 = BRIDGE_KEEP as u16;
+        let b8: u8 = BRIDGE_KEEP as u8;
+        let c8: u8 = (BRIDGE_KEEP >> 8u32) as u8;
+        let d8: u8 = (BRIDGE_KEEP >> 16u32) as u8;
+        BRIDGE_KEEP = bridge_recalc_pc(a16) +% (bridge_slow_read(a16, BRIDGE_KEEP) as u32);
+        bridge_slow_write(a16, b8, BRIDGE_KEEP);
+        BRIDGE_KEEP = BRIDGE_KEEP +% (bridge_bcd_adc(b8, c8, d8) as u32) +% (bridge_bcd_sbc(b8, c8, d8) as u32);
+    }
+    if unlikely(BRIDGE_KEEP == 0xCAFEBABEu32) {
+        let a16: u16 = (BRIDGE_KEEP +% 1u32) as u16;
+        let b8: u8 = (BRIDGE_KEEP +% 2u32) as u8;
+        let c8: u8 = (BRIDGE_KEEP >> 4u32) as u8;
+        let d8: u8 = (BRIDGE_KEEP >> 12u32) as u8;
+        BRIDGE_KEEP = bridge_recalc_pc(a16) +% (bridge_slow_read(a16, BRIDGE_KEEP) as u32);
+        bridge_slow_write(a16, b8, BRIDGE_KEEP);
+        BRIDGE_KEEP = BRIDGE_KEEP +% (bridge_bcd_adc(b8, c8, d8) as u32) +% (bridge_bcd_sbc(b8, c8, d8) as u32);
+    }
+}
+
+pub fn run_slice_fast(cpu: &mut Cpu6502, mmu: &mut Mmu, budget: i16) -> u16 {
+    let ctx_ptr: u32 = addr_of(FAST_CTX.main_ram) as u32;
+    FAST_CTX.cpu_ptr = addr_of(*cpu) as u32;
+    sync_ctx(mmu);
+    let mut used: u16 = 0u16;
+    let b_u32: u32 = (budget as u16) as u32;
+    unsafe {
+        asm!(
+            "
+            movem.l d2-d7/a2-a4/a6, -(sp)
+            movea.l d1, a6
+            move.w  d0, d7
+            movea.l 16(a6), a0
+            ; slice_end_cycles = cpu.total_cycles + budget
+            move.l  (a0), d0
+            move.w  d7, d1
+            ext.l   d1
+            add.l   d1, d0
+            move.l  d0, 12(a6)
+            ; Load 6502 registers from Cpu6502
+            moveq   #0, d4
+            move.b  8(a0), d4
+            moveq   #0, d5
+            move.b  9(a0), d5
+            moveq   #0, d6
+            move.b  10(a0), d6
+            moveq   #0, d3
+            move.w  #$0100, d3
+            move.b  11(a0), d3
+            moveq   #0, d2
+            move.b  12(a0), d2
+            ori.b   #$20, d2
+            ; Load memory bases & jump table
+            movea.l 0(a6), a2
+            movea.l 4(a6), a3
+            lea     __c65_jtbl(pc), a4
+            ; Resolve initial physical PC in a1
+            moveq   #0, d0
+            move.w  4(a0), d0
+            bsr     __c65_set_pc
+            ; Enter main dispatch loop
+            tst.w   d7
+            ble     __c65_exit
+
+__c65_next:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.w   d0, d0
+            move.w  (a4, d0.w), d0
+            jmp     (a4, d0.w)
+
+__c65_done2:
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__c65_done3:
+            subq.w  #3, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__c65_done4:
+            subq.w  #4, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__c65_done5:
+            subq.w  #5, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__c65_done6:
+            subq.w  #6, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__c65_done7:
+            subq.w  #7, d7
+            bgt     __c65_next
+            bra     __c65_exit
+
+; ============================================================================
+; Core helpers: PC, Memory Read/Write, Stack, NZ flags, Addressing Modes
+; ============================================================================
+
+; Set a1 = physical PC for virtual PC in d0.w (upper 16 bits of d0 must be 0)
+__c65_set_pc:
+            cmpi.w  #$C000, d0
+            bcc     __c65_set_pc_hi
+            tst.b   20(a6)
+            bne     __c65_set_pc_slow
+            movea.l a2, a1
+            adda.l  d0, a1
+            move.l  a2, d1
+            neg.l   d1
+            move.l  d1, 8(a6)
+            rts
+__c65_set_pc_hi:
+            cmpi.w  #$D000, d0
+            bcs     __c65_set_pc_slow
+            move.l  a3, d1
+            beq     __c65_set_pc_slow
+            movea.l a3, a1
+            adda.l  d0, a1
+            neg.l   d1
+            move.l  d1, 8(a6)
+            rts
+__c65_set_pc_slow:
+            movem.l d2-d7/a2-a4/a6, -(sp)
+            jsr     __fn_cpu6502_m68k__bridge_recalc_pc
+            movea.l d0, a1
+            movem.l (sp)+, d2-d7/a2-a4/a6
+            rts
+
+; Read byte from d0.l (0..65535) -> d1.l (0..255). Preserves d0.l.
+__c65_rd:
+            cmpi.w  #$C000, d0
+            bcc     __c65_rd_hi
+            tst.b   20(a6)
+            bne     __c65_rd_slow
+            moveq   #0, d1
+            move.b  (a2, d0.l), d1
+            rts
+__c65_rd_hi:
+            cmpi.w  #$D000, d0
+            bcs     __c65_rd_io
+            move.l  a3, d1
+            beq     __c65_rd_slow
+            moveq   #0, d1
+            move.b  (a3, d0.l), d1
+            rts
+__c65_rd_io:
+            ; Fast path for $C0EC Disk II nibble polling (cached track hit -> zero movem/Aun call!)
+            cmpi.w  #$C0EC, d0
+            beq     __c65_rd_c0ec
+            ; Fast path for $C000 keyboard latch polling
+            cmpi.w  #$C000, d0
+            bne     __c65_rd_slow
+            movea.l 24(a6), a0
+            moveq   #0, d1
+            move.b  (a0), d1
+            rts
+__c65_rd_c0ec:
+            move.l  28(a6), d1
+            beq     __c65_rd_slow
+            movea.l d1, a0
+            move.w  d7, d1
+            ext.l   d1
+            neg.l   d1
+            add.l   12(a6), d1
+            move.l  d1, -(sp)
+            sub.l   32(a6), d1
+            move.l  d1, -(sp)
+            lsr.l   #5, d1
+            beq     __c65_c0ec_same
+            cmpi.l  #6656, d1
+            bcc     __c65_c0ec_slow_pop
+            add.w   36(a6), d1
+            cmpi.w  #6656, d1
+            bcs     __c65_c0ec_nowrap
+            subi.w  #6656, d1
+__c65_c0ec_nowrap:
+            move.w  d1, 36(a6)
+            move.l  (sp)+, d1
+            andi.l  #31, d1
+            neg.l   d1
+            add.l   (sp)+, d1
+            move.l  d1, 32(a6)
+            move.b  #1, 38(a6)
+            moveq   #0, d1
+            move.w  36(a6), d1
+            move.b  (a0, d1.w), d1
+            andi.l  #$000000FF, d1
+            rts
+__c65_c0ec_same:
+            addq.l  #8, sp
+            moveq   #0, d1
+            move.w  36(a6), d1
+            move.b  (a0, d1.w), d1
+            andi.l  #$0000007F, d1
+            rts
+__c65_c0ec_slow_pop:
+            addq.l  #8, sp
+            bra     __c65_rd_slow
+__c65_rd_slow:
+            ; compute now_cycle = slice_end_cycles - ext.l(d7)
+            move.w  d7, d1
+            ext.l   d1
+            neg.l   d1
+            add.l   12(a6), d1
+            movem.l d0/d2-d4/a1-a3, -(sp)
+            jsr     __fn_cpu6502_m68k__bridge_slow_read
+            moveq   #0, d1
+            move.b  d0, d1
+            movem.l (sp)+, d0/d2-d4/a1-a3
+            ; Fast return for $C0EC (Disk II latch never changes LC/PC!)
+            cmpi.w  #$C0EC, d0
+            beq     __c65_rd_slow_ret
+            movea.l 4(a6), a3
+            ; If $C080-$C08F Language Card switch was touched, re-anchor PC
+            cmpi.w  #$C080, d0
+            bcs     __c65_rd_slow_ret
+            cmpi.w  #$C090, d0
+            bcc     __c65_rd_slow_ret
+            move.l  d0, -(sp)
+            move.l  d1, -(sp)
+            move.l  a1, d0
+            add.l   8(a6), d0
+            andi.l  #$0000FFFF, d0
+            bsr     __c65_set_pc
+            move.l  (sp)+, d1
+            move.l  (sp)+, d0
+__c65_rd_slow_ret:
+            rts
+
+; Write byte d1.b to d0.l (0..65535). Preserves d0.l.
+__c65_wr:
+            cmpi.w  #$C000, d0
+            bcc     __c65_wr_slow
+            tst.b   21(a6)
+            bne     __c65_wr_slow
+            cmpi.w  #$0400, d0
+            bcs     __c65_wr_fast
+            cmpi.w  #$6000, d0
+            bcc     __c65_wr_fast
+            cmpi.w  #$0800, d0
+            bcs     __c65_wr_slow
+            cmpi.w  #$2000, d0
+            bcc     __c65_wr_slow
+__c65_wr_fast:
+            move.b  d1, (a2, d0.l)
+            rts
+__c65_wr_slow:
+            movem.l d0-d7/a1-a4/a6, -(sp)
+            ; d0 = addr, d1 = val, d2 = now_cycle
+            andi.l  #$000000FF, d1
+            move.w  d7, d2
+            ext.l   d2
+            neg.l   d2
+            add.l   12(a6), d2
+            jsr     __fn_cpu6502_m68k__bridge_slow_write
+            movem.l (sp)+, d0-d7/a1-a4/a6
+            movea.l 4(a6), a3
+            cmpi.w  #$C000, d0
+            bcs     __c65_wr_slow_ret
+            cmpi.w  #$C090, d0
+            bcc     __c65_wr_slow_ret
+            move.l  d0, -(sp)
+            move.l  a1, d0
+            add.l   8(a6), d0
+            andi.l  #$0000FFFF, d0
+            bsr     __c65_set_pc
+            move.l  (sp)+, d0
+__c65_wr_slow_ret:
+            rts
+
+; Push d1.b to 6502 stack
+__c65_push:
+            tst.b   21(a6)
+            bne     __c65_push_slow
+            move.b  d1, (a2, d3.w)
+            subq.b  #1, d3
+            rts
+__c65_push_slow:
+            moveq   #0, d0
+            move.w  d3, d0
+            bsr     __c65_wr
+            subq.b  #1, d3
+            rts
+
+; Pull 6502 stack -> d1.l (0..255)
+__c65_pull:
+            addq.b  #1, d3
+            tst.b   20(a6)
+            bne     __c65_pull_slow
+            moveq   #0, d1
+            move.b  (a2, d3.w), d1
+            rts
+__c65_pull_slow:
+            moveq   #0, d0
+            move.w  d3, d0
+            bra     __c65_rd
+
+; Update N and Z flags in d2 from d1.b
+__c65_set_nz:
+            andi.b  #$7D, d2
+            tst.b   d1
+            bne     __c65_nz_chk_n
+            ori.b   #$02, d2
+            rts
+__c65_nz_chk_n:
+            bpl     __c65_nz_done
+            ori.b   #$80, d2
+__c65_nz_done:
+            rts
+
+; Addressing mode helpers -> return effective address in d0.l (0..65535)
+__c65_ea_abs:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            moveq   #0, d1
+            move.b  (a1)+, d1
+            lsl.w   #8, d1
+            or.w    d1, d0
+            rts
+
+__c65_ea_absx:
+            bsr     __c65_ea_abs
+            add.w   d5, d0
+            andi.l  #$0000FFFF, d0
+            rts
+
+__c65_ea_absx_p:
+            bsr     __c65_ea_abs
+            move.w  d0, d1
+            add.w   d5, d0
+            andi.l  #$0000FFFF, d0
+            eor.w   d0, d1
+            andi.w  #$FF00, d1
+            beq     __c65_ea_np1
+            subq.w  #1, d7
+__c65_ea_np1:
+            rts
+
+__c65_ea_absy:
+            bsr     __c65_ea_abs
+            add.w   d6, d0
+            andi.l  #$0000FFFF, d0
+            rts
+
+__c65_ea_absy_p:
+            bsr     __c65_ea_abs
+            move.w  d0, d1
+            add.w   d6, d0
+            andi.l  #$0000FFFF, d0
+            eor.w   d0, d1
+            andi.w  #$FF00, d1
+            beq     __c65_ea_np2
+            subq.w  #1, d7
+__c65_ea_np2:
+            rts
+
+__c65_ea_indx:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            bsr     __c65_rd
+            move.w  d1, -(sp)
+            addq.b  #1, d0
+            bsr     __c65_rd
+            lsl.w   #8, d1
+            or.w    (sp)+, d1
+            moveq   #0, d0
+            move.w  d1, d0
+            rts
+
+__c65_ea_indy:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            move.w  d1, -(sp)
+            addq.b  #1, d0
+            bsr     __c65_rd
+            lsl.w   #8, d1
+            or.w    (sp)+, d1
+            moveq   #0, d0
+            move.w  d1, d0
+            add.w   d6, d0
+            andi.l  #$0000FFFF, d0
+            rts
+
+__c65_ea_indy_p:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            move.w  d1, -(sp)
+            addq.b  #1, d0
+            bsr     __c65_rd
+            lsl.w   #8, d1
+            or.w    (sp)+, d1
+            moveq   #0, d0
+            move.w  d1, d0
+            add.w   d6, d0
+            andi.l  #$0000FFFF, d0
+            eor.w   d0, d1
+            andi.w  #$FF00, d1
+            beq     __c65_ea_np3
+            subq.w  #1, d7
+__c65_ea_np3:
+            rts
+
+; ============================================================================
+; ALU helpers (operate on d1.b)
+; ============================================================================
+__c65_do_adc:
+            btst    #3, d2
+            bne     __c65_do_adc_bcd
+            move.w  d4, d0
+            andi.w  #$00FF, d1
+            add.w   d1, d0
+            btst    #0, d2
+            beq     __c65_adc_nc
+            addq.w  #1, d0
+__c65_adc_nc:
+            ; Compute V = (~(A ^ val) & (A ^ res)) & 0x80
+            andi.b  #$3C, d2
+            move.b  d4, -(sp)
+            move.b  d1, -(sp)
+            move.b  d0, d4
+            ; Carry
+            cmpi.w  #$0100, d0
+            bcs     __c65_adc_c0
+            ori.b   #$01, d2
+__c65_adc_c0:
+            ; Overflow
+            move.b  (sp)+, d1
+            move.b  (sp)+, d0
+            eor.b   d0, d1
+            not.b   d1
+            eor.b   d4, d0
+            and.b   d0, d1
+            bpl     __c65_adc_v0
+            ori.b   #$40, d2
+__c65_adc_v0:
+            moveq   #0, d1
+            move.b  d4, d1
+            bra     __c65_set_nz
+__c65_do_adc_bcd:
+            movem.l d2-d7/a1-a4/a6, -(sp)
+            moveq   #0, d0
+            move.b  d4, d0
+            andi.l  #$000000FF, d1
+            andi.l  #$000000FF, d2
+            jsr     __fn_cpu6502_m68k__bridge_bcd_adc
+            movem.l (sp)+, d2-d7/a1-a4/a6
+            moveq   #0, d4
+            move.b  d0, d4
+            lsr.w   #8, d0
+            move.b  d0, d2
+            rts
+
+__c65_do_sbc:
+            btst    #3, d2
+            bne     __c65_do_sbc_bcd
+            eori.b  #$FF, d1
+            bra     __c65_do_adc
+__c65_do_sbc_bcd:
+            movem.l d2-d7/a1-a4/a6, -(sp)
+            moveq   #0, d0
+            move.b  d4, d0
+            andi.l  #$000000FF, d1
+            andi.l  #$000000FF, d2
+            jsr     __fn_cpu6502_m68k__bridge_bcd_sbc
+            movem.l (sp)+, d2-d7/a1-a4/a6
+            moveq   #0, d4
+            move.b  d0, d4
+            lsr.w   #8, d0
+            move.b  d0, d2
+            rts
+
+; Compare reg in d0.b with d1.b
+__c65_do_cmp:
+            andi.b  #$7C, d2
+            cmp.b   d1, d0
+            bcs     __c65_cmp_nc
+            ori.b   #$01, d2
+__c65_cmp_nc:
+            sub.b   d1, d0
+            bne     __c65_cmp_nz
+            ori.b   #$02, d2
+            rts
+__c65_cmp_nz:
+            bpl     __c65_cmp_ret
+            ori.b   #$80, d2
+__c65_cmp_ret:
+            rts
+
+; Branch helper (entered when condition is TRUE; reads signed rel byte from (a1)+)
+__c65_branch_taken:
+            move.b  (a1)+, d0
+            ext.w   d0
+            move.l  a1, d1
+            add.l   8(a6), d1
+            adda.w  d0, a1
+            move.l  a1, d0
+            add.l   8(a6), d0
+            eor.w   d1, d0
+            andi.w  #$FF00, d0
+            bne     __c65_done4
+            subq.w  #3, d7
+            bgt     __c65_next
+            bra     __c65_exit
+
+__c65_branch_not:
+            addq.l  #1, a1
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
+
+; ============================================================================
+; Opcode handlers (all 151 official NMOS 6502 opcodes)
+; ============================================================================
+
+; --- LDA ---
+__op_A9:
+            moveq   #0, d4
+            move.b  (a1)+, d4
+            andi.b  #$7D, d2
+            tst.b   d4
+            bne     __op_A9_n
+            ori.b   #$02, d2
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_A9_n:
+            bpl     __op_A9_d
+            ori.b   #$80, d2
+__op_A9_d:
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_A5:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            tst.b   20(a6)
+            bne     __op_A5_s
+            move.b  (a2, d0.w), d4
+            bra     __op_A5_f
+__op_A5_s:
+            bsr     __c65_rd
+            move.b  d1, d4
+__op_A5_f:
+            andi.b  #$7D, d2
+            tst.b   d4
+            bne     __op_A5_n
+            ori.b   #$02, d2
+            subq.w  #3, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_A5_n:
+            bpl     __op_A5_d
+            ori.b   #$80, d2
+__op_A5_d:
+            subq.w  #3, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_B5:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            bsr     __c65_rd
+            move.b  d1, d4
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_AD:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            move.b  d1, d4
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_BD:
+            bsr     __c65_ea_absx_p
+            bsr     __c65_rd
+            move.b  d1, d4
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_B9:
+            bsr     __c65_ea_absy_p
+            bsr     __c65_rd
+            move.b  d1, d4
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_A1:
+            bsr     __c65_ea_indx
+            bsr     __c65_rd
+            move.b  d1, d4
+            bsr     __c65_set_nz
+            bra     __c65_done6
+__op_B1:
+            bsr     __c65_ea_indy_p
+            bsr     __c65_rd
+            move.b  d1, d4
+            bsr     __c65_set_nz
+            bra     __c65_done5
+
+; --- LDX ---
+__op_A2:
+            moveq   #0, d5
+            move.b  (a1)+, d5
+            move.b  d5, d1
+            bsr     __c65_set_nz
+            bra     __c65_done2
+__op_A6:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            move.b  d1, d5
+            bsr     __c65_set_nz
+            bra     __c65_done3
+__op_B6:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d6, d0
+            bsr     __c65_rd
+            move.b  d1, d5
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_AE:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            move.b  d1, d5
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_BE:
+            bsr     __c65_ea_absy_p
+            bsr     __c65_rd
+            move.b  d1, d5
+            bsr     __c65_set_nz
+            bra     __c65_done4
+
+; --- LDY ---
+__op_A0:
+            moveq   #0, d6
+            move.b  (a1)+, d6
+            move.b  d6, d1
+            bsr     __c65_set_nz
+            bra     __c65_done2
+__op_A4:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            move.b  d1, d6
+            bsr     __c65_set_nz
+            bra     __c65_done3
+__op_B4:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            bsr     __c65_rd
+            move.b  d1, d6
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_AC:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            move.b  d1, d6
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_BC:
+            bsr     __c65_ea_absx_p
+            bsr     __c65_rd
+            move.b  d1, d6
+            bsr     __c65_set_nz
+            bra     __c65_done4
+
+; --- STA ---
+__op_85:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            tst.b   21(a6)
+            bne     __op_85_s
+            move.b  d4, (a2, d0.w)
+            subq.w  #3, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_85_s:
+            move.b  d4, d1
+            bsr     __c65_wr
+            bra     __c65_done3
+__op_95:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            move.b  d4, d1
+            bsr     __c65_wr
+            bra     __c65_done4
+__op_8D:
+            bsr     __c65_ea_abs
+            move.b  d4, d1
+            bsr     __c65_wr
+            bra     __c65_done4
+__op_9D:
+            bsr     __c65_ea_absx
+            move.b  d4, d1
+            bsr     __c65_wr
+            bra     __c65_done5
+__op_99:
+            bsr     __c65_ea_absy
+            move.b  d4, d1
+            bsr     __c65_wr
+            bra     __c65_done5
+__op_81:
+            bsr     __c65_ea_indx
+            move.b  d4, d1
+            bsr     __c65_wr
+            bra     __c65_done6
+__op_91:
+            bsr     __c65_ea_indy
+            move.b  d4, d1
+            bsr     __c65_wr
+            bra     __c65_done6
+
+; --- STX ---
+__op_86:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            move.b  d5, d1
+            bsr     __c65_wr
+            bra     __c65_done3
+__op_96:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d6, d0
+            move.b  d5, d1
+            bsr     __c65_wr
+            bra     __c65_done4
+__op_8E:
+            bsr     __c65_ea_abs
+            move.b  d5, d1
+            bsr     __c65_wr
+            bra     __c65_done4
+
+; --- STY ---
+__op_84:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            move.b  d6, d1
+            bsr     __c65_wr
+            bra     __c65_done3
+__op_94:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            move.b  d6, d1
+            bsr     __c65_wr
+            bra     __c65_done4
+__op_8C:
+            bsr     __c65_ea_abs
+            move.b  d6, d1
+            bsr     __c65_wr
+            bra     __c65_done4
+
+; --- Transfers ---
+__op_AA:
+            move.b  d4, d5
+            move.b  d5, d1
+            bsr     __c65_set_nz
+            bra     __c65_done2
+__op_8A:
+            move.b  d5, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done2
+__op_A8:
+            move.b  d4, d6
+            move.b  d6, d1
+            bsr     __c65_set_nz
+            bra     __c65_done2
+__op_98:
+            move.b  d6, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done2
+__op_BA:
+            move.b  d3, d5
+            move.b  d5, d1
+            bsr     __c65_set_nz
+            bra     __c65_done2
+__op_9A:
+            move.b  d5, d3
+            bra     __c65_done2
+
+; --- Stack ---
+__op_48:
+            move.b  d4, d1
+            bsr     __c65_push
+            bra     __c65_done3
+__op_68:
+            bsr     __c65_pull
+            move.b  d1, d4
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_08:
+            move.b  d2, d1
+            ori.b   #$30, d1
+            bsr     __c65_push
+            bra     __c65_done3
+__op_28:
+            bsr     __c65_pull
+            andi.b  #$EF, d1
+            ori.b   #$20, d1
+            move.b  d1, d2
+            bra     __c65_done4
+
+; --- ORA ---
+__op_09:
+            or.b    (a1)+, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done2
+__op_05:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            or.b    d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done3
+__op_15:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            bsr     __c65_rd
+            or.b    d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_0D:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            or.b    d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_1D:
+            bsr     __c65_ea_absx_p
+            bsr     __c65_rd
+            or.b    d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_19:
+            bsr     __c65_ea_absy_p
+            bsr     __c65_rd
+            or.b    d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_01:
+            bsr     __c65_ea_indx
+            bsr     __c65_rd
+            or.b    d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done6
+__op_11:
+            bsr     __c65_ea_indy_p
+            bsr     __c65_rd
+            or.b    d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done5
+
+; --- AND ---
+__op_29:
+            and.b   (a1)+, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done2
+__op_25:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            and.b   d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done3
+__op_35:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            bsr     __c65_rd
+            and.b   d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_2D:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            and.b   d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_3D:
+            bsr     __c65_ea_absx_p
+            bsr     __c65_rd
+            and.b   d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_39:
+            bsr     __c65_ea_absy_p
+            bsr     __c65_rd
+            and.b   d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_21:
+            bsr     __c65_ea_indx
+            bsr     __c65_rd
+            and.b   d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done6
+__op_31:
+            bsr     __c65_ea_indy_p
+            bsr     __c65_rd
+            and.b   d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done5
+
+; --- EOR ---
+__op_49:
+            move.b  (a1)+, d1
+            eor.b   d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done2
+__op_45:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            eor.b   d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done3
+__op_55:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            bsr     __c65_rd
+            eor.b   d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_4D:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            eor.b   d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_5D:
+            bsr     __c65_ea_absx_p
+            bsr     __c65_rd
+            eor.b   d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_59:
+            bsr     __c65_ea_absy_p
+            bsr     __c65_rd
+            eor.b   d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done4
+__op_41:
+            bsr     __c65_ea_indx
+            bsr     __c65_rd
+            eor.b   d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done6
+__op_51:
+            bsr     __c65_ea_indy_p
+            bsr     __c65_rd
+            eor.b   d1, d4
+            move.b  d4, d1
+            bsr     __c65_set_nz
+            bra     __c65_done5
+
+; --- BIT ---
+__op_24:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            andi.b  #$3D, d2
+            move.b  d1, d0
+            andi.b  #$C0, d0
+            or.b    d0, d2
+            and.b   d4, d1
+            bne     __c65_done3
+            ori.b   #$02, d2
+            bra     __c65_done3
+__op_2C:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            andi.b  #$3D, d2
+            move.b  d1, d0
+            andi.b  #$C0, d0
+            or.b    d0, d2
+            and.b   d4, d1
+            bne     __c65_done4
+            ori.b   #$02, d2
+            bra     __c65_done4
+
+; --- ADC ---
+__op_69:
+            moveq   #0, d1
+            move.b  (a1)+, d1
+            bsr     __c65_do_adc
+            bra     __c65_done2
+__op_65:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            bsr     __c65_do_adc
+            bra     __c65_done3
+__op_75:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            bsr     __c65_rd
+            bsr     __c65_do_adc
+            bra     __c65_done4
+__op_6D:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            bsr     __c65_do_adc
+            bra     __c65_done4
+__op_7D:
+            bsr     __c65_ea_absx_p
+            bsr     __c65_rd
+            bsr     __c65_do_adc
+            bra     __c65_done4
+__op_79:
+            bsr     __c65_ea_absy_p
+            bsr     __c65_rd
+            bsr     __c65_do_adc
+            bra     __c65_done4
+__op_61:
+            bsr     __c65_ea_indx
+            bsr     __c65_rd
+            bsr     __c65_do_adc
+            bra     __c65_done6
+__op_71:
+            bsr     __c65_ea_indy_p
+            bsr     __c65_rd
+            bsr     __c65_do_adc
+            bra     __c65_done5
+
+; --- SBC ---
+__op_E9:
+            moveq   #0, d1
+            move.b  (a1)+, d1
+            bsr     __c65_do_sbc
+            bra     __c65_done2
+__op_E5:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            bsr     __c65_do_sbc
+            bra     __c65_done3
+__op_F5:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            bsr     __c65_rd
+            bsr     __c65_do_sbc
+            bra     __c65_done4
+__op_ED:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            bsr     __c65_do_sbc
+            bra     __c65_done4
+__op_FD:
+            bsr     __c65_ea_absx_p
+            bsr     __c65_rd
+            bsr     __c65_do_sbc
+            bra     __c65_done4
+__op_F9:
+            bsr     __c65_ea_absy_p
+            bsr     __c65_rd
+            bsr     __c65_do_sbc
+            bra     __c65_done4
+__op_E1:
+            bsr     __c65_ea_indx
+            bsr     __c65_rd
+            bsr     __c65_do_sbc
+            bra     __c65_done6
+__op_F1:
+            bsr     __c65_ea_indy_p
+            bsr     __c65_rd
+            bsr     __c65_do_sbc
+            bra     __c65_done5
+
+; --- CMP ---
+__op_C9:
+            moveq   #0, d1
+            move.b  (a1)+, d1
+            move.b  d4, d0
+            bsr     __c65_do_cmp
+            bra     __c65_done2
+__op_C5:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            move.b  d4, d0
+            bsr     __c65_do_cmp
+            bra     __c65_done3
+__op_D5:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            bsr     __c65_rd
+            move.b  d4, d0
+            bsr     __c65_do_cmp
+            bra     __c65_done4
+__op_CD:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            move.b  d4, d0
+            bsr     __c65_do_cmp
+            bra     __c65_done4
+__op_DD:
+            bsr     __c65_ea_absx_p
+            bsr     __c65_rd
+            move.b  d4, d0
+            bsr     __c65_do_cmp
+            bra     __c65_done4
+__op_D9:
+            bsr     __c65_ea_absy_p
+            bsr     __c65_rd
+            move.b  d4, d0
+            bsr     __c65_do_cmp
+            bra     __c65_done4
+__op_C1:
+            bsr     __c65_ea_indx
+            bsr     __c65_rd
+            move.b  d4, d0
+            bsr     __c65_do_cmp
+            bra     __c65_done6
+__op_D1:
+            bsr     __c65_ea_indy_p
+            bsr     __c65_rd
+            move.b  d4, d0
+            bsr     __c65_do_cmp
+            bra     __c65_done5
+
+; --- CPX ---
+__op_E0:
+            moveq   #0, d1
+            move.b  (a1)+, d1
+            move.b  d5, d0
+            bsr     __c65_do_cmp
+            bra     __c65_done2
+__op_E4:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            move.b  d5, d0
+            bsr     __c65_do_cmp
+            bra     __c65_done3
+__op_EC:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            move.b  d5, d0
+            bsr     __c65_do_cmp
+            bra     __c65_done4
+
+; --- CPY ---
+__op_C0:
+            moveq   #0, d1
+            move.b  (a1)+, d1
+            move.b  d6, d0
+            bsr     __c65_do_cmp
+            bra     __c65_done2
+__op_C4:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            move.b  d6, d0
+            bsr     __c65_do_cmp
+            bra     __c65_done3
+__op_CC:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            move.b  d6, d0
+            bsr     __c65_do_cmp
+            bra     __c65_done4
+
+; --- INC / DEC / INX / DEX / INY / DEY ---
+__op_E6:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            addq.b  #1, d1
+            bsr     __c65_wr
+            bsr     __c65_set_nz
+            bra     __c65_done5
+__op_F6:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            bsr     __c65_rd
+            addq.b  #1, d1
+            bsr     __c65_wr
+            bsr     __c65_set_nz
+            bra     __c65_done6
+__op_EE:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            addq.b  #1, d1
+            bsr     __c65_wr
+            bsr     __c65_set_nz
+            bra     __c65_done6
+__op_FE:
+            bsr     __c65_ea_absx
+            bsr     __c65_rd
+            addq.b  #1, d1
+            bsr     __c65_wr
+            bsr     __c65_set_nz
+            bra     __c65_done7
+
+__op_C6:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            subq.b  #1, d1
+            bsr     __c65_wr
+            bsr     __c65_set_nz
+            bra     __c65_done5
+__op_D6:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            bsr     __c65_rd
+            subq.b  #1, d1
+            bsr     __c65_wr
+            bsr     __c65_set_nz
+            bra     __c65_done6
+__op_CE:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            subq.b  #1, d1
+            bsr     __c65_wr
+            bsr     __c65_set_nz
+            bra     __c65_done6
+__op_DE:
+            bsr     __c65_ea_absx
+            bsr     __c65_rd
+            subq.b  #1, d1
+            bsr     __c65_wr
+            bsr     __c65_set_nz
+            bra     __c65_done7
+
+__op_E8:
+            addq.b  #1, d5
+            move.b  d5, d1
+            bsr     __c65_set_nz
+            bra     __c65_done2
+__op_CA:
+            subq.b  #1, d5
+            move.b  d5, d1
+            bsr     __c65_set_nz
+            bra     __c65_done2
+__op_C8:
+            addq.b  #1, d6
+            move.b  d6, d1
+            bsr     __c65_set_nz
+            bra     __c65_done2
+__op_88:
+            subq.b  #1, d6
+            move.b  d6, d1
+            bsr     __c65_set_nz
+            bra     __c65_done2
+
+; --- Shifts & Rotates helpers (operate on d1.b, update C/N/Z in d2) ---
+__c65_do_asl:
+            bclr    #0, d2
+            btst    #7, d1
+            beq     __c65_asl_c0
+            bset    #0, d2
+__c65_asl_c0:
+            lsl.b   #1, d1
+            bra     __c65_set_nz
+
+__c65_do_lsr:
+            bclr    #0, d2
+            btst    #0, d1
+            beq     __c65_lsr_c0
+            bset    #0, d2
+__c65_lsr_c0:
+            lsr.b   #1, d1
+            bra     __c65_set_nz
+
+__c65_do_rol:
+            move.b  d2, -(sp)
+            bclr    #0, d2
+            btst    #7, d1
+            beq     __c65_rol_c0
+            bset    #0, d2
+__c65_rol_c0:
+            lsl.b   #1, d1
+            btst    #0, (sp)+
+            beq     __c65_rol_in0
+            ori.b   #$01, d1
+__c65_rol_in0:
+            bra     __c65_set_nz
+
+__c65_do_ror:
+            move.b  d2, -(sp)
+            bclr    #0, d2
+            btst    #0, d1
+            beq     __c65_ror_c0
+            bset    #0, d2
+__c65_ror_c0:
+            lsr.b   #1, d1
+            btst    #0, (sp)+
+            beq     __c65_ror_in0
+            ori.b   #$80, d1
+__c65_ror_in0:
+            bra     __c65_set_nz
+
+; --- ASL ---
+__op_0A:
+            move.b  d4, d1
+            bsr     __c65_do_asl
+            move.b  d1, d4
+            bra     __c65_done2
+__op_06:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            bsr     __c65_do_asl
+            bsr     __c65_wr
+            bra     __c65_done5
+__op_16:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            bsr     __c65_rd
+            bsr     __c65_do_asl
+            bsr     __c65_wr
+            bra     __c65_done6
+__op_0E:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            bsr     __c65_do_asl
+            bsr     __c65_wr
+            bra     __c65_done6
+__op_1E:
+            bsr     __c65_ea_absx
+            bsr     __c65_rd
+            bsr     __c65_do_asl
+            bsr     __c65_wr
+            bra     __c65_done7
+
+; --- LSR ---
+__op_4A:
+            move.b  d4, d1
+            bsr     __c65_do_lsr
+            move.b  d1, d4
+            bra     __c65_done2
+__op_46:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            bsr     __c65_do_lsr
+            bsr     __c65_wr
+            bra     __c65_done5
+__op_56:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            bsr     __c65_rd
+            bsr     __c65_do_lsr
+            bsr     __c65_wr
+            bra     __c65_done6
+__op_4E:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            bsr     __c65_do_lsr
+            bsr     __c65_wr
+            bra     __c65_done6
+__op_5E:
+            bsr     __c65_ea_absx
+            bsr     __c65_rd
+            bsr     __c65_do_lsr
+            bsr     __c65_wr
+            bra     __c65_done7
+
+; --- ROL ---
+__op_2A:
+            move.b  d4, d1
+            bsr     __c65_do_rol
+            move.b  d1, d4
+            bra     __c65_done2
+__op_26:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            bsr     __c65_do_rol
+            bsr     __c65_wr
+            bra     __c65_done5
+__op_36:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            bsr     __c65_rd
+            bsr     __c65_do_rol
+            bsr     __c65_wr
+            bra     __c65_done6
+__op_2E:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            bsr     __c65_do_rol
+            bsr     __c65_wr
+            bra     __c65_done6
+__op_3E:
+            bsr     __c65_ea_absx
+            bsr     __c65_rd
+            bsr     __c65_do_rol
+            bsr     __c65_wr
+            bra     __c65_done7
+
+; --- ROR ---
+__op_6A:
+            move.b  d4, d1
+            bsr     __c65_do_ror
+            move.b  d1, d4
+            bra     __c65_done2
+__op_66:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            bsr     __c65_rd
+            bsr     __c65_do_ror
+            bsr     __c65_wr
+            bra     __c65_done5
+__op_76:
+            moveq   #0, d0
+            move.b  (a1)+, d0
+            add.b   d5, d0
+            bsr     __c65_rd
+            bsr     __c65_do_ror
+            bsr     __c65_wr
+            bra     __c65_done6
+__op_6E:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            bsr     __c65_do_ror
+            bsr     __c65_wr
+            bra     __c65_done6
+__op_7E:
+            bsr     __c65_ea_absx
+            bsr     __c65_rd
+            bsr     __c65_do_ror
+            bsr     __c65_wr
+            bra     __c65_done7
+
+; --- Branches ---
+__op_10:
+            btst    #7, d2
+            beq     __c65_branch_taken
+            bra     __c65_branch_not
+__op_30:
+            btst    #7, d2
+            bne     __c65_branch_taken
+            bra     __c65_branch_not
+__op_50:
+            btst    #6, d2
+            beq     __c65_branch_taken
+            bra     __c65_branch_not
+__op_70:
+            btst    #6, d2
+            bne     __c65_branch_taken
+            bra     __c65_branch_not
+__op_90:
+            btst    #0, d2
+            beq     __c65_branch_taken
+            bra     __c65_branch_not
+__op_B0:
+            btst    #0, d2
+            bne     __c65_branch_taken
+            bra     __c65_branch_not
+__op_D0:
+            btst    #1, d2
+            beq     __c65_branch_taken
+            bra     __c65_branch_not
+__op_F0:
+            btst    #1, d2
+            bne     __c65_branch_taken
+            bra     __c65_branch_not
+
+; --- Jumps & Subroutines ---
+__op_4C:
+            bsr     __c65_ea_abs
+            bsr     __c65_set_pc
+            bra     __c65_done3
+__op_6C:
+            bsr     __c65_ea_abs
+            bsr     __c65_rd
+            move.w  d1, -(sp)
+            ; NMOS 6502 page-wrap bug: increment only low byte of pointer
+            addq.b  #1, d0
+            bsr     __c65_rd
+            lsl.w   #8, d1
+            or.w    (sp)+, d1
+            moveq   #0, d0
+            move.w  d1, d0
+            bsr     __c65_set_pc
+            bra     __c65_done5
+__op_20:
+            bsr     __c65_ea_abs
+            move.l  d0, -(sp)
+            ; ret_addr = (current virtual PC) - 1
+            move.l  a1, d0
+            add.l   8(a6), d0
+            subq.w  #1, d0
+            move.w  d0, -(sp)
+            lsr.w   #8, d0
+            move.b  d0, d1
+            bsr     __c65_push
+            move.w  (sp)+, d0
+            move.b  d0, d1
+            bsr     __c65_push
+            move.l  (sp)+, d0
+            bsr     __c65_set_pc
+            bra     __c65_done6
+__op_60:
+            bsr     __c65_pull
+            move.w  d1, -(sp)
+            bsr     __c65_pull
+            lsl.w   #8, d1
+            or.w    (sp)+, d1
+            addq.w  #1, d1
+            moveq   #0, d0
+            move.w  d1, d0
+            bsr     __c65_set_pc
+            bra     __c65_done6
+__op_00:
+            addq.l  #1, a1
+            move.l  a1, d0
+            add.l   8(a6), d0
+            move.w  d0, -(sp)
+            lsr.w   #8, d0
+            move.b  d0, d1
+            bsr     __c65_push
+            move.w  (sp)+, d0
+            move.b  d0, d1
+            bsr     __c65_push
+            move.b  d2, d1
+            ori.b   #$30, d1
+            bsr     __c65_push
+            ori.b   #$04, d2
+            move.l  #$0000FFFE, d0
+            bsr     __c65_rd
+            move.w  d1, -(sp)
+            move.l  #$0000FFFF, d0
+            bsr     __c65_rd
+            lsl.w   #8, d1
+            or.w    (sp)+, d1
+            moveq   #0, d0
+            move.w  d1, d0
+            bsr     __c65_set_pc
+            bra     __c65_done7
+__op_40:
+            bsr     __c65_pull
+            andi.b  #$EF, d1
+            ori.b   #$20, d1
+            move.b  d1, d2
+            bsr     __c65_pull
+            move.w  d1, -(sp)
+            bsr     __c65_pull
+            lsl.w   #8, d1
+            or.w    (sp)+, d1
+            moveq   #0, d0
+            move.w  d1, d0
+            bsr     __c65_set_pc
+            bra     __c65_done6
+
+; --- Flag ops & NOP ---
+__op_18:
+            bclr    #0, d2
+            bra     __c65_done2
+__op_38:
+            bset    #0, d2
+            bra     __c65_done2
+__op_58:
+            bclr    #2, d2
+            bra     __c65_done2
+__op_78:
+            bset    #2, d2
+            bra     __c65_done2
+__op_B8:
+            bclr    #6, d2
+            bra     __c65_done2
+__op_D8:
+            bclr    #3, d2
+            bra     __c65_done2
+__op_F8:
+            bset    #3, d2
+            bra     __c65_done2
+__op_EA:
+            bra     __c65_done2
+
+; ============================================================================
+; Slice exit: save 6502 state back to Cpu6502 and return used cycles in d0
+; ============================================================================
+__c65_exit:
+            movea.l 16(a6), a0
+            ; virt_pc = (a1 + pc_virt_delta) & 0xFFFF
+            move.l  a1, d0
+            add.l   8(a6), d0
+            move.w  d0, 4(a0)
+            move.w  d7, 6(a0)
+            move.b  d4, 8(a0)
+            move.b  d5, 9(a0)
+            move.b  d6, 10(a0)
+            move.b  d3, 11(a0)
+            move.b  d2, 12(a0)
+            ; total_cycles = slice_end_cycles - ext.l(d7)
+            move.w  d7, d1
+            ext.l   d1
+            move.l  12(a6), d0
+            sub.l   d1, d0
+            move.l  (a0), d1
+            move.l  d0, (a0)
+            sub.l   d1, d0
+            andi.l  #$0000FFFF, d0
+            movem.l (sp)+, d2-d7/a2-a4/a6
+            bra     __c65_ret
+
+; ============================================================================
+; 256-entry 16-bit signed offset jump table (relative to __c65_jtbl)
+; ============================================================================
+            .align 2
+__c65_jtbl:
+            .word __op_00 - __c65_jtbl, __op_01 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_05 - __c65_jtbl, __op_06 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_08 - __c65_jtbl, __op_09 - __c65_jtbl, __op_0A - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_0D - __c65_jtbl, __op_0E - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_10 - __c65_jtbl, __op_11 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_15 - __c65_jtbl, __op_16 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_18 - __c65_jtbl, __op_19 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_1D - __c65_jtbl, __op_1E - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_20 - __c65_jtbl, __op_21 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_24 - __c65_jtbl, __op_25 - __c65_jtbl, __op_26 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_28 - __c65_jtbl, __op_29 - __c65_jtbl, __op_2A - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_2C - __c65_jtbl, __op_2D - __c65_jtbl, __op_2E - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_30 - __c65_jtbl, __op_31 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_35 - __c65_jtbl, __op_36 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_38 - __c65_jtbl, __op_39 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_3D - __c65_jtbl, __op_3E - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_40 - __c65_jtbl, __op_41 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_45 - __c65_jtbl, __op_46 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_48 - __c65_jtbl, __op_49 - __c65_jtbl, __op_4A - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_4C - __c65_jtbl, __op_4D - __c65_jtbl, __op_4E - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_50 - __c65_jtbl, __op_51 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_55 - __c65_jtbl, __op_56 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_58 - __c65_jtbl, __op_59 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_5D - __c65_jtbl, __op_5E - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_60 - __c65_jtbl, __op_61 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_65 - __c65_jtbl, __op_66 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_68 - __c65_jtbl, __op_69 - __c65_jtbl, __op_6A - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_6C - __c65_jtbl, __op_6D - __c65_jtbl, __op_6E - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_70 - __c65_jtbl, __op_71 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_75 - __c65_jtbl, __op_76 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_78 - __c65_jtbl, __op_79 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_7D - __c65_jtbl, __op_7E - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_81 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_84 - __c65_jtbl, __op_85 - __c65_jtbl, __op_86 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_88 - __c65_jtbl, __op_EA - __c65_jtbl, __op_8A - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_8C - __c65_jtbl, __op_8D - __c65_jtbl, __op_8E - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_90 - __c65_jtbl, __op_91 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_94 - __c65_jtbl, __op_95 - __c65_jtbl, __op_96 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_98 - __c65_jtbl, __op_99 - __c65_jtbl, __op_9A - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_9D - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_A0 - __c65_jtbl, __op_A1 - __c65_jtbl, __op_A2 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_A4 - __c65_jtbl, __op_A5 - __c65_jtbl, __op_A6 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_A8 - __c65_jtbl, __op_A9 - __c65_jtbl, __op_AA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_AC - __c65_jtbl, __op_AD - __c65_jtbl, __op_AE - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_B0 - __c65_jtbl, __op_B1 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_B4 - __c65_jtbl, __op_B5 - __c65_jtbl, __op_B6 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_B8 - __c65_jtbl, __op_B9 - __c65_jtbl, __op_BA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_BC - __c65_jtbl, __op_BD - __c65_jtbl, __op_BE - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_C0 - __c65_jtbl, __op_C1 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_C4 - __c65_jtbl, __op_C5 - __c65_jtbl, __op_C6 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_C8 - __c65_jtbl, __op_C9 - __c65_jtbl, __op_CA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_CC - __c65_jtbl, __op_CD - __c65_jtbl, __op_CE - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_D0 - __c65_jtbl, __op_D1 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_D5 - __c65_jtbl, __op_D6 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_D8 - __c65_jtbl, __op_D9 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_DD - __c65_jtbl, __op_DE - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_E0 - __c65_jtbl, __op_E1 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_E4 - __c65_jtbl, __op_E5 - __c65_jtbl, __op_E6 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_E8 - __c65_jtbl, __op_E9 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EC - __c65_jtbl, __op_ED - __c65_jtbl, __op_EE - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_F0 - __c65_jtbl, __op_F1 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_F5 - __c65_jtbl, __op_F6 - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_F8 - __c65_jtbl, __op_F9 - __c65_jtbl, __op_EA - __c65_jtbl, __op_EA - __c65_jtbl
+            .word __op_EA - __c65_jtbl, __op_FD - __c65_jtbl, __op_FE - __c65_jtbl, __op_EA - __c65_jtbl
+
+__c65_ret:
+            ",
+            in("d0") b_u32,
+            in("d1") ctx_ptr,
+            out("d0") used,
+            clobbers(d1, a0, a1)
+        );
+    }
+    flush_fast_c0ec();
+    used
+}

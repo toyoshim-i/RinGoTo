@@ -84,6 +84,48 @@ pub fn slot6_read_io(reg: u8, now_cycle: u32) -> u8 {
     SLOT6_DISK2.read_io(reg, now_cycle)
 }
 
+#[hot]
+pub fn slot6_read_c0ec(now_cycle: u32) -> u8 {
+    SLOT6_DISK2.read_c0ec_fast(now_cycle)
+}
+
+pub fn slot6_c0ec_track_ptr() -> u32 {
+    if !SLOT6_DISK2.motor_on || SLOT6_DISK2.q7 || SLOT6_DISK2.q6 {
+        return 0u32;
+    }
+    if !SLOT6_DISK2.cur_inserted() {
+        return 0u32;
+    }
+    let trk: u8 = SLOT6_DISK2.cur_half_track() >> 1u8;
+    let cached: u8 = if SLOT6_DISK2.drive_sel == 0u8 {
+        SLOT6_DISK2.cached_track0
+    } else {
+        SLOT6_DISK2.cached_track1
+    };
+    if cached != trk {
+        return 0u32;
+    }
+    if SLOT6_DISK2.cur_buf_id() == 0u8 {
+        addr_of(DISK1_TRACK[0u16]) as u32
+    } else {
+        addr_of(DISK2_TRACK[0u16]) as u32
+    }
+}
+
+pub fn slot6_get_base_cycle() -> u32 {
+    SLOT6_DISK2.base_cycle
+}
+
+pub fn slot6_get_base_pos() -> u16 {
+    SLOT6_DISK2.base_pos
+}
+
+pub fn slot6_sync_back_rotation(base_cycle: u32, base_pos: u16, has_read: bool) {
+    SLOT6_DISK2.base_cycle = base_cycle;
+    SLOT6_DISK2.base_pos = base_pos;
+    SLOT6_DISK2.has_read = has_read;
+}
+
 pub fn slot6_write_io(reg: u8, val: u8, now_cycle: u32) {
     SLOT6_DISK2.write_io(reg, val, now_cycle);
 }
@@ -729,6 +771,30 @@ impl Disk2Ctrl {
         } else {
             self.dirty1 = true;
         }
+    }
+
+    // Fast path for $C0EC (Q6L) polling loop: skips access_switch match entirely.
+    #[hot]
+    pub fn read_c0ec_fast(&mut self, now_cycle: u32) -> u8 {
+        self.q6 = false;
+        if likely(!self.q7) {
+            if unlikely(!self.cur_inserted()) {
+                return 0xFFu8;
+            }
+            let track: u8 = self.cur_half_track() >> 1u8;
+            self.ensure_track_loaded(track);
+            let pos: u32 = self.advance_rotation(now_cycle) as u32;
+            let nib: u8 = read_track_buf(self.cur_buf_id(), pos);
+            if self.has_read {
+                self.latch = nib & 0x7Fu8;
+            } else {
+                self.has_read = true;
+                self.latch = nib;
+            }
+            return self.latch;
+        }
+        self.commit_write_nibble(now_cycle);
+        0u8
     }
 
     // Read from Slot 6 I/O ($C0E0-$C0EF).
