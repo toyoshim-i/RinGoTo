@@ -238,19 +238,19 @@ pub fn main() -> u16 {
 
     // Main loop: run 6502 slices, flush dirty video to GVRAM, blink FLASH cursor, poll keyboard
     let mut flash_on: bool = true;
-    let mut flash_tick: u16 = 0u16;
+    let mut slice_tick: u16 = 0u16;
     loop {
-        let _used: u16 = CPU.run_slice(&mut MMU, 2048i16);
+        let _used: u16 = CPU.run_slice(&mut MMU, 4096i16);
         video_x68k::render_video_dirty(&mut MMU, flash_on);
 
-        flash_tick = flash_tick +% 1u16;
-        if flash_tick >= 128u16 {
-            flash_tick = 0u16;
+        slice_tick = slice_tick +% 1u16;
+        if unlikely((slice_tick & 63u16) == 0u16) {
             flash_on = !flash_on;
             video_x68k::render_text_flash(&MMU, flash_on);
         }
 
-        if iocs::b_keysns() != 0u32 {
+        // Poll ROM IOCS keyboard every 4 slices (16,384 6502 cycles) to avoid 10MHz bus ROM stalls
+        if unlikely((slice_tick & 3u16) == 0u16) && iocs::b_keysns() != 0u32 {
             let k: u16 = iocs::b_keyinp();
             let scan: u8 = (k >> 8u16) as u8;
             let mut ch: u8 = (k & 0x00FFu16) as u8;

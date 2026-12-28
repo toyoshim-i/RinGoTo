@@ -252,12 +252,19 @@ impl Cpu6502 {
         }
     }
 
+    pub fn step(&mut self, mmu: &mut Mmu) {
+        let _used: u16 = self.run_slice(mmu, 1i16);
+    }
+
     #[hot]
-    fn step_inner(&mut self, mmu: &mut Mmu) {
-        let op: u8 = self.fetch_u8(mmu);
-        let base_cyc: u8 = BASE_CYCLES[op];
-        self.cycles_left = self.cycles_left -% (base_cyc as i16);
-        if unlikely(mmu.is_disk_motor_on()) {
+    pub fn run_slice(&mut self, mmu: &mut Mmu, budget: i16) -> u16 {
+        self.cycles_left = budget;
+        while self.cycles_left > 0i16 {
+            let op: u8 = mmu.read_u8(self.pc);
+            self.pc = self.pc +% 1u16;
+            let base_cyc: u8 = BASE_CYCLES[op];
+            self.cycles_left = self.cycles_left -% (base_cyc as i16);
+            if unlikely(mmu.is_disk_motor_on()) {
             mmu.add_disk_cycles(base_cyc as u32);
         }
         match op {
@@ -511,20 +518,6 @@ impl Cpu6502 {
                
             }
         }
-    }
-
-    pub fn step(&mut self, mmu: &mut Mmu) {
-        let prev: i16 = self.cycles_left;
-        self.step_inner(mmu);
-        let used: u16 = (prev -% self.cycles_left) as u16;
-        self.total_cycles = self.total_cycles +% (used as u32);
-    }
-
-    #[hot]
-    pub fn run_slice(&mut self, mmu: &mut Mmu, budget: i16) -> u16 {
-        self.cycles_left = budget;
-        while self.cycles_left > 0i16 {
-            self.step_inner(mmu);
         }
         let used: u16 = (budget -% self.cycles_left) as u16;
         self.total_cycles = self.total_cycles +% (used as u32);

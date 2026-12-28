@@ -119,6 +119,8 @@ pub struct Mmu {
     disk_cycle: u32,
     flat_mode: bool,
     disk2_rom_loaded: bool,
+    any_aux_read: bool,
+    any_aux_write: bool,
 }
 
 impl Mmu {
@@ -128,11 +130,18 @@ impl Mmu {
         self.disk_cycle = 0u32;
         self.flat_mode = false;
         self.disk2_rom_loaded = false;
+        self.any_aux_read = false;
+        self.any_aux_write = false;
         DIRTY_TEXT_MAIN.clear();
         DIRTY_TEXT_AUX.clear();
         DIRTY_HIRES1_MAIN.clear();
         DIRTY_HIRES2_MAIN.clear();
         DIRTY_HIRES1_AUX.clear();
+    }
+
+    fn update_aux_flags(&mut self) {
+        self.any_aux_read = self.sw.altzp || self.sw.ramrd || self.sw.store80;
+        self.any_aux_write = self.sw.altzp || self.sw.ramwrt || self.sw.store80;
     }
 
     pub fn disk2_rom_ptr(&self) -> u32 {
@@ -365,16 +374,16 @@ impl Mmu {
             return;
         }
         match reg {
-            0x00u8 => { self.sw.store80 = false; }
-            0x01u8 => { self.sw.store80 = true; }
-            0x02u8 => { self.sw.ramrd = false; }
-            0x03u8 => { self.sw.ramrd = true; }
-            0x04u8 => { self.sw.ramwrt = false; }
-            0x05u8 => { self.sw.ramwrt = true; }
+            0x00u8 => { self.sw.store80 = false; self.update_aux_flags(); }
+            0x01u8 => { self.sw.store80 = true; self.update_aux_flags(); }
+            0x02u8 => { self.sw.ramrd = false; self.update_aux_flags(); }
+            0x03u8 => { self.sw.ramrd = true; self.update_aux_flags(); }
+            0x04u8 => { self.sw.ramwrt = false; self.update_aux_flags(); }
+            0x05u8 => { self.sw.ramwrt = true; self.update_aux_flags(); }
             0x06u8 => { self.sw.intcxrom = false; }
             0x07u8 => { self.sw.intcxrom = true; }
-            0x08u8 => { self.sw.altzp = false; }
-            0x09u8 => { self.sw.altzp = true; }
+            0x08u8 => { self.sw.altzp = false; self.update_aux_flags(); }
+            0x09u8 => { self.sw.altzp = true; self.update_aux_flags(); }
             0x0Au8 => { self.sw.slotc3rom = false; }
             0x0Bu8 => { self.sw.slotc3rom = true; }
             0x0Cu8 => { self.sw.col80 = false; }
@@ -407,8 +416,10 @@ impl Mmu {
             }
         }
         if likely(addr < 0xC000u16) {
-            if unlikely(self.use_aux_for_read(addr)) {
-                return AUX_RAM[addr];
+            if unlikely(self.any_aux_read) {
+                if self.use_aux_for_read(addr) {
+                    return AUX_RAM[addr];
+                }
             }
             return MAIN_RAM[addr];
         }
@@ -458,40 +469,44 @@ impl Mmu {
             return;
         }
         if likely(addr < 0xC000u16) {
-            if unlikely(self.use_aux_for_write(addr)) {
-                let prev: u8 = AUX_RAM[addr];
-                if prev == val {
+            if unlikely(self.any_aux_write) {
+                if self.use_aux_for_write(addr) {
+                    let prev: u8 = AUX_RAM[addr];
+                    if prev == val {
+                        return;
+                    }
+                    AUX_RAM[addr] = val;
+                    if addr >= 0x0400u16 && addr < 0x0800u16 {
+                        let rc: u16 = decode_text_offset(addr -% 0x0400u16);
+                        if rc != 0xFFFFu16 {
+                            DIRTY_TEXT_AUX.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
+                        }
+                    } else if addr >= 0x2000u16 && addr < 0x4000u16 {
+                        let rc: u16 = decode_hires_offset(addr -% 0x2000u16);
+                        if rc != 0xFFFFu16 {
+                            DIRTY_HIRES1_AUX.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
+                        }
+                    }
                     return;
                 }
-                AUX_RAM[addr] = val;
-                if addr >= 0x0400u16 && addr < 0x0800u16 {
-                    let rc: u16 = decode_text_offset(addr -% 0x0400u16);
-                    if rc != 0xFFFFu16 {
-                        DIRTY_TEXT_AUX.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
-                    }
-                } else if addr >= 0x2000u16 && addr < 0x4000u16 {
-                    let rc: u16 = decode_hires_offset(addr -% 0x2000u16);
-                    if rc != 0xFFFFu16 {
-                        DIRTY_HIRES1_AUX.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
-                    }
-                }
-            } else {
-                let prev: u8 = MAIN_RAM[addr];
-                if prev == val {
-                    return;
-                }
-                MAIN_RAM[addr] = val;
-                if unlikely(addr >= 0x0400u16 && addr < 0x0800u16) {
+            }
+            let prev: u8 = MAIN_RAM[addr];
+            if prev == val {
+                return;
+            }
+            MAIN_RAM[addr] = val;
+            if unlikely(addr >= 0x0400u16 && addr < 0x6000u16) {
+                if addr < 0x0800u16 {
                     let rc: u16 = decode_text_offset(addr -% 0x0400u16);
                     if rc != 0xFFFFu16 {
                         DIRTY_TEXT_MAIN.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
                     }
-                } else if unlikely(addr >= 0x2000u16 && addr < 0x4000u16) {
+                } else if addr >= 0x2000u16 && addr < 0x4000u16 {
                     let rc: u16 = decode_hires_offset(addr -% 0x2000u16);
                     if rc != 0xFFFFu16 {
                         DIRTY_HIRES1_MAIN.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
                     }
-                } else if unlikely(addr >= 0x4000u16 && addr < 0x6000u16) {
+                } else if addr >= 0x4000u16 {
                     let rc: u16 = decode_hires_offset(addr -% 0x4000u16);
                     if rc != 0xFFFFu16 {
                         DIRTY_HIRES2_MAIN.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);

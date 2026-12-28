@@ -9,6 +9,17 @@ pub const DSK_IMAGE_BYTES: u32 = 143360u32;   // 35 * 16 * 256
 pub const CYCLES_PER_NIBBLE_SHIFT: u32 = 5u32; // 32 cycles per nibble
 pub const MAX_HALF_TRACK: u8 = 69u8;           // 35 tracks * 2 - 1
 
+// Precomputed track byte offsets (track * 6656) to eliminate runtime 32-bit multiply in read_io.
+const TRACK_OFFSET: [u32; 35] = [
+    0u32, 6656u32, 13312u32, 19968u32, 26624u32,
+    33280u32, 39936u32, 46592u32, 53248u32, 59904u32,
+    66560u32, 73216u32, 79872u32, 86528u32, 93184u32,
+    99840u32, 106496u32, 113152u32, 119808u32, 126464u32,
+    133120u32, 139776u32, 146432u32, 153088u32, 159744u32,
+    166400u32, 173056u32, 179712u32, 186368u32, 193024u32,
+    199680u32, 206336u32, 212992u32, 219648u32, 226304u32,
+];
+
 // Drive 1 & Drive 2 nibblized track buffers (35 tracks x 6656 bytes = 232,960 bytes each in .bss).
 static mut DISK1_NIBBLES: [u8; 232960];
 static mut DISK2_NIBBLES: [u8; 232960];
@@ -204,18 +215,25 @@ static mut NIB_TMP: [u8; 343];
 // Each physical sector takes exactly 416 nibbles (48 sync + 14 addr + 5 sync + 349 data),
 // totaling 16 * 416 = 6656 nibbles per track.
 pub fn nibblize_track(buf_id: u8, track: u8, track_data: &[u8; 4096], is_po: bool) {
-    let mut dst: u32 = (track as u32) *% (NIBBLES_PER_TRACK as u32);
+    let mut dst: u32 = TRACK_OFFSET[track as u16];
     let vol: u8 = 254u8;
 
     let mut phys: u8 = 0u8;
     while phys < 16u8 {
         // Gap 1: 48 self-sync 0xFF bytes
-        let mut g: u16 = 0u16;
-        while g < 48u16 {
-            write_disk_buf(buf_id, dst, 0xFFu8);
-            dst = dst +% 1u32;
-            g = g +% 1u16;
+        let mut g: u32 = 0u32;
+        if buf_id == 0u8 {
+            while g < 48u32 {
+                DISK1_NIBBLES[dst +% g] = 0xFFu8;
+                g = g +% 1u32;
+            }
+        } else {
+            while g < 48u32 {
+                DISK2_NIBBLES[dst +% g] = 0xFFu8;
+                g = g +% 1u32;
+            }
         }
+        dst = dst +% 48u32;
 
         // Address field (14 bytes): D5 AA 96 + 4-and-4 (vol, trk, sec, chk) + DE AA EB
         let chk: u8 = vol ^ track ^ phys;
@@ -259,12 +277,19 @@ pub fn nibblize_track(buf_id: u8, track: u8, track_data: &[u8; 4096], is_po: boo
         write_disk_buf(buf_id, dst, 0xD5u8); dst = dst +% 1u32;
         write_disk_buf(buf_id, dst, 0xAAu8); dst = dst +% 1u32;
         write_disk_buf(buf_id, dst, 0xADu8); dst = dst +% 1u32;
-        let mut n: u16 = 0u16;
-        while n < 343u16 {
-            write_disk_buf(buf_id, dst, NIB_TMP[n]);
-            dst = dst +% 1u32;
-            n = n +% 1u16;
+        let mut n: u32 = 0u32;
+        if buf_id == 0u8 {
+            while n < 343u32 {
+                DISK1_NIBBLES[dst +% n] = NIB_TMP[n as u16];
+                n = n +% 1u32;
+            }
+        } else {
+            while n < 343u32 {
+                DISK2_NIBBLES[dst +% n] = NIB_TMP[n as u16];
+                n = n +% 1u32;
+            }
         }
+        dst = dst +% 343u32;
         write_disk_buf(buf_id, dst, 0xDEu8); dst = dst +% 1u32;
         write_disk_buf(buf_id, dst, 0xAAu8); dst = dst +% 1u32;
         write_disk_buf(buf_id, dst, 0xEBu8); dst = dst +% 1u32;
@@ -384,18 +409,35 @@ impl Disk2Ctrl {
         if self.drive_sel == 0u8 { self.buf0 } else { self.buf1 }
     }
 
-    // Normalize base_cycle / base_pos periodically so elapsed / 32 never overflows 16-bit division.
+    // Advance lazy rotation state without 32-bit multiply/divide.
+    // Clears has_read whenever the nibble slot advances by >= 1.
+    #[hot]
+    fn advance_rotation(&mut self, now_cycle: u32) -> u16 {
+        if unlikely(!self.motor_on) {
+            return self.base_pos;
+        }
+        let elapsed: u32 = now_cycle -% self.base_cycle;
+        let delta_nibs: u32 = elapsed >> CYCLES_PER_NIBBLE_SHIFT;
+        if delta_nibs == 0u32 {
+            return self.base_pos;
+        }
+        let mut pos: u32 = (self.base_pos as u32) +% delta_nibs;
+        while unlikely(pos >= 6656u32) {
+            pos = pos -% 6656u32;
+        }
+        self.base_pos = pos as u16;
+        self.base_cycle = now_cycle -% (elapsed & 31u32);
+        self.has_read = false;
+        self.base_pos
+    }
+
+    // Normalize base_cycle / base_pos when motor turns off.
     pub fn normalize_rotation(&mut self, now_cycle: u32) {
         if !self.motor_on {
             self.base_cycle = now_cycle;
             return;
         }
-        let elapsed_nibs: u32 = (now_cycle -% self.base_cycle) >> CYCLES_PER_NIBBLE_SHIFT;
-        let pos: u32 = ((self.base_pos as u32) +% elapsed_nibs) % (NIBBLES_PER_TRACK as u32);
-        self.base_pos = pos as u16;
-        // Keep sub-nibble remainder aligned
-        let sub: u32 = (now_cycle -% self.base_cycle) & 31u32;
-        self.base_cycle = now_cycle -% sub;
+        let _p: u16 = self.advance_rotation(now_cycle);
     }
 
     pub fn current_nibble_pos(&self, now_cycle: u32) -> u16 {
@@ -403,7 +445,11 @@ impl Disk2Ctrl {
             return self.base_pos;
         }
         let elapsed_nibs: u32 = (now_cycle -% self.base_cycle) >> CYCLES_PER_NIBBLE_SHIFT;
-        (((self.base_pos as u32) +% elapsed_nibs) % (NIBBLES_PER_TRACK as u32)) as u16
+        let mut pos: u32 = (self.base_pos as u32) +% elapsed_nibs;
+        while unlikely(pos >= 6656u32) {
+            pos = pos -% 6656u32;
+        }
+        pos as u16
     }
 
     // Read a nibble from current track with 32-cycle valid window:
@@ -467,31 +513,38 @@ impl Disk2Ctrl {
         if !self.cur_inserted() || self.cur_wp() {
             return;
         }
-        let track: u32 = (self.cur_half_track() >> 1u8) as u32;
-        let pos: u32 = self.current_nibble_pos(now_cycle) as u32;
-        let idx: u32 = (track *% (NIBBLES_PER_TRACK as u32)) +% pos;
+        let track: u16 = (self.cur_half_track() >> 1u8) as u16;
+        let pos: u32 = self.advance_rotation(now_cycle) as u32;
+        let idx: u32 = TRACK_OFFSET[track] +% pos;
         write_disk_buf(self.cur_buf_id(), idx, self.latch);
     }
 
     // Read from Slot 6 I/O ($C0E0-$C0EF).
+    #[hot]
     pub fn read_io(&mut self, reg: u8, now_cycle: u32) -> u8 {
         self.access_switch(reg, now_cycle);
         if (reg & 1u8) != 0u8 {
             return 0u8;
         }
-        if !self.q7 {
-            if self.q6 {
+        if likely(!self.q7) {
+            if unlikely(self.q6) {
                 // Q6H + Q7L: sense write-protect status in bit 7
                 return if self.cur_wp() { 0x80u8 } else { 0x00u8 };
             }
             // Q6L + Q7L: read next nibble from active drive
-            if !self.cur_inserted() {
+            if unlikely(!self.cur_inserted()) {
                 return 0xFFu8;
             }
-            let track: u32 = (self.cur_half_track() >> 1u8) as u32;
-            let pos: u32 = self.current_nibble_pos(now_cycle) as u32;
-            let nib: u8 = read_disk_buf(self.cur_buf_id(), (track *% (NIBBLES_PER_TRACK as u32)) +% pos);
-            self.latch = self.read_latch(nib, now_cycle);
+            let pos: u32 = self.advance_rotation(now_cycle) as u32;
+            let track: u16 = (self.cur_half_track() >> 1u8) as u16;
+            let idx: u32 = TRACK_OFFSET[track] +% pos;
+            let nib: u8 = read_disk_buf(self.cur_buf_id(), idx);
+            if self.has_read {
+                self.latch = nib & 0x7Fu8;
+            } else {
+                self.has_read = true;
+                self.latch = nib;
+            }
             return self.latch;
         } else if !self.q6 {
             // Q7H + Q6L: shift out latched write nibble to track
