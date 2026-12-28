@@ -3,10 +3,14 @@
 
 use super::mmu::Mmu;
 
-// X68000 CRTC ($E80000..$E80028), Graphic Palette ($E82000..$E8201E), and VICON R2 ($E82600)
+// X68000 CRTC ($E80000..$E80028), Graphic Palette ($E82000..$E8201E),
+// VICON R2 ($E82600), System Port 4 ($E8E007, bit 1 = HRL dot-clock select),
+// and GVRAM Page 2 ($D00000: 512x512 16-color, 1 pixel = 1 word).
 volatile static mut CRTC_REGS: [u16; 21] @ 0x00E80000;
 volatile static mut GPAL: [u16; 16] @ 0x00E82000;
 volatile static mut VICON_R2: u16 @ 0x00E82600;
+volatile static mut SYSPORT_HRL: u8 @ 0x00E8E007;
+volatile static mut GVRAM_P2: [u16; 262144] @ 0x00D00000;
 
 // GVRAM 16-color 512x512 base addresses (1 pixel = 1 word, 512 words/line = 1024 bytes/line)
 pub const GVRAM_PAGE0: u32 = 0x00C00000u32; // HIRES PAGE1
@@ -176,19 +180,26 @@ const FONT_5X7: [u8; 512] = [
     0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x1Fu8,0x00u8,
 ];
 
-// Configure CRTC for 384x256, 31.5kHz double-scan, 16-color (512-word GVRAM stride).
+// Configure CRTC for de-facto X68000 384x256, 31.5kHz double-scan, 16-color
+// (HRL=1 selects 38.86363MHz/2 = 19.4318MHz dot clock; R00=0x4C -> 616 dots = 31.545kHz / 55.54Hz).
 // Must be called in supervisor mode after IOCS _CRTMOD(4).
 pub fn init_crtc_384x256() {
-    CRTC_REGS[0u16] = 0x004Bu16;  // R00: H-Total
+    SYSPORT_HRL = 0x02u8;         // System Port $E8E007 bit 1: HRL=1 (38.86MHz/2 dot clock)
+    CRTC_REGS[0u16] = 0x004Cu16;  // R00: H-Total (77*8 = 616 dots -> 31.545kHz)
     CRTC_REGS[1u16] = 0x0007u16;  // R01: H-Sync End
     CRTC_REGS[2u16] = 0x000Eu16;  // R02: H-Disp Start
     CRTC_REGS[3u16] = 0x003Eu16;  // R03: H-Disp End (0x3E - 0x0E = 48 -> 384 dots)
-    CRTC_REGS[4u16] = 0x0237u16;  // R04: V-Total
+    CRTC_REGS[4u16] = 0x0237u16;  // R04: V-Total (568 lines -> 55.54Hz)
     CRTC_REGS[5u16] = 0x0005u16;  // R05: V-Sync End
     CRTC_REGS[6u16] = 0x0028u16;  // R06: V-Disp Start
     CRTC_REGS[7u16] = 0x0228u16;  // R07: V-Disp End (512 lines / 2 = 256 dots)
     CRTC_REGS[8u16] = 0x001Bu16;  // R08: Ext H-Adj
-    CRTC_REGS[20u16] = 0x0011u16; // R20: 31.5kHz, 512-dot stride, 256-line, 16-color
+    CRTC_REGS[20u16] = 0x0011u16; // R20: 31.5kHz, 512-dot stride, 256-line double-scan, 16-color
+}
+
+// Restore System Port $E8E007 HRL=0 before returning to standard CRTMOD.
+pub fn restore_crtc_hrl() {
+    SYSPORT_HRL = 0x00u8;
 }
 
 pub fn init_palette() {
@@ -204,19 +215,10 @@ pub fn show_text_page() {
     VICON_R2 = 0x0004u16;
 }
 
-fn write_gvram_word(addr: u32, val: u16) {
-    unsafe {
-        asm!(
-            "move.w d1, (a0)",
-            in("a0") addr,
-            in("d1") val,
-            clobbers()
-        );
-    }
-}
-
-fn draw_text_cell(row: u16, col: u16, ch: u8) {
-    let inverse: bool = (ch & 0xC0u8) == 0x00u8;
+fn draw_text_cell(row: u16, col: u16, ch: u8, flash_on: bool) {
+    let hi: u8 = ch & 0xC0u8;
+    // 0x00..0x3F: INVERSE, 0x40..0x7F: FLASH (Apple II cursor is 0x60), 0x80..0xFF: NORMAL
+    let inverse: bool = (hi == 0x00u8) || ((hi == 0x40u8) && flash_on);
     // Map Apple II screen byte to 0..63 index into FONT_5X7 (0x20..0x5F)
     let raw: u8 = ch & 0x3Fu8;
     let ascii: u8 = if raw < 0x20u8 { raw +% 0x40u8 } else { raw };
@@ -231,38 +233,54 @@ fn draw_text_cell(row: u16, col: u16, ch: u8) {
     let mut dy: u16 = 0u16;
     while dy < 8u16 {
         let bits: u8 = FONT_5X7[glyph_base +% dy];
-        let mut dst: u32 = GVRAM_PAGE2 +% ((y0 +% (dy as u32)) << 10u32) +% (x0 << 1u32);
+        let base: u32 = ((y0 +% (dy as u32)) << 9u32) +% x0;
         // 7 pixels wide: 1 left margin (bg) + 5 glyph pixels + 1 right margin (bg)
-        write_gvram_word(dst, bg); dst = dst +% 2u32;
-        write_gvram_word(dst, if (bits & 0x10u8) != 0u8 { fg } else { bg }); dst = dst +% 2u32;
-        write_gvram_word(dst, if (bits & 0x08u8) != 0u8 { fg } else { bg }); dst = dst +% 2u32;
-        write_gvram_word(dst, if (bits & 0x04u8) != 0u8 { fg } else { bg }); dst = dst +% 2u32;
-        write_gvram_word(dst, if (bits & 0x02u8) != 0u8 { fg } else { bg }); dst = dst +% 2u32;
-        write_gvram_word(dst, if (bits & 0x01u8) != 0u8 { fg } else { bg }); dst = dst +% 2u32;
-        write_gvram_word(dst, bg);
+        GVRAM_P2[base] = bg;
+        GVRAM_P2[base +% 1u32] = if (bits & 0x10u8) != 0u8 { fg } else { bg };
+        GVRAM_P2[base +% 2u32] = if (bits & 0x08u8) != 0u8 { fg } else { bg };
+        GVRAM_P2[base +% 3u32] = if (bits & 0x04u8) != 0u8 { fg } else { bg };
+        GVRAM_P2[base +% 4u32] = if (bits & 0x02u8) != 0u8 { fg } else { bg };
+        GVRAM_P2[base +% 5u32] = if (bits & 0x01u8) != 0u8 { fg } else { bg };
+        GVRAM_P2[base +% 6u32] = bg;
         dy = dy +% 1u16;
     }
 }
 
-// Render only dirty TEXT rows/columns to GVRAM Page 2. Zero VRAM writes on static frames.
-pub fn render_text_dirty(mmu: &mut Mmu) {
+// Render only dirty TEXT rows/columns to GVRAM Page 2 using ctz(mask) sparse bitmask iteration.
+// Zero VRAM writes on static frames.
+pub fn render_text_dirty(mmu: &mut Mmu, flash_on: bool) {
     if mmu.is_text_main_clean() {
         return;
     }
-    let mask: u32 = mmu.text_main_dirty_bitmap();
+    let mut mask: u32 = mmu.text_main_dirty_bitmap();
+    while mask != 0u32 {
+        let r: u16 = ctz(mask) as u16;
+        mask = mask & (mask -% 1u32);
+        let mut col: u16 = mmu.text_main_min_col(r) as u16;
+        let end: u16 = mmu.text_main_max_col(r) as u16;
+        let row_addr: u16 = TEXT_ROW_BASE[r];
+        while col <= end {
+            let ch: u8 = mmu.peek_main_ram(row_addr +% col);
+            draw_text_cell(r, col, ch, flash_on);
+            col = col +% 1u16;
+        }
+    }
+    mmu.clear_text_main_dirty();
+}
+
+// Redraw only FLASH attribute cells (0x40..0x7F, e.g. cursor 0x60) when blink phase toggles.
+pub fn render_text_flash(mmu: &Mmu, flash_on: bool) {
     let mut r: u16 = 0u16;
     while r < 24u16 {
-        if (mask & (1u32 << (r as u32))) != 0u32 {
-            let mut col: u16 = mmu.text_main_min_col(r) as u16;
-            let end: u16 = mmu.text_main_max_col(r) as u16;
-            let row_addr: u16 = TEXT_ROW_BASE[r];
-            while col <= end {
-                let ch: u8 = mmu.peek_main_ram(row_addr +% col);
-                draw_text_cell(r, col, ch);
-                col = col +% 1u16;
+        let row_addr: u16 = TEXT_ROW_BASE[r];
+        let mut col: u16 = 0u16;
+        while col < 40u16 {
+            let ch: u8 = mmu.peek_main_ram(row_addr +% col);
+            if (ch & 0xC0u8) == 0x40u8 {
+                draw_text_cell(r, col, ch, flash_on);
             }
+            col = col +% 1u16;
         }
         r = r +% 1u16;
     }
-    mmu.clear_text_main_dirty();
 }

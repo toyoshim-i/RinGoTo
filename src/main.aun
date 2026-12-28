@@ -29,14 +29,17 @@ const MSG_NO_ROM: [u8; 32] = [
 ];
 
 static mut CPU: Cpu6502 = Cpu6502 {
+    total_cycles: 0u32,
     pc: 0u16,
+    cycles_left: 0i16,
     a: 0u8,
     x: 0u8,
     y: 0u8,
     sp: 0xFDu8,
     p: 0x24u8,
-    cycles_left: 0i16,
-    total_cycles: 0u32,
+    _pad0: 0u8,
+    _pad1: 0u8,
+    _pad2: 0u8,
 };
 
 static mut MMU: Mmu;
@@ -75,17 +78,35 @@ pub fn main() -> u16 {
 
     CPU.reset(&mut MMU);
 
-    // Main loop: run 6502 slices, flush dirty TEXT cells to GVRAM, poll keyboard
+    // Main loop: run 6502 slices, flush dirty TEXT cells to GVRAM, blink FLASH cursor, poll keyboard
+    let mut flash_on: bool = true;
+    let mut flash_tick: u16 = 0u16;
     loop {
         let _used: u16 = CPU.run_slice(&mut MMU, 2048i16);
-        video_x68k::render_text_dirty(&mut MMU);
+        video_x68k::render_text_dirty(&mut MMU, flash_on);
+
+        flash_tick = flash_tick +% 1u16;
+        if flash_tick >= 128u16 {
+            flash_tick = 0u16;
+            flash_on = !flash_on;
+            video_x68k::render_text_flash(&MMU, flash_on);
+        }
 
         if iocs::b_keysns() != 0u32 {
             let k: u16 = iocs::b_keyinp();
+            let scan: u8 = (k >> 8u16) as u8;
             let mut ch: u8 = (k & 0x00FFu16) as u8;
             if ch == 0x1Bu8 {
                 // ESC exits cleanly back to Human68k
                 break;
+            }
+            if ch == 0u8 {
+                // Map X68000 cursor keys to Apple II left ($08) / right ($15)
+                if scan == 0x3Bu8 {
+                    ch = 0x08u8;
+                } else if scan == 0x3Du8 {
+                    ch = 0x15u8;
+                }
             }
             if ch != 0u8 {
                 // Apple II Plus expects uppercase ASCII
@@ -97,7 +118,8 @@ pub fn main() -> u16 {
         }
     }
 
-    // Restore supervisor mode and original CRT mode
+    // Restore HRL, supervisor mode, and original CRT mode
+    video_x68k::restore_crtc_hrl();
     if old_ssp >= 0i32 {
         let _r: i32 = dos::super_mode(old_ssp as u32);
     }
