@@ -133,12 +133,15 @@ fn dump_tvram_ppm(vm: &mut X68kVm, path: &PathBuf) {
     std::fs::write(path, out).expect("write TVRAM PPM");
 }
 
-/// Convert a 1024B-record msx68k SCSI image into a 512B/sector BlueSCSI-compatible
-/// X68000 bootable image (`HD0_512.hda` / `HD1_512.hda`).
+/// Build a 1024B/sector BlueSCSI-compatible X68000 bootable/mountable image
+/// (`HD5_1024.hda` / `HD0_1024.hda`) matching real `FORMAT.X` (`X68SCSI1` 0x0400 +
+/// `X68K` partition table + `SHARP/KG    1.00` BPB), optionally embedding a verified
+/// `.SCHDISK` driver (`0x0C00..0x4000`) extracted from a real-hardware formatted `.hda`.
 fn make_bluescsi_hda(
     human_xdf: &[u8],
     extra_files: Vec<(String, Vec<u8>)>,
     size_mb: usize,
+    schdisk_driver: Option<&[u8]>,
 ) -> Vec<u8> {
     let mut extras = Vec::new();
     for (fname, data) in extra_files {
@@ -165,71 +168,214 @@ fn make_bluescsi_hda(
     }
 
     let mut img = build_bootable_sxwin_scsi_hdd_with_files(human_xdf, &[], size_mb, extras);
-    let total_512_sectors = (img.len() / 512) as u32;
-    let last_512_sector = total_512_sectors.saturating_sub(1);
+    let total_1024_records = (img.len() / 1024) as u32;
+    let last_1024_record = total_1024_records.saturating_sub(1);
 
-    // 1. Update X68SCSI1 header (LBA 0) for 512B physical sectors
-    img[0x08..0x0A].copy_from_slice(&0x0200u16.to_be_bytes()); // 512 bytes/sector
-    img[0x0A..0x0E].copy_from_slice(&last_512_sector.to_be_bytes());
+    // 1. X68SCSI1 header (LBA 0): 1024 bytes/sector (0x0400), last_block, flags 0x0100
+    img[0x08..0x0A].copy_from_slice(&0x0400u16.to_be_bytes());
+    img[0x0A..0x0E].copy_from_slice(&last_1024_record.to_be_bytes());
+    img[0x0E..0x10].copy_from_slice(&0x0100u16.to_be_bytes());
 
-    // 2. Patch SCSI IPL (offset 0x400 = LBA 2) to read partition boot sector with D5=1 (512B/sector)
+    // 2. X68K partition table (offset 0x800):
+    //    Keep next_free (0x804) strictly < last_record (0x808), matching real FORMAT.X.
     let part_start_rec = u32::from_be_bytes(img[0x818..0x81C].try_into().unwrap());
-    let part_start_lba512 = part_start_rec * 2;
-    let mut ipl = [0u8; 1024];
-    ipl[0x00..0x02].copy_from_slice(&[0x60, 0x06]); // bra.s +6
-    ipl[0x02..0x08].copy_from_slice(b"X68IPL");
-    let mut c1 = Vec::new();
-    c1.extend_from_slice(&[0x70, 0xF5]); // moveq #-11, %d0 (IOCS _SCSIDRV)
-    c1.extend_from_slice(&[0x72, 0x21]); // moveq #0x21, %d1 (_S_READ)
-    c1.extend_from_slice(&[0x24, 0x3C]); // move.l #part_start_lba512, %d2
-    c1.extend_from_slice(&part_start_lba512.to_be_bytes());
-    c1.extend_from_slice(&[0x76, 0x02]); // moveq #2, %d3 (2 x 512B = 1024B)
-    c1.extend_from_slice(&[0x7A, 0x01]); // moveq #1, %d5 (512 bytes/sector)
-    c1.extend_from_slice(&[0x22, 0x7C, 0x00, 0x00, 0x30, 0x00]); // movea.l #$3000, %a1
-    c1.extend_from_slice(&[0x4E, 0x4F]); // trap #15
-    c1.extend_from_slice(&[0x4E, 0xF9, 0x00, 0x00, 0x30, 0x00]); // jmp $3000
-    ipl[0x08..0x08 + c1.len()].copy_from_slice(&c1);
-    img[0x400..0x800].copy_from_slice(&ipl);
+    let part_size = (total_1024_records - part_start_rec).saturating_sub(0x20); // e.g. 0x3FC0 -> next_free=0x3FE0 < 0x3FFF
+    let next_free = part_start_rec + part_size;
+    img[0x804..0x808].copy_from_slice(&next_free.to_be_bytes());
+    img[0x808..0x80C].copy_from_slice(&last_1024_record.to_be_bytes());
+    img[0x80C..0x810].copy_from_slice(&last_1024_record.to_be_bytes());
+    img[0x81C..0x820].copy_from_slice(&part_size.to_be_bytes());
 
-    // 3. Patch Partition Boot Sector (offset part_start_rec * 1024) to load HUMAN.SYS with D5=1
+    // 3. Partition Boot Sector (offset part_start_rec * 1024):
+    //    Restore clean "SHARP/KG    1.00" signature at 0x02..0x12 and populate both
+    //    16-bit BPB total_sectors (0x1A, required for <=65535-record volumes) and 32-bit (0x1E).
     let pboot_off = (part_start_rec as usize) * 1024;
-    let fat_recs = img[pboot_off + 0x1D] as u32;
-    let root_entries = u16::from_be_bytes(img[pboot_off + 0x18..pboot_off + 0x1A].try_into().unwrap()) as u32;
-    let root_dir_recs = (root_entries * 32) / 1024;
-    let human_start_lba512 = (part_start_rec + 1 + 2 * fat_recs + root_dir_recs) * 2;
-    let mut c2 = Vec::new();
-    c2.extend_from_slice(&[0x70, 0xF5]); // moveq #-11, %d0
-    c2.extend_from_slice(&[0x72, 0x21]); // moveq #0x21, %d1 (_S_READ)
-    c2.extend_from_slice(&[0x24, 0x3C]); // move.l #human_start_lba512, %d2
-    c2.extend_from_slice(&human_start_lba512.to_be_bytes());
-    c2.extend_from_slice(&[0x26, 0x3C, 0x00, 0x00, 0x00, 0x80]); // move.l #128, %d3 (128 x 512B = 64KB)
-    c2.extend_from_slice(&[0x7A, 0x01]); // moveq #1, %d5 (512 bytes/sector)
-    c2.extend_from_slice(&[0x22, 0x7C, 0x00, 0x00, 0x67, 0xC0]); // movea.l #$67C0, %a1
-    c2.extend_from_slice(&[0x4E, 0x4F]); // trap #15
-    c2.extend_from_slice(&[0x4E, 0xF9, 0x00, 0x00, 0x68, 0x00]); // jmp $6800
-    img[pboot_off + 0x26..pboot_off + 0x26 + c2.len()].copy_from_slice(&c2);
+    img[pboot_off + 0x02..pboot_off + 0x12].copy_from_slice(b"SHARP/KG    1.00");
+    let total16: u16 = if part_size <= 0xFFFF { part_size as u16 } else { 0 };
+    img[pboot_off + 0x1A..pboot_off + 0x1C].copy_from_slice(&total16.to_be_bytes());
+    img[pboot_off + 0x1E..pboot_off + 0x22].copy_from_slice(&part_size.to_be_bytes());
+
+    // 4. Embed .SCHDISK device driver at 0x0C00..0x4000 if provided from a reference .hda.
+    if let Some(drv) = schdisk_driver {
+        let len = drv.len().min(0x3400);
+        img[0x0C00..0x0C00 + len].copy_from_slice(&drv[..len]);
+        eprintln!("[bluescsi] Embedded .SCHDISK driver ({len} bytes from reference .hda)");
+    }
 
     img
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--verify-hda") {
+        let hda_path = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("build/HD5_1024.hda"));
+        let ipl = std::fs::read("roms/IPLROM.DAT").expect("read IPLROM.DAT");
+        let cgrom = std::fs::read("roms/CGROM.DAT").expect("read CGROM.DAT");
+        let human = std::fs::read("disks/HUMAN302.XDF").expect("read HUMAN302.XDF");
+        let hda = std::fs::read(&hda_path).expect("read HDA");
+
+        let mut vm = X68kVm::new(
+            VmConfig::app_vm()
+                .with_speed_mode(CpuSpeedMode::Burst)
+                .with_ram_mb(4),
+        );
+        vm.bus.load_ipl_rom(&ipl);
+        vm.bus.load_cgrom(&cgrom);
+        assert!(vm.bus.insert_floppy(0, human, false));
+        assert!(vm.bus.insert_scsi_hdd(5, hda));
+        vm.bus.set_boot_from_scsi(false);
+        vm.reset().unwrap();
+
+        vm.run_steps(18_000_000);
+        // Check if Human68k mounted drive C: (SCSI ID 5) via DOS _FILES ("C:\*.*")
+        let buf: u32 = 0x0032_0000;
+        let path: u32 = buf + 0x100;
+        for (i, b) in b"C:\\*.*\0".iter().enumerate() {
+            vm.bus.write_u8(path + i as u32, *b, true).unwrap();
+        }
+        let code: u32 = 0x0030_0000;
+        let stack: u32 = 0x0031_0000;
+        vm.bus.write_u16(code, 0xFF4E, true).unwrap(); // DOS _FILES
+        vm.bus.write_u16(code + 2, 0x60FE, true).unwrap();
+        let mut a = buf.to_be_bytes().to_vec();
+        a.extend_from_slice(&path.to_be_bytes());
+        a.extend_from_slice(&0x37u16.to_be_bytes());
+        for (i, b) in a.iter().enumerate() {
+            vm.bus.write_u8(stack + i as u32, *b, true).unwrap();
+        }
+        vm.cpu_state.pc = code;
+        vm.cpu_state.sr = 0x2700;
+        vm.cpu_state.a[7] = stack;
+        for _ in 0..1_000_000 {
+            vm.step();
+            if vm.cpu_state.pc == code + 2 {
+                break;
+            }
+        }
+        let ret = vm.cpu_state.d[0] as i32;
+        if ret == 0 {
+            let raw = &vm.bus.main_ram()[buf as usize + 30..buf as usize + 53];
+            let name = String::from_utf8_lossy(raw.split(|b| *b == 0).next().unwrap());
+            println!("[verify-hda] SUCCESS! Human68k mounted SCSI ID 5 as C:, first file = '{name}'");
+        } else {
+            println!("[verify-hda] FAILED! DOS _FILES(C:\\*.*) returned {ret}");
+        }
+        return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("--bench") {
+        let msx68k_dir = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("."));
+        let share_dir = PathBuf::from(args.get(3).map(String::as_str).unwrap_or("build"));
+        let ipl = std::fs::read(msx68k_dir.join("roms/IPLROM.DAT")).expect("read IPLROM.DAT");
+        let cgrom = std::fs::read(msx68k_dir.join("roms/CGROM.DAT")).expect("read CGROM.DAT");
+        let human = std::fs::read(msx68k_dir.join("disks/HUMAN302.XDF")).expect("read HUMAN302.XDF");
+
+        let mut vm = X68kVm::new(
+            VmConfig::app_vm()
+                .with_speed_mode(CpuSpeedMode::Burst)
+                .with_ram_mb(4),
+        );
+        vm.bus.load_ipl_rom(&ipl);
+        vm.bus.load_cgrom(&cgrom);
+        assert!(vm.bus.insert_floppy(0, human, false));
+        vm.bus.install_host_remote_drives(vec![share_dir]);
+        vm.reset().unwrap();
+
+        // Boot Human68k and launch RINGOTO.X in Burst mode
+        vm.run_steps(18_000_000);
+        type_text(&mut vm, "C:\r", 400_000);
+        vm.run_steps(2_000_000);
+        type_text(&mut vm, "RINGOTO\r", 400_000);
+        vm.run_steps(35_000_000);
+
+        // Locate CPU struct at __aun_data_base = (__aun_bss_base - 16), where a5 = __aun_bss_base + 32768
+        // Cpu6502 layout (16B even-aligned): total_cycles(0..4), pc(4..6), cycles_left(6..8), a..p(8..13)
+        let bss_base = vm.cpu_state.a[5].wrapping_sub(32768);
+        let cpu_base = bss_base.wrapping_sub(16);
+        let read_apple_cyc = |vm: &mut X68kVm| -> u32 {
+            let b0 = vm.bus.read_u8(cpu_base, true).unwrap_or(0) as u32;
+            let b1 = vm.bus.read_u8(cpu_base + 1, true).unwrap_or(0) as u32;
+            let b2 = vm.bus.read_u8(cpu_base + 2, true).unwrap_or(0) as u32;
+            let b3 = vm.bus.read_u8(cpu_base + 3, true).unwrap_or(0) as u32;
+            (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        };
+        let c0 = read_apple_cyc(&mut vm);
+        vm.run_steps(50_000);
+        let c1 = read_apple_cyc(&mut vm);
+        eprintln!("[bench] CPU base=${cpu_base:06X}, sanity total_cycles: {c0} -> {c1} (+{})", c1.wrapping_sub(c0));
+
+        // Start an Applesoft BASIC tight loop so CPU is doing real mixed 6502 work
+        type_text(&mut vm, "FOR I=1 TO 9999:NEXT\r", 600_000);
+
+        const APPLE_HZ: f64 = 1_020_484.0;
+        for (label, mode, host_hz) in [
+            ("10MHz (X68000)", CpuSpeedMode::Mhz10, 10_000_000u32),
+            ("16MHz (XVI)", CpuSpeedMode::Mhz16, 16_000_000u32),
+            ("24MHz (RedZone)", CpuSpeedMode::Mhz24, 24_000_000u32),
+        ] {
+            vm.set_speed_mode(mode);
+            let a_start = read_apple_cyc(&mut vm);
+            let m_start = vm.cpu_state.total_cycles;
+            // Measure 0.5 seconds of emulated host time
+            let target_host_cyc = host_hz / 2;
+            vm.run_cycles(target_host_cyc);
+            let a_end = read_apple_cyc(&mut vm);
+            let m_end = vm.cpu_state.total_cycles;
+            let a_delta = a_end.wrapping_sub(a_start) as f64;
+            let m_delta = (m_end - m_start) as f64;
+            let elapsed_sec = m_delta / (host_hz as f64);
+            let eff_apple_hz = a_delta / elapsed_sec;
+            let pct = (eff_apple_hz / APPLE_HZ) * 100.0;
+            let m68k_per_6502_cyc = m_delta / a_delta.max(1.0);
+            println!(
+                "{label:<16} | Apple II: {eff_apple_hz:>9.0} Hz ({pct:>5.1}% realtime) | {m68k_per_6502_cyc:>6.1} m68k cyc / 6502 cyc (~{:.0} m68k cyc / 6502 insn)",
+                m68k_per_6502_cyc * 3.3
+            );
+        }
+        return;
+    }
+
     if args.get(1).map(String::as_str) == Some("--make-bluescsi") {
-        let out_hda = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("build/HD0_512.hda"));
+        let out_hda = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("build/HD5_1024.hda"));
         let human_path = PathBuf::from(args.get(3).map(String::as_str).unwrap_or("disks/HUMAN302.XDF"));
         let human = std::fs::read(&human_path).expect("read HUMAN302.XDF");
         let mut extra = Vec::new();
-        for p in args.iter().skip(4) {
+        let mut schdisk_driver: Option<Vec<u8>> = None;
+        let mut i = 4usize;
+        while i < args.len() {
+            if args[i] == "--schdisk-from" {
+                let ref_path = args.get(i + 1).expect("--schdisk-from requires a path");
+                let mut f = std::fs::File::open(ref_path)
+                    .unwrap_or_else(|e| panic!("open --schdisk-from {ref_path}: {e}"));
+                use std::io::{Read, Seek, SeekFrom};
+                f.seek(SeekFrom::Start(0x0C00)).expect("seek 0x0C00");
+                let mut buf = vec![0u8; 0x3400];
+                f.read_exact(&mut buf).expect("read 0x0C00..0x4000");
+                assert_eq!(
+                    &buf[0x0E..0x16],
+                    b"\x01SCHDISK",
+                    "{ref_path} does not contain a valid .SCHDISK header at 0x0C00"
+                );
+                eprintln!("[bluescsi] Loaded .SCHDISK driver from {ref_path}");
+                schdisk_driver = Some(buf);
+                i += 2;
+                continue;
+            }
+            let p = &args[i];
             let pb = PathBuf::from(p);
             let name = pb.file_name().unwrap().to_string_lossy().into_owned();
             let data = std::fs::read(&pb).unwrap_or_else(|e| panic!("read {p}: {e}"));
             eprintln!("[bluescsi] Adding {name} ({} bytes)", data.len());
             extra.push((name, data));
+            i += 1;
         }
-        let img = make_bluescsi_hda(&human, extra, 16);
+        if schdisk_driver.is_none() {
+            eprintln!("[bluescsi] Note: no --schdisk-from specified; 0x0C00 .SCHDISK area left empty");
+        }
+        let img = make_bluescsi_hda(&human, extra, 16, schdisk_driver.as_deref());
         std::fs::write(&out_hda, &img).expect("write BlueSCSI .hda");
         eprintln!(
-            "[bluescsi] Wrote {} ({} MB, 512B/sector, X68SCSI1 + Human68k v3.02)",
+            "[bluescsi] Wrote {} ({} MB, 1024B/sector, X68SCSI1 + Human68k v3.02)",
             out_hda.display(),
             img.len() / (1024 * 1024)
         );
