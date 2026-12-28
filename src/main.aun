@@ -66,9 +66,10 @@ pub fn main() -> u16 {
     iocs::g_clr_on();
     iocs::b_curoff();
 
-    // Enter supervisor mode for direct GVRAM / Palette / VICON access
+    // Enter supervisor mode for direct CRTC / GVRAM / Palette / VICON access
     let old_ssp: i32 = dos::super_mode(0u32);
 
+    video_x68k::init_crtc_384x256();
     video_x68k::init_palette();
     video_x68k::show_text_page();
 

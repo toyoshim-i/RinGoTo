@@ -13,5 +13,8 @@
 *.x
 *.X
 build/
+roms/
+disks/
+target/
 __pycache__/
 *.pyc

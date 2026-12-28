@@ -1,0 +1,8 @@
+[package]
+name = "msx68k-runner"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+msx68k-bus = { path = "../../third_party/msx68k/crates/msx68k-bus" }
+msx68k-cpu = { path = "../../third_party/msx68k/crates/msx68k-cpu" }

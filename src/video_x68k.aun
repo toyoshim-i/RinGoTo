@@ -3,7 +3,8 @@
 
 use super::mmu::Mmu;
 
-// X68000 Graphic Palette ($E82000..$E8201E) and VICON R2 ($E82600)
+// X68000 CRTC ($E80000..$E80028), Graphic Palette ($E82000..$E8201E), and VICON R2 ($E82600)
+volatile static mut CRTC_REGS: [u16; 21] @ 0x00E80000;
 volatile static mut GPAL: [u16; 16] @ 0x00E82000;
 volatile static mut VICON_R2: u16 @ 0x00E82600;
 
@@ -13,8 +14,8 @@ pub const GVRAM_PAGE1: u32 = 0x00C80000u32; // HIRES PAGE2
 pub const GVRAM_PAGE2: u32 = 0x00D00000u32; // TEXT / LORES
 pub const GVRAM_PAGE3: u32 = 0x00D80000u32; // MIXED bottom 4 rows
 
-// Display origin inside 512x512 (centered horizontally: (512 - 280) / 2 = 116)
-const ORIGIN_X: u16 = 116u16;
+// Display origin inside 384x256 (centered: (384 - 280) / 2 = 52, (256 - 192) / 2 = 32)
+const ORIGIN_X: u16 = 52u16;
 const ORIGIN_Y: u16 = 32u16;
 
 // Apple II LORES 16-color palette in X68000 GGGGGRRRRRBBBBBI format
@@ -174,6 +175,21 @@ const FONT_5X7: [u8; 512] = [
     // 0x5F '_'
     0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x1Fu8,0x00u8,
 ];
+
+// Configure CRTC for 384x256, 31.5kHz double-scan, 16-color (512-word GVRAM stride).
+// Must be called in supervisor mode after IOCS _CRTMOD(4).
+pub fn init_crtc_384x256() {
+    CRTC_REGS[0u16] = 0x004Bu16;  // R00: H-Total
+    CRTC_REGS[1u16] = 0x0007u16;  // R01: H-Sync End
+    CRTC_REGS[2u16] = 0x000Eu16;  // R02: H-Disp Start
+    CRTC_REGS[3u16] = 0x003Eu16;  // R03: H-Disp End (0x3E - 0x0E = 48 -> 384 dots)
+    CRTC_REGS[4u16] = 0x0237u16;  // R04: V-Total
+    CRTC_REGS[5u16] = 0x0005u16;  // R05: V-Sync End
+    CRTC_REGS[6u16] = 0x0028u16;  // R06: V-Disp Start
+    CRTC_REGS[7u16] = 0x0228u16;  // R07: V-Disp End (512 lines / 2 = 256 dots)
+    CRTC_REGS[8u16] = 0x001Bu16;  // R08: Ext H-Adj
+    CRTC_REGS[20u16] = 0x0011u16; // R20: 31.5kHz, 512-dot stride, 256-line, 16-color
+}
 
 pub fn init_palette() {
     let mut i: u16 = 0u16;
