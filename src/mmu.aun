@@ -1,6 +1,7 @@
 // Apple II / IIe MMU (128KB physical RAM: Main 64KB + Aux 64KB), Language Card
 // ($C080-$C08F 2-read write-enable state machine), soft switches, and dirty tracking.
 
+use super::disk2;
 use super::video_dirty::{
     HiresDirty, TextDirty, decode_hires_offset, decode_text_offset,
 };
@@ -104,6 +105,7 @@ static mut AUX_LC_HI: [u8; 12288] = [0u8; 12288];
 static mut AUX_LC_B1: [u8; 4096] = [0u8; 4096];
 
 static mut SYS_ROM: [u8; 12288] = [0u8; 12288];    // System ROM $D000-$FFFF (12KB)
+static mut DISK2_ROM: [u8; 256] = [0u8; 256];      // Slot 6 Disk II Boot ROM $C600-$C6FF (256B)
 
 // Physical-memory-based dirty trackers (shared interface with VSYNC renderers)
 static mut DIRTY_TEXT_MAIN: TextDirty;
@@ -114,18 +116,49 @@ static mut DIRTY_HIRES1_AUX: HiresDirty;
 
 pub struct Mmu {
     sw: SoftSwitches,
+    disk_cycle: u32,
     flat_mode: bool,
+    disk2_rom_loaded: bool,
 }
 
 impl Mmu {
     pub fn reset(&mut self) {
         self.sw = SoftSwitches::new();
+        disk2::slot6_reset();
+        self.disk_cycle = 0u32;
         self.flat_mode = false;
+        self.disk2_rom_loaded = false;
         DIRTY_TEXT_MAIN.clear();
         DIRTY_TEXT_AUX.clear();
         DIRTY_HIRES1_MAIN.clear();
         DIRTY_HIRES2_MAIN.clear();
         DIRTY_HIRES1_AUX.clear();
+    }
+
+    pub fn disk2_rom_ptr(&self) -> u32 {
+        addr_of(DISK2_ROM[0u16]) as u32
+    }
+
+    pub fn set_disk2_rom_loaded(&mut self, loaded: bool) {
+        self.disk2_rom_loaded = loaded;
+    }
+
+    pub fn load_disk2_rom_byte(&mut self, offset: u16, val: u8) {
+        if offset < 256u16 {
+            DISK2_ROM[offset] = val;
+        }
+    }
+
+    pub fn set_disk1_inserted(&mut self, inserted: bool) {
+        disk2::slot6_set_inserted(inserted);
+    }
+
+    pub fn is_disk_motor_on(&self) -> bool {
+        disk2::slot6_is_motor_on()
+    }
+
+    pub fn add_disk_cycles(&mut self, cyc: u32) {
+        self.disk_cycle = self.disk_cycle +% cyc;
     }
 
     pub fn set_flat_mode(&mut self, enable: bool) {
@@ -208,6 +241,9 @@ impl Mmu {
     }
 
     fn read_io(&mut self, reg: u8) -> u8 {
+        if reg >= 0xE0u8 && reg <= 0xEFu8 {
+            return disk2::slot6_read_io(reg -% 0xE0u8, self.disk_cycle);
+        }
         if reg >= 0x80u8 && reg <= 0x8Fu8 {
             self.sw.access_lc(reg, false);
             return 0u8;
@@ -251,7 +287,11 @@ impl Mmu {
         }
     }
 
-    fn write_io(&mut self, reg: u8, _val: u8) {
+    fn write_io(&mut self, reg: u8, val: u8) {
+        if reg >= 0xE0u8 && reg <= 0xEFu8 {
+            disk2::slot6_write_io(reg -% 0xE0u8, val, self.disk_cycle);
+            return;
+        }
         if reg >= 0x80u8 && reg <= 0x8Fu8 {
             self.sw.access_lc(reg, true);
             return;
@@ -323,6 +363,10 @@ impl Mmu {
         }
         if addr < 0xC100u16 {
             return self.read_io((addr & 0x00FFu16) as u8);
+        }
+        // Slot 6 Disk II Boot ROM ($C600-$C6FF)
+        if addr >= 0xC600u16 && addr < 0xC700u16 && self.disk2_rom_loaded {
+            return DISK2_ROM[addr -% 0xC600u16];
         }
         // $C100-$CFFF: Slot / internal CX ROM (placeholder: 0x00 until ROMs mounted)
         if addr == 0xCFFFu16 {

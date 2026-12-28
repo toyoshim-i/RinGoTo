@@ -3,8 +3,51 @@
 // and 6-and-2 sector nibblization / denibblization.
 
 pub const NIBBLES_PER_TRACK: u16 = 6656u16;
+pub const NUM_TRACKS: u16 = 35u16;
+pub const DISK_NIBBLE_BYTES: u32 = 232960u32; // 35 * 6656
+pub const DSK_IMAGE_BYTES: u32 = 143360u32;   // 35 * 16 * 256
 pub const CYCLES_PER_NIBBLE_SHIFT: u32 = 5u32; // 32 cycles per nibble
 pub const MAX_HALF_TRACK: u8 = 69u8;           // 35 tracks * 2 - 1
+
+// Drive 1 nibblized track buffer (35 tracks x 6656 bytes = 232,960 bytes in .bss).
+static mut DISK1_NIBBLES: [u8; 232960];
+
+// TODO(toyoshim-i/aun#1005): Move back to a field inside Mmu once m68k folded FieldAddr val_addr panic is fixed.
+static mut SLOT6_DISK2: Disk2Ctrl = Disk2Ctrl {
+    base_cycle: 0u32,
+    last_read_nibble_tick: 0u32,
+    base_pos: 0u16,
+    half_track: 0u8,
+    phase_mask: 0u8,
+    motor_on: false,
+    drive_sel: 0u8,
+    q6: false,
+    q7: false,
+    has_read: false,
+    disk_inserted: false,
+    write_protect: true,
+    latch: 0u8,
+};
+
+pub fn slot6_reset() {
+    SLOT6_DISK2 = Disk2Ctrl::new();
+}
+
+pub fn slot6_set_inserted(inserted: bool) {
+    SLOT6_DISK2.set_disk_inserted(inserted);
+}
+
+pub fn slot6_is_motor_on() -> bool {
+    SLOT6_DISK2.is_motor_on()
+}
+
+pub fn slot6_read_io(reg: u8, now_cycle: u32) -> u8 {
+    SLOT6_DISK2.read_io(reg, now_cycle)
+}
+
+pub fn slot6_write_io(reg: u8, val: u8, now_cycle: u32) {
+    SLOT6_DISK2.write_io(reg, val, now_cycle);
+}
 
 // 6-and-2 disk write translate table (64 valid Disk II nibbles)
 pub const WRITE_TABLE_6AND2: [u8; 64] = [
@@ -42,28 +85,35 @@ pub fn decode_6and2_nibble(nib: u8) -> u8 {
 }
 
 // Encode a 256-byte sector into 343 disk nibbles (86 aux + 256 primary + 1 checksum).
+// Uses division-free 3-pass aux packing and u32 output index (avoids m68k IVSR u16 pointer truncation).
 pub fn encode_sector_6and2(sector: &[u8; 256], out: &mut [u8; 343]) {
     let mut aux: [u8; 86] = [0u8; 86];
     let mut i: u16 = 0u16;
-    while i < 256u16 {
-        let b: u8 = sector[i];
-        let low2: u8 = ((b & 0x01u8) << 1u8) | ((b & 0x02u8) >> 1u8);
-        let aux_idx: u16 = i % 86u16;
-        let shift: u8 = ((i / 86u16) as u8) *% 2u8;
-        aux[aux_idx] = aux[aux_idx] | (low2 << shift);
+    while i < 86u16 {
+        let b0: u8 = sector[i];
+        let b1: u8 = sector[i +% 86u16];
+        let mut a: u8 = (((b0 & 0x01u8) << 1u8) | ((b0 & 0x02u8) >> 1u8))
+            | ((((b1 & 0x01u8) << 1u8) | ((b1 & 0x02u8) >> 1u8)) << 2u8);
+        if i < 84u16 {
+            let b2: u8 = sector[i +% 172u16];
+            a = a | ((((b2 & 0x01u8) << 1u8) | ((b2 & 0x02u8) >> 1u8)) << 4u8);
+        }
+        aux[i] = a;
         i = i +% 1u16;
     }
 
     let mut prev: u8 = 0u8;
-    let mut out_idx: u16 = 0u16;
-    // 86 aux bytes in reverse order (85 down to 0)
-    let mut a: u16 = 86u16;
-    while a > 0u16 {
-        a = a -% 1u16;
+    // TODO(toyoshim-i/aun#1006): Can use u16 index once m68k IVSR 32-bit pointer truncation (move.w) is fixed.
+    let mut out_idx: u32 = 0u32;
+    // 86 aux bytes in forward order (0..85): DISK2.ROM loads them into $0355..$0300
+    // and consumes from $0355 down to $0300 during post-nibblization.
+    let mut a: u16 = 0u16;
+    while a < 86u16 {
         let v: u8 = aux[a] & 0x3Fu8;
         out[out_idx] = WRITE_TABLE_6AND2[(v ^ prev) as u16];
         prev = v;
-        out_idx = out_idx +% 1u16;
+        out_idx = out_idx +% 1u32;
+        a = a +% 1u16;
     }
     // 256 primary 6-bit values (0..255)
     let mut p: u16 = 0u16;
@@ -71,11 +121,11 @@ pub fn encode_sector_6and2(sector: &[u8; 256], out: &mut [u8; 343]) {
         let v: u8 = sector[p] >> 2u8;
         out[out_idx] = WRITE_TABLE_6AND2[(v ^ prev) as u16];
         prev = v;
-        out_idx = out_idx +% 1u16;
+        out_idx = out_idx +% 1u32;
         p = p +% 1u16;
     }
     // Checksum nibble
-    out[342u16] = WRITE_TABLE_6AND2[prev as u16];
+    out[342u32] = WRITE_TABLE_6AND2[prev as u16];
 }
 
 // Decode 343 disk nibbles back into a 256-byte sector. Returns true if checksum matches.
@@ -83,10 +133,9 @@ pub fn decode_sector_6and2(nibbles: &[u8; 343], out: &mut [u8; 256]) -> bool {
     let mut aux: [u8; 86] = [0u8; 86];
     let mut prev: u8 = 0u8;
 
-    let mut a: u16 = 86u16;
+    let mut a: u16 = 0u16;
     let mut idx: u16 = 0u16;
-    while a > 0u16 {
-        a = a -% 1u16;
+    while a < 86u16 {
         let d: u8 = decode_6and2_nibble(nibbles[idx]);
         if d == 0xFFu8 {
             return false;
@@ -94,6 +143,7 @@ pub fn decode_sector_6and2(nibbles: &[u8; 343], out: &mut [u8; 256]) -> bool {
         prev = prev ^ d;
         aux[a] = prev;
         idx = idx +% 1u16;
+        a = a +% 1u16;
     }
 
     let mut p: u16 = 0u16;
@@ -116,33 +166,132 @@ pub fn decode_sector_6and2(nibbles: &[u8; 343], out: &mut [u8; 256]) -> bool {
     chk != 0xFFu8 && (prev ^ chk) == 0u8
 }
 
+// TODO(toyoshim-i/aun#1005): Move back to local arrays inside nibblize_track once m68k val_addr panic is fixed.
+static mut SEC_TMP: [u8; 256];
+static mut NIB_TMP: [u8; 343];
+
+// Nibblize a single 16-sector track (4096 bytes) into DISK1_NIBBLES[track * 6656..].
+// Each physical sector takes exactly 416 nibbles (48 sync + 14 addr + 5 sync + 349 data),
+// totaling 16 * 416 = 6656 nibbles per track.
+pub fn nibblize_track(track: u8, track_data: &[u8; 4096], is_po: bool) {
+    let mut dst: u32 = (track as u32) *% (NIBBLES_PER_TRACK as u32);
+    let vol: u8 = 254u8;
+
+    let mut phys: u8 = 0u8;
+    while phys < 16u8 {
+        // Gap 1: 48 self-sync 0xFF bytes
+        let mut g: u16 = 0u16;
+        while g < 48u16 {
+            DISK1_NIBBLES[dst] = 0xFFu8;
+            dst = dst +% 1u32;
+            g = g +% 1u16;
+        }
+
+        // Address field (14 bytes): D5 AA 96 + 4-and-4 (vol, trk, sec, chk) + DE AA EB
+        let chk: u8 = vol ^ track ^ phys;
+        DISK1_NIBBLES[dst] = 0xD5u8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = 0xAAu8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = 0x96u8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = (vol >> 1u8) | 0xAAu8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = vol | 0xAAu8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = (track >> 1u8) | 0xAAu8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = track | 0xAAu8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = (phys >> 1u8) | 0xAAu8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = phys | 0xAAu8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = (chk >> 1u8) | 0xAAu8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = chk | 0xAAu8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = 0xDEu8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = 0xAAu8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = 0xEBu8; dst = dst +% 1u32;
+
+        // Gap 2: 5 sync 0xFF bytes
+        let mut g2: u16 = 0u16;
+        while g2 < 5u16 {
+            DISK1_NIBBLES[dst] = 0xFFu8;
+            dst = dst +% 1u32;
+            g2 = g2 +% 1u16;
+        }
+
+        // Data field (349 bytes): D5 AA AD + 343 6-and-2 nibbles + DE AA EB
+        let log_sec: u8 = if is_po {
+            PRODOS_INTERLEAVE[phys as u16]
+        } else {
+            DOS33_INTERLEAVE[phys as u16]
+        };
+        let src_off: u16 = (log_sec as u16) << 8u16;
+        let mut b: u16 = 0u16;
+        while b < 256u16 {
+            SEC_TMP[b] = track_data[src_off +% b];
+            b = b +% 1u16;
+        }
+        encode_sector_6and2(&SEC_TMP, &mut NIB_TMP);
+
+        DISK1_NIBBLES[dst] = 0xD5u8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = 0xAAu8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = 0xADu8; dst = dst +% 1u32;
+        let mut n: u16 = 0u16;
+        while n < 343u16 {
+            DISK1_NIBBLES[dst] = NIB_TMP[n];
+            dst = dst +% 1u32;
+            n = n +% 1u16;
+        }
+        DISK1_NIBBLES[dst] = 0xDEu8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = 0xAAu8; dst = dst +% 1u32;
+        DISK1_NIBBLES[dst] = 0xEBu8; dst = dst +% 1u32;
+
+        phys = phys +% 1u8;
+    }
+}
+
+// Detect whether track 0 is ProDOS order (.po) vs DOS 3.3 order (.do).
+// In .po, ProDOS Volume Directory Header (prev=0000, storage_type=0xFx) sits at sector 4.
+pub fn detect_prodos_order(track0: &[u8; 4096]) -> bool {
+    let s4: u16 = 4u16 *% 256u16;
+    track0[s4] == 0u8 && track0[s4 +% 1u16] == 0u8 && (track0[s4 +% 4u16] & 0xF0u8) == 0xF0u8
+}
+
 pub struct Disk2Ctrl {
+    base_cycle: u32,
+    last_read_nibble_tick: u32,
+    base_pos: u16,
     half_track: u8,
     phase_mask: u8,
     motor_on: bool,
     drive_sel: u8,
     q6: bool,
     q7: bool,
-    base_cycle: u32,
-    base_pos: u16,
-    last_read_nibble_tick: u32,
     has_read: bool,
+    disk_inserted: bool,
+    write_protect: bool,
+    latch: u8,
 }
 
 impl Disk2Ctrl {
     pub fn new() -> Self {
         Self {
+            base_cycle: 0u32,
+            last_read_nibble_tick: 0u32,
+            base_pos: 0u16,
             half_track: 0u8,
             phase_mask: 0u8,
             motor_on: false,
             drive_sel: 0u8,
             q6: false,
             q7: false,
-            base_cycle: 0u32,
-            base_pos: 0u16,
-            last_read_nibble_tick: 0u32,
             has_read: false,
+            disk_inserted: false,
+            write_protect: true,
+            latch: 0u8,
         }
+    }
+
+    pub fn set_disk_inserted(&mut self, inserted: bool) {
+        self.disk_inserted = inserted;
+        self.has_read = false;
+    }
+
+    pub fn is_motor_on(&self) -> bool {
+        self.motor_on
     }
 
     // Normalize base_cycle / base_pos periodically so elapsed / 32 never overflows 16-bit division.
@@ -170,7 +319,7 @@ impl Disk2Ctrl {
     // Read a nibble from current track with 32-cycle valid window:
     // re-reading within the same 32-cycle nibble slot clears bit 7.
     pub fn read_latch(&mut self, track_nibble: u8, now_cycle: u32) -> u8 {
-        let tick: u32 = now_cycle >> CYCLES_PER_NIBBLE_SHIFT;
+        let tick: u32 = (now_cycle -% self.base_cycle) >> CYCLES_PER_NIBBLE_SHIFT;
         if self.has_read && tick == self.last_read_nibble_tick {
             track_nibble & 0x7Fu8
         } else {
@@ -210,6 +359,7 @@ impl Disk2Ctrl {
             9u8 => {
                 if !self.motor_on {
                     self.base_cycle = now_cycle;
+                    self.has_read = false;
                     self.motor_on = true;
                 }
             }
@@ -220,6 +370,39 @@ impl Disk2Ctrl {
             14u8 => { self.q7 = false; }
             15u8 => { self.q7 = true; }
             _ => {}
+        }
+    }
+
+    // Read from Slot 6 I/O ($C0E0-$C0EF).
+    pub fn read_io(&mut self, reg: u8, now_cycle: u32) -> u8 {
+        self.access_switch(reg, now_cycle);
+        if (reg & 1u8) != 0u8 {
+            return 0u8;
+        }
+        // Even addresses ($C0EC / $C0EE etc.) return shift register / status
+        if !self.q7 {
+            if self.q6 {
+                // Q6H + Q7L: sense write-protect status in bit 7
+                return if self.write_protect { 0x80u8 } else { 0x00u8 };
+            }
+            // Q6L + Q7L: read next nibble from disk
+            if !self.disk_inserted || self.drive_sel != 0u8 {
+                return 0xFFu8;
+            }
+            let track: u32 = (self.half_track >> 1u8) as u32;
+            let pos: u32 = self.current_nibble_pos(now_cycle) as u32;
+            let nib: u8 = DISK1_NIBBLES[(track *% (NIBBLES_PER_TRACK as u32)) +% pos];
+            self.latch = self.read_latch(nib, now_cycle);
+            return self.latch;
+        }
+        0u8
+    }
+
+    // Write to Slot 6 I/O ($C0E0-$C0EF).
+    pub fn write_io(&mut self, reg: u8, val: u8, now_cycle: u32) {
+        self.access_switch(reg, now_cycle);
+        if self.q7 && self.q6 {
+            self.latch = val;
         }
     }
 }

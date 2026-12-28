@@ -22,6 +22,16 @@ const ROM_FILENAME: [u8; 11] = [
     b'A', b'P', b'P', b'L', b'E', b'2', b'.', b'R', b'O', b'M', 0u8,
 ];
 
+const DISK2_ROM_FILENAME: [u8; 10] = [
+    b'D', b'I', b'S', b'K', b'2', b'.', b'R', b'O', b'M', 0u8,
+];
+
+const DISK1_FILENAME: [u8; 10] = [
+    b'D', b'I', b'S', b'K', b'1', b'.', b'D', b'S', b'K', 0u8,
+];
+
+static mut TRACK_TMP: [u8; 4096];
+
 const MSG_NO_ROM: [u8; 32] = [
     b'E', b'r', b'r', b'o', b'r', b':', b' ', b'c', b'a', b'n', b'n', b'o', b't', b' ',
     b'o', b'p', b'e', b'n', b' ', b'A', b'P', b'P', b'L', b'E', b'2', b'.', b'R', b'O',
@@ -57,10 +67,56 @@ fn load_rom() -> bool {
     n == 12288i32
 }
 
+fn load_disk2_rom() -> bool {
+    let fname_ptr: u32 = addr_of(DISK2_ROM_FILENAME[0u16]) as u32;
+    let handle: i32 = dos::open(fname_ptr, 0u16);
+    if handle < 0i32 {
+        return false;
+    }
+    let h: u16 = handle as u16;
+    let n: i32 = dos::read(h, MMU.disk2_rom_ptr(), 256u32);
+    let _c: i32 = dos::close(h);
+    if n == 256i32 {
+        MMU.set_disk2_rom_loaded(true);
+        return true;
+    }
+    false
+}
+
+fn load_disk1_image() -> bool {
+    let fname_ptr: u32 = addr_of(DISK1_FILENAME[0u16]) as u32;
+    let handle: i32 = dos::open(fname_ptr, 0u16);
+    if handle < 0i32 {
+        return false;
+    }
+    let h: u16 = handle as u16;
+    let tmp_ptr: u32 = addr_of(TRACK_TMP[0u16]) as u32;
+    let mut is_po: bool = false;
+    let mut trk: u8 = 0u8;
+    while trk < 35u8 {
+        let n: i32 = dos::read(h, tmp_ptr, 4096u32);
+        if n != 4096i32 {
+            let _c: i32 = dos::close(h);
+            return false;
+        }
+        if trk == 0u8 {
+            is_po = disk2::detect_prodos_order(&TRACK_TMP);
+        }
+        disk2::nibblize_track(trk, &TRACK_TMP, is_po);
+        trk = trk +% 1u8;
+    }
+    let _c: i32 = dos::close(h);
+    MMU.set_disk1_inserted(true);
+    true
+}
+
 pub fn main() -> u16 {
     MMU.reset();
     if !load_rom() {
         return 1u16;
+    }
+    if load_disk2_rom() {
+        let _d: bool = load_disk1_image();
     }
 
     // Save current screen mode and switch to 512x512 16-color (31kHz)

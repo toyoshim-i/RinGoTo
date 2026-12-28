@@ -255,7 +255,11 @@ impl Cpu6502 {
     #[hot]
     fn step_inner(&mut self, mmu: &mut Mmu) {
         let op: u8 = self.fetch_u8(mmu);
-        self.cycles_left = self.cycles_left -% (BASE_CYCLES[op] as i16);
+        let base_cyc: u8 = BASE_CYCLES[op];
+        self.cycles_left = self.cycles_left -% (base_cyc as i16);
+        if unlikely(mmu.is_disk_motor_on()) {
+            mmu.add_disk_cycles(base_cyc as u32);
+        }
         match op {
             // --- Load / Store ---
             0xA9u8 => { let v: u8 = self.fetch_u8(mmu); self.a = v; self.set_nz(v); }
