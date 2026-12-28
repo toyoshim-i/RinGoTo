@@ -158,6 +158,10 @@ impl Mmu {
         }
     }
 
+    pub fn mount_disk_file(&mut self, drive: u8, handle: i32, is_po: bool, wp: bool) {
+        disk2::slot6_mount_file(drive, handle, is_po, wp);
+    }
+
     pub fn set_disk_inserted(&mut self, drive: u8, inserted: bool) {
         disk2::slot6_set_inserted(drive, inserted);
     }
@@ -168,6 +172,10 @@ impl Mmu {
 
     pub fn swap_disks(&mut self) {
         disk2::slot6_swap_drives();
+    }
+
+    pub fn close_all_disks(&mut self) {
+        disk2::slot6_flush_and_close_all();
     }
 
     pub fn is_disk_motor_on(&self) -> bool {
