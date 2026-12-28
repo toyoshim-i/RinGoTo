@@ -79,16 +79,28 @@ fn dump_gvram_page2_ppm(vm: &mut X68kVm, path: &PathBuf) -> usize {
         pal[i as usize] = (r, g, b);
     }
 
+    let vicon_r2 = vm.bus.read_u16(0x00E8_2600, true).unwrap_or(0x0004);
+    let pages: [u32; 4] = [0x00C0_0000, 0x00C8_0000, 0x00D0_0000, 0x00D8_0000];
     let (rw, rh) = vm.bus.crtc.active_resolution();
     let w = (rw as usize).clamp(256, 512);
     let h = (rh as usize).clamp(192, 512);
     let mut non_black = 0usize;
     let mut rgb = Vec::with_capacity(w * h * 3);
     for y in 0..h {
+        let line_off = (y as u32) << 10;
         for x in 0..w {
-            // Page 2 = $00D00000, stride 512 words = 1024 bytes/line
-            let addr = 0x00D0_0000u32 + ((y as u32) << 10) + ((x as u32) << 1);
-            let px = (vm.bus.read_u16(addr, true).unwrap_or(0) & 0x0F) as usize;
+            let x_off = (x as u32) << 1;
+            let mut px = 0usize;
+            // Composite enabled GVRAM pages in priority order (Page 3 > 2 > 1 > 0)
+            for p in (0..4).rev() {
+                if (vicon_r2 & (1u16 << p)) != 0 {
+                    let v = (vm.bus.read_u16(pages[p] + line_off + x_off, true).unwrap_or(0) & 0x0F) as usize;
+                    if v != 0 {
+                        px = v;
+                        break;
+                    }
+                }
+            }
             if px != 0 {
                 non_black += 1;
             }
@@ -98,7 +110,7 @@ fn dump_gvram_page2_ppm(vm: &mut X68kVm, path: &PathBuf) -> usize {
             rgb.push(b);
         }
     }
-    eprintln!("[runner] Active CRTC resolution: {rw}x{rh} (dumped {w}x{h})");
+    eprintln!("[runner] Active CRTC resolution: {rw}x{rh} VICON_R2=${vicon_r2:04X} (dumped {w}x{h})");
     let header = format!("P6\n{w} {h}\n255\n");
     let mut out = Vec::with_capacity(header.len() + rgb.len());
     out.extend_from_slice(header.as_bytes());
@@ -289,10 +301,11 @@ fn main() {
         vm.run_steps(2_000_000);
         type_text(&mut vm, "RINGOTO\r", 400_000);
 
+        let mut idle_hits = 0usize;
         for r in 0..rounds {
             vm.run_steps(20_000_000);
             let bss_base = vm.cpu_state.a[5].wrapping_sub(32768);
-            let data_base = bss_base.wrapping_sub(36); // CPU(16B) + SLOT6_DISK2(20B)
+            let data_base = bss_base.wrapping_sub(42); // CPU(16B) + SLOT6_DISK2(26B)
             let rd_u32 = |vm: &mut X68kVm, a: u32| -> u32 {
                 let b0 = vm.bus.read_u8(a, true).unwrap_or(0) as u32;
                 let b1 = vm.bus.read_u8(a + 1, true).unwrap_or(0) as u32;
@@ -308,9 +321,9 @@ fn main() {
             let a_cyc = rd_u32(&mut vm, data_base);
             let a_pc = rd_u16(&mut vm, data_base + 4);
             let d2_htrk = vm.bus.read_u8(data_base + 16 + 10, true).unwrap_or(0);
-            let d2_mot = vm.bus.read_u8(data_base + 16 + 12, true).unwrap_or(0);
-            let d2_ins = vm.bus.read_u8(data_base + 16 + 17, true).unwrap_or(0);
-            let d2_lat = vm.bus.read_u8(data_base + 16 + 19, true).unwrap_or(0);
+            let d2_mot = vm.bus.read_u8(data_base + 16 + 13, true).unwrap_or(0);
+            let d2_ins = vm.bus.read_u8(data_base + 16 + 20, true).unwrap_or(0);
+            let d2_lat = vm.bus.read_u8(data_base + 16 + 24, true).unwrap_or(0);
             let px = dump_gvram_page2_ppm(&mut vm, &out_ppm);
             eprintln!(
                 "[prodos] round {:2}/{}: 6502_PC=${:04X} cyc={} htrk={} mot={} ins={} latch=${:02X} Page2_px={}",
@@ -324,6 +337,15 @@ fn main() {
                 d2_lat,
                 px
             );
+            if r >= 40 && d2_mot == 0 && px > 500 {
+                idle_hits += 1;
+                if idle_hits >= 2 {
+                    eprintln!("[prodos] Screen ready & motor idle; stopping early.");
+                    break;
+                }
+            } else {
+                idle_hits = 0;
+            }
         }
         // Dump Apple II MAIN_RAM ($0800..$081F, $0900..$091F, $003A..$003B Monitor PCL/PCH)
         let bss_base = vm.cpu_state.a[5].wrapping_sub(32768);
