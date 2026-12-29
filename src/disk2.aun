@@ -74,6 +74,10 @@ pub fn slot6_reset() {
     CACHE_CLOCK = 1u32;
 }
 
+pub fn slot6_soft_reset() {
+    SLOT6_DISK2.soft_reset();
+}
+
 pub fn slot6_mount_file(drive: u8, handle: i32, is_po: bool, wp: bool) {
     SLOT6_DISK2.mount_file(drive, handle, is_po, wp);
 }
@@ -675,6 +679,24 @@ impl Disk2Ctrl {
             let _c: i32 = dos::close(self.handle1 as u16);
             self.handle1 = -1i32;
         }
+    }
+
+    // Reset controller hardware state on Apple II Cold Reset while keeping mounted disks intact.
+    pub fn soft_reset(&mut self) {
+        self.flush_drive(0u8);
+        self.flush_drive(1u8);
+        self.base_cycle = 0u32;
+        self.last_read_nibble_tick = 0u32;
+        self.base_pos = 0u16;
+        self.half_track0 = 0u8;
+        self.half_track1 = 0u8;
+        self.phase_mask = 0u8;
+        self.motor_on = false;
+        self.drive_sel = 0u8;
+        self.q6 = false;
+        self.q7 = false;
+        self.has_read = false;
+        self.latch = 0u8;
     }
 
     // Ensure the active drive's 4-way LRU cache holds `track`.

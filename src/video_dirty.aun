@@ -112,6 +112,20 @@ impl HiresDirty {
         }
     }
 
+    pub fn mark_all(&mut self) {
+        let mut w: u16 = 0u16;
+        while w < 6u16 {
+            self.bitmap[w] = 0xFFFFFFFFu32;
+            w = w +% 1u16;
+        }
+        let mut r: u16 = 0u16;
+        while r < 192u16 {
+            self.min_col[r] = 0u8;
+            self.max_col[r] = 39u8;
+            r = r +% 1u16;
+        }
+    }
+
     pub fn bitmap_word(&self, w: u16) -> u32 {
         self.bitmap[w]
     }

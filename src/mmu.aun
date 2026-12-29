@@ -132,6 +132,7 @@ static mut DIRTY_HIRES1_AUX: HiresDirty;
 pub struct Mmu {
     sw: SoftSwitches,
     disk_cycle: u32,
+    vbl_frame_base: u32,
     flash_rows: u32,
     flat_mode: bool,
     disk2_rom_loaded: bool,
@@ -146,6 +147,7 @@ impl Mmu {
         self.sw = SoftSwitches::new();
         disk2::slot6_reset();
         self.disk_cycle = 0u32;
+        self.vbl_frame_base = 0u32;
         self.flash_rows = 0u32;
         self.flat_mode = false;
         self.disk2_rom_loaded = false;
@@ -155,6 +157,38 @@ impl Mmu {
         DIRTY_TEXT_AUX.clear();
         DIRTY_HIRES1_MAIN.clear();
         DIRTY_HIRES2_MAIN.clear();
+        DIRTY_HIRES1_AUX.clear();
+    }
+
+    // Power-cycle Cold Reset: clears all 128KB Apple II Main/Aux/LC RAM (including Autostart
+    // power-up byte $03F4) and resets soft switches & Disk II controller state, while keeping
+    // System ROM, Disk II Boot ROM, and mounted disk image handles intact.
+    pub fn cold_reset(&mut self) {
+        let ram_base: u32 = slab_base_ptr();
+        unsafe {
+            asm!(
+                "
+                movea.l d0, a0
+                move.w  #32767, d1
+__mmu_clr_ram_lp:
+                clr.l   (a0)+
+                dbra    d1, __mmu_clr_ram_lp
+                ",
+                in("d0") ram_base,
+                clobbers(d1, a0)
+            );
+        }
+        self.sw = SoftSwitches::new();
+        disk2::slot6_soft_reset();
+        self.disk_cycle = 0u32;
+        self.vbl_frame_base = 0u32;
+        self.flash_rows = 0u32;
+        self.any_aux_read = false;
+        self.any_aux_write = false;
+        DIRTY_TEXT_MAIN.mark_all();
+        DIRTY_TEXT_AUX.clear();
+        DIRTY_HIRES1_MAIN.mark_all();
+        DIRTY_HIRES2_MAIN.mark_all();
         DIRTY_HIRES1_AUX.clear();
     }
 
@@ -475,6 +509,19 @@ impl Mmu {
             0x16u8 => if self.sw.altzp { 0x80u8 } else { 0u8 },
             0x17u8 => if self.sw.slotc3rom { 0x80u8 } else { 0u8 },
             0x18u8 => if self.sw.store80 { 0x80u8 } else { 0u8 },
+            0x19u8 => {
+                // Apple IIe RDVBLBAR: bit 7 = 1 during active display (0..12479), 0 during VBL (12480..17029).
+                let mut diff: u32 = self.disk_cycle -% self.vbl_frame_base;
+                while diff >= 1703000u32 {
+                    self.vbl_frame_base = self.vbl_frame_base +% 1703000u32;
+                    diff = diff -% 1703000u32;
+                }
+                while diff >= 17030u32 {
+                    self.vbl_frame_base = self.vbl_frame_base +% 17030u32;
+                    diff = diff -% 17030u32;
+                }
+                if diff >= 12480u32 { 0x00u8 } else { 0x80u8 }
+            }
             0x1Au8 => if self.sw.text { 0x80u8 } else { 0u8 },
             0x1Bu8 => if self.sw.mixed { 0x80u8 } else { 0u8 },
             0x1Cu8 => if self.sw.page2 { 0x80u8 } else { 0u8 },
@@ -757,4 +804,19 @@ fn mmu_language_card_two_read_and_iie_80store() {
 
     TEST_MMU.write_u8(0xC054u16, 0u8); // PAGE2 OFF -> back to Main 'A'
     assert!(TEST_MMU.read_u8(0x0400u16) == 0xC1u8);
+
+    // Test IIe $C019 RDVBLBAR active-low VBL phase (17,030 cyc/frame, VBL >= 12,480)
+    TEST_MMU.set_disk_cycle(0u32);
+    assert!(TEST_MMU.read_u8(0xC019u16) == 0x80u8);
+    TEST_MMU.set_disk_cycle(12479u32);
+    assert!(TEST_MMU.read_u8(0xC019u16) == 0x80u8);
+    TEST_MMU.set_disk_cycle(12480u32);
+    assert!(TEST_MMU.read_u8(0xC019u16) == 0x00u8);
+    TEST_MMU.set_disk_cycle(17029u32);
+    assert!(TEST_MMU.read_u8(0xC019u16) == 0x00u8);
+    TEST_MMU.set_disk_cycle(17030u32);
+    assert!(TEST_MMU.read_u8(0xC019u16) == 0x80u8);
+    // Large jump (300 frames + 13000 cyc -> in VBL)
+    TEST_MMU.set_disk_cycle(300u32 *% 17030u32 +% 13000u32);
+    assert!(TEST_MMU.read_u8(0xC019u16) == 0x00u8);
 }
