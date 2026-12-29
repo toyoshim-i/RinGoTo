@@ -27,6 +27,7 @@ fn x68k_scancode(ch: u8) -> Option<(u8, bool)> {
         b'=' => Some((0x0C, true)),           // Shift + '-' -> '=' on X68000 JIS
         b'.' => Some((0x32, false)),
         b'/' => Some((0x33, false)),
+        b'?' => Some((0x33, true)),           // Shift + '/' -> '?' on X68000 JIS
         b'_' => Some((0x34, true)),           // Shift + '\' (ro) -> '_' on X68000 JIS
         b':' => Some((0x28, false)),
         b'+' => Some((0x27, true)),           // Shift + ';' -> '+' on X68000 JIS
@@ -445,7 +446,7 @@ fn main() {
         vm.run_steps(18_000_000);
         type_text(&mut vm, "C:\r", 400_000);
         vm.run_steps(2_000_000);
-        type_text(&mut vm, "RINGOTO\r", 400_000);
+        type_text(&mut vm, "RINGOTO DISK1.DSK\r", 400_000);
 
         let mut idle_hits = 0usize;
         for r in 0..rounds {
