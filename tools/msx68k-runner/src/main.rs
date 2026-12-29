@@ -358,7 +358,7 @@ fn main() {
         for r in 0..rounds {
             vm.run_steps(20_000_000);
             let bss_base = vm.cpu_state.a[5].wrapping_sub(32768);
-            let data_base = bss_base.wrapping_sub(56); // CPU(16B) + SLOT6_DISK2(40B)
+            let data_base = bss_base.wrapping_sub(68); // CPU(16B) + CACHE_TRACK/CLOCK(12B) + SLOT6_DISK2(40B)
             let rd_u32 = |vm: &mut X68kVm, a: u32| -> u32 {
                 let b0 = vm.bus.read_u8(a, true).unwrap_or(0) as u32;
                 let b1 = vm.bus.read_u8(a + 1, true).unwrap_or(0) as u32;
@@ -373,10 +373,10 @@ fn main() {
             };
             let a_cyc = rd_u32(&mut vm, data_base);
             let a_pc = rd_u16(&mut vm, data_base + 4);
-            let d2_htrk = vm.bus.read_u8(data_base + 16 + 10, true).unwrap_or(0);
-            let d2_mot = vm.bus.read_u8(data_base + 16 + 13, true).unwrap_or(0);
-            let d2_ins = vm.bus.read_u8(data_base + 16 + 20, true).unwrap_or(0);
-            let d2_lat = vm.bus.read_u8(data_base + 16 + 24, true).unwrap_or(0);
+            let d2_htrk = vm.bus.read_u8(data_base + 28 + 10, true).unwrap_or(0);
+            let d2_mot = vm.bus.read_u8(data_base + 28 + 13, true).unwrap_or(0);
+            let d2_ins = vm.bus.read_u8(data_base + 28 + 20, true).unwrap_or(0);
+            let d2_lat = vm.bus.read_u8(data_base + 28 + 24, true).unwrap_or(0);
             let px = dump_gvram_page2_ppm(&mut vm, &out_ppm);
             eprintln!(
                 "[prodos] round {:2}/{}: 6502_PC=${:04X} cyc={} htrk={} mot={} ins={} latch=${:02X} Page2_px={}",
@@ -442,10 +442,10 @@ fn main() {
         type_text(&mut vm, "RINGOTO\r", 400_000);
         vm.run_steps(35_000_000);
 
-        // Locate CPU struct at __aun_data_base = (__aun_bss_base - 16), where a5 = __aun_bss_base + 32768
+        // Locate CPU struct at __aun_data_base = (__aun_bss_base - 68), where a5 = __aun_bss_base + 32768
         // Cpu6502 layout (16B even-aligned): total_cycles(0..4), pc(4..6), cycles_left(6..8), a..p(8..13)
         let bss_base = vm.cpu_state.a[5].wrapping_sub(32768);
-        let cpu_base = bss_base.wrapping_sub(56);
+        let cpu_base = bss_base.wrapping_sub(68);
         let read_apple_cyc = |vm: &mut X68kVm| -> u32 {
             let b0 = vm.bus.read_u8(cpu_base, true).unwrap_or(0) as u32;
             let b1 = vm.bus.read_u8(cpu_base + 1, true).unwrap_or(0) as u32;
