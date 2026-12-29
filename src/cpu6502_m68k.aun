@@ -3045,7 +3045,7 @@ __op_D0_bne:
             eor.w   d1, d0
             andi.w  #$FF00, d0
             beq.s   __br_bne_np
-            subq.w  #1, d7
+            bsr     __c65_br_page_cross
 __br_bne_np:
             subq.w  #3, d7
             ble     __c65_exit
@@ -3074,7 +3074,7 @@ __op_F0_beq:
             eor.w   d1, d0
             andi.w  #$FF00, d0
             beq.s   __br_beq_np
-            subq.w  #1, d7
+            bsr     __c65_br_page_cross
 __br_beq_np:
             subq.w  #3, d7
             ble     __c65_exit
@@ -3103,7 +3103,7 @@ __op_10_bpl:
             eor.w   d1, d0
             andi.w  #$FF00, d0
             beq.s   __br_bpl_np
-            subq.w  #1, d7
+            bsr     __c65_br_page_cross
 __br_bpl_np:
             subq.w  #3, d7
             ble     __c65_exit
@@ -3132,7 +3132,7 @@ __op_30_bmi:
             eor.w   d1, d0
             andi.w  #$FF00, d0
             beq.s   __br_bmi_np
-            subq.w  #1, d7
+            bsr     __c65_br_page_cross
 __br_bmi_np:
             subq.w  #3, d7
             ble     __c65_exit
@@ -3161,7 +3161,7 @@ __op_90_bcc:
             eor.w   d1, d0
             andi.w  #$FF00, d0
             beq.s   __br_bcc_np
-            subq.w  #1, d7
+            bsr     __c65_br_page_cross
 __br_bcc_np:
             subq.w  #3, d7
             ble     __c65_exit
@@ -3190,7 +3190,7 @@ __op_B0_bcs:
             eor.w   d1, d0
             andi.w  #$FF00, d0
             beq.s   __br_bcs_np
-            subq.w  #1, d7
+            bsr     __c65_br_page_cross
 __br_bcs_np:
             subq.w  #3, d7
             ble     __c65_exit
@@ -3219,7 +3219,7 @@ __op_50_bvc:
             eor.w   d1, d0
             andi.w  #$FF00, d0
             beq.s   __br_bvc_np
-            subq.w  #1, d7
+            bsr     __c65_br_page_cross
 __br_bvc_np:
             subq.w  #3, d7
             ble     __c65_exit
@@ -3248,7 +3248,7 @@ __op_70_bvs:
             eor.w   d1, d0
             andi.w  #$FF00, d0
             beq.s   __br_bvs_np
-            subq.w  #1, d7
+            bsr     __c65_br_page_cross
 __br_bvs_np:
             subq.w  #3, d7
             ble     __c65_exit
@@ -3541,6 +3541,14 @@ __c65_exit:
 ; Cold Helpers & Out-of-Line Slow Stubs (never pollutes hot I-cache!)
 ; ============================================================================
 
+__c65_br_page_cross:
+            subq.w  #1, d7
+            move.l  a0, d1
+            add.l   -52(a4), d1
+            moveq   #0, d0
+            move.b  d1, d0
+            lsr.w   #8, d1
+            andi.l  #$000000FF, d1
 __c65_set_pc_hl:
             move.w  d1, -(sp)
             add.w   d1, d1
