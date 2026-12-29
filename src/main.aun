@@ -201,6 +201,7 @@ fn mount_disk_image(drive: u8, fname_ptr: u32, force_ro: bool) -> bool {
 
 pub fn main() -> u16 {
     MMU.reset();
+    let _hm: bool = MMU.try_enable_himem();
     parse_cli_args();
     if !load_rom() {
         return 1u16;
@@ -237,25 +238,26 @@ pub fn main() -> u16 {
     CPU.reset(&mut MMU);
     cpu6502_m68k::init_fast_core(&mut CPU, &MMU);
 
-    // Main loop: run 6502 slices, coalesce video flush to ~60Hz (every 4 slices = 16,384 cycles),
-    // blink FLASH cursor, and poll keyboard.
+    // Main loop: run 8,192-cycle 6502 slices (~2x lower entry/exit overhead),
+    // coalesce video flush to every 2 slices (16,384 cycles = ~1 Apple II frame),
+    // blink FLASH cursor every 32 slices (~0.25s), and poll keyboard via direct IOCS work ($0812).
     let mut flash_on: bool = true;
     let mut slice_tick: u16 = 0u16;
     loop {
-        let _used: u16 = cpu6502_m68k::run_slice_fast(&mut CPU, &mut MMU, 4096i16);
+        let _used: u16 = cpu6502_m68k::run_slice_fast(&mut CPU, &mut MMU, 8192i16);
         slice_tick = slice_tick +% 1u16;
 
-        if unlikely((slice_tick & 3u16) == 0u16) {
+        if unlikely((slice_tick & 1u16) == 0u16) {
             video_x68k::render_video_dirty(&mut MMU, flash_on);
         }
 
-        if unlikely((slice_tick & 63u16) == 0u16) {
+        if unlikely((slice_tick & 31u16) == 0u16) {
             flash_on = !flash_on;
             video_x68k::render_text_flash(&mut MMU, flash_on);
         }
 
-        // Poll ROM IOCS keyboard every 4 slices (16,384 6502 cycles) to avoid 10MHz bus ROM stalls
-        if unlikely((slice_tick & 3u16) == 0u16) && iocs::b_keysns() != 0u32 {
+        // Direct supervisor check of IOCS key buffer ($0812/$0BCA) avoids TRAP #15 ROM stalls
+        if unlikely(iocs::has_key_fast()) {
             let k: u16 = iocs::b_keyinp();
             let scan: u8 = (k >> 8u16) as u8;
             let mut ch: u8 = (k & 0x00FFu16) as u8;
@@ -295,12 +297,14 @@ pub fn main() -> u16 {
         }
     }
 
-    // Restore HRL, supervisor mode, flush/close disk files, and restore original CRT mode
+    // Restore HRL, supervisor mode, flush/close disk files, free High Memory, and restore CRT mode
     video_x68k::restore_crtc_hrl();
     if old_ssp >= 0i32 {
         let _r: i32 = dos::super_mode(old_ssp as u32);
     }
     MMU.close_all_disks();
+    video_x68k::free_video_luts();
+    MMU.free_himem();
     let _rm: i32 = iocs::crtmod(old_mode);
     iocs::b_curon();
     0u16
