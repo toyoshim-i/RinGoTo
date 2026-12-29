@@ -51,7 +51,7 @@ static mut FAST_CTX: FastCtx = FastCtx {
     _pad2: 0u8,
 };
 
-fn flush_fast_c0ec() {
+pub fn flush_fast_c0ec() {
     if FAST_CTX.c0ec_track_ptr != 0u32 {
         disk2::slot6_sync_back_rotation(
             FAST_CTX.c0ec_base_cycle,
@@ -366,11 +366,18 @@ __c65_rd_c0ec:
             ext.l   d1
             neg.l   d1
             add.l   12(a6), d1
-            move.l  d1, -(sp)
             sub.l   32(a6), d1
+            cmpi.l  #32, d1
+            bcc     __c65_c0ec_adv
+            ; Same 32-cycle nibble slot (~75% of polls): zero stack ops, zero shifts!
+            moveq   #0, d1
+            move.w  36(a6), d1
+            move.b  (a0, d1.w), d1
+            andi.b  #$7F, d1
+            rts
+__c65_c0ec_adv:
             move.l  d1, -(sp)
             lsr.l   #5, d1
-            beq     __c65_c0ec_same
             cmpi.l  #6656, d1
             bcc     __c65_c0ec_slow_pop
             add.w   36(a6), d1
@@ -379,26 +386,17 @@ __c65_rd_c0ec:
             subi.w  #6656, d1
 __c65_c0ec_nowrap:
             move.w  d1, 36(a6)
+            ; base_cycle += (elapsed & ~31)
             move.l  (sp)+, d1
-            andi.l  #31, d1
-            neg.l   d1
-            add.l   (sp)+, d1
-            move.l  d1, 32(a6)
+            andi.l  #$FFFFFFE0, d1
+            add.l   d1, 32(a6)
             move.b  #1, 38(a6)
             moveq   #0, d1
             move.w  36(a6), d1
             move.b  (a0, d1.w), d1
-            andi.l  #$000000FF, d1
-            rts
-__c65_c0ec_same:
-            addq.l  #8, sp
-            moveq   #0, d1
-            move.w  36(a6), d1
-            move.b  (a0, d1.w), d1
-            andi.l  #$0000007F, d1
             rts
 __c65_c0ec_slow_pop:
-            addq.l  #8, sp
+            addq.l  #4, sp
             bra     __c65_rd_slow
 __c65_rd_slow:
             ; compute now_cycle = slice_end_cycles - ext.l(d7)
@@ -442,14 +440,19 @@ __c65_wr:
             cmpi.w  #$6000, d0
             bcc     __c65_wr_fast
             cmpi.w  #$0800, d0
-            bcs     __c65_wr_slow
+            bcs     __c65_wr_vid
             cmpi.w  #$2000, d0
-            bcc     __c65_wr_slow
+            bcs     __c65_wr_fast
+__c65_wr_vid:
+            ; Skip slow dirty-tracking bridge completely if video byte is unchanged!
+            cmp.b   (a2, d0.l), d1
+            beq     __c65_wr_slow_ret
+            bra     __c65_wr_slow
 __c65_wr_fast:
             move.b  d1, (a2, d0.l)
             rts
 __c65_wr_slow:
-            movem.l d0-d7/a1-a4/a6, -(sp)
+            movem.l d0-d4/a1-a3, -(sp)
             ; d0 = addr, d1 = val, d2 = now_cycle
             andi.l  #$000000FF, d1
             move.w  d7, d2
@@ -457,10 +460,10 @@ __c65_wr_slow:
             neg.l   d2
             add.l   12(a6), d2
             jsr     __fn_cpu6502_m68k__bridge_slow_write
-            movem.l (sp)+, d0-d7/a1-a4/a6
-            movea.l 4(a6), a3
+            movem.l (sp)+, d0-d4/a1-a3
             cmpi.w  #$C000, d0
             bcs     __c65_wr_slow_ret
+            movea.l 4(a6), a3
             cmpi.w  #$C090, d0
             bcc     __c65_wr_slow_ret
             move.l  d0, -(sp)
@@ -525,14 +528,12 @@ __c65_ea_abs:
 __c65_ea_absx:
             bsr     __c65_ea_abs
             add.w   d5, d0
-            andi.l  #$0000FFFF, d0
             rts
 
 __c65_ea_absx_p:
             bsr     __c65_ea_abs
             move.w  d0, d1
             add.w   d5, d0
-            andi.l  #$0000FFFF, d0
             eor.w   d0, d1
             andi.w  #$FF00, d1
             beq     __c65_ea_np1
@@ -543,14 +544,12 @@ __c65_ea_np1:
 __c65_ea_absy:
             bsr     __c65_ea_abs
             add.w   d6, d0
-            andi.l  #$0000FFFF, d0
             rts
 
 __c65_ea_absy_p:
             bsr     __c65_ea_abs
             move.w  d0, d1
             add.w   d6, d0
-            andi.l  #$0000FFFF, d0
             eor.w   d0, d1
             andi.w  #$FF00, d1
             beq     __c65_ea_np2
@@ -562,6 +561,20 @@ __c65_ea_indx:
             moveq   #0, d0
             move.b  (a1)+, d0
             add.b   d5, d0
+            tst.b   20(a6)
+            bne     __c65_ea_indx_s
+            moveq   #0, d1
+            move.b  (a2, d0.w), d1
+            addq.b  #1, d0
+            move.w  d1, -(sp)
+            moveq   #0, d1
+            move.b  (a2, d0.w), d1
+            lsl.w   #8, d1
+            or.w    (sp)+, d1
+            moveq   #0, d0
+            move.w  d1, d0
+            rts
+__c65_ea_indx_s:
             bsr     __c65_rd
             move.w  d1, -(sp)
             addq.b  #1, d0
@@ -575,6 +588,21 @@ __c65_ea_indx:
 __c65_ea_indy:
             moveq   #0, d0
             move.b  (a1)+, d0
+            tst.b   20(a6)
+            bne     __c65_ea_indy_s
+            moveq   #0, d1
+            move.b  (a2, d0.w), d1
+            addq.b  #1, d0
+            move.w  d1, -(sp)
+            moveq   #0, d1
+            move.b  (a2, d0.w), d1
+            lsl.w   #8, d1
+            or.w    (sp)+, d1
+            moveq   #0, d0
+            move.w  d1, d0
+            add.w   d6, d0
+            rts
+__c65_ea_indy_s:
             bsr     __c65_rd
             move.w  d1, -(sp)
             addq.b  #1, d0
@@ -584,12 +612,30 @@ __c65_ea_indy:
             moveq   #0, d0
             move.w  d1, d0
             add.w   d6, d0
-            andi.l  #$0000FFFF, d0
             rts
 
 __c65_ea_indy_p:
             moveq   #0, d0
             move.b  (a1)+, d0
+            tst.b   20(a6)
+            bne     __c65_ea_indyp_s
+            moveq   #0, d1
+            move.b  (a2, d0.w), d1
+            addq.b  #1, d0
+            move.w  d1, -(sp)
+            moveq   #0, d1
+            move.b  (a2, d0.w), d1
+            lsl.w   #8, d1
+            or.w    (sp)+, d1
+            moveq   #0, d0
+            move.w  d1, d0
+            add.w   d6, d0
+            eor.w   d0, d1
+            andi.w  #$FF00, d1
+            beq     __c65_ea_np3
+            subq.w  #1, d7
+            rts
+__c65_ea_indyp_s:
             bsr     __c65_rd
             move.w  d1, -(sp)
             addq.b  #1, d0
@@ -599,7 +645,6 @@ __c65_ea_indy_p:
             moveq   #0, d0
             move.w  d1, d0
             add.w   d6, d0
-            andi.l  #$0000FFFF, d0
             eor.w   d0, d1
             andi.w  #$FF00, d1
             beq     __c65_ea_np3
@@ -805,16 +850,45 @@ __op_B1:
 __op_A2:
             moveq   #0, d5
             move.b  (a1)+, d5
-            move.b  d5, d1
-            bsr     __c65_set_nz
-            bra     __c65_done2
+            andi.b  #$7D, d2
+            tst.b   d5
+            bne     __op_A2_n
+            ori.b   #$02, d2
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_A2_n:
+            bpl     __op_A2_d
+            ori.b   #$80, d2
+__op_A2_d:
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_A6:
             moveq   #0, d0
             move.b  (a1)+, d0
+            tst.b   20(a6)
+            bne     __op_A6_s
+            move.b  (a2, d0.w), d5
+            bra     __op_A6_f
+__op_A6_s:
             bsr     __c65_rd
             move.b  d1, d5
-            bsr     __c65_set_nz
-            bra     __c65_done3
+__op_A6_f:
+            andi.b  #$7D, d2
+            tst.b   d5
+            bne     __op_A6_n
+            ori.b   #$02, d2
+            subq.w  #3, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_A6_n:
+            bpl     __op_A6_d
+            ori.b   #$80, d2
+__op_A6_d:
+            subq.w  #3, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_B6:
             moveq   #0, d0
             move.b  (a1)+, d0
@@ -840,16 +914,45 @@ __op_BE:
 __op_A0:
             moveq   #0, d6
             move.b  (a1)+, d6
-            move.b  d6, d1
-            bsr     __c65_set_nz
-            bra     __c65_done2
+            andi.b  #$7D, d2
+            tst.b   d6
+            bne     __op_A0_n
+            ori.b   #$02, d2
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_A0_n:
+            bpl     __op_A0_d
+            ori.b   #$80, d2
+__op_A0_d:
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_A4:
             moveq   #0, d0
             move.b  (a1)+, d0
+            tst.b   20(a6)
+            bne     __op_A4_s
+            move.b  (a2, d0.w), d6
+            bra     __op_A4_f
+__op_A4_s:
             bsr     __c65_rd
             move.b  d1, d6
-            bsr     __c65_set_nz
-            bra     __c65_done3
+__op_A4_f:
+            andi.b  #$7D, d2
+            tst.b   d6
+            bne     __op_A4_n
+            ori.b   #$02, d2
+            subq.w  #3, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_A4_n:
+            bpl     __op_A4_d
+            ori.b   #$80, d2
+__op_A4_d:
+            subq.w  #3, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_B4:
             moveq   #0, d0
             move.b  (a1)+, d0
@@ -922,6 +1025,13 @@ __op_91:
 __op_86:
             moveq   #0, d0
             move.b  (a1)+, d0
+            tst.b   21(a6)
+            bne     __op_86_s
+            move.b  d5, (a2, d0.w)
+            subq.w  #3, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_86_s:
             move.b  d5, d1
             bsr     __c65_wr
             bra     __c65_done3
@@ -942,6 +1052,13 @@ __op_8E:
 __op_84:
             moveq   #0, d0
             move.b  (a1)+, d0
+            tst.b   21(a6)
+            bne     __op_84_s
+            move.b  d6, (a2, d0.w)
+            subq.w  #3, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_84_s:
             move.b  d6, d1
             bsr     __c65_wr
             bra     __c65_done3
@@ -961,24 +1078,68 @@ __op_8C:
 ; --- Transfers ---
 __op_AA:
             move.b  d4, d5
-            move.b  d5, d1
-            bsr     __c65_set_nz
-            bra     __c65_done2
+            andi.b  #$7D, d2
+            tst.b   d5
+            bne     __op_AA_n
+            ori.b   #$02, d2
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_AA_n:
+            bpl     __op_AA_d
+            ori.b   #$80, d2
+__op_AA_d:
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_8A:
             move.b  d5, d4
-            move.b  d4, d1
-            bsr     __c65_set_nz
-            bra     __c65_done2
+            andi.b  #$7D, d2
+            tst.b   d4
+            bne     __op_8A_n
+            ori.b   #$02, d2
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_8A_n:
+            bpl     __op_8A_d
+            ori.b   #$80, d2
+__op_8A_d:
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_A8:
             move.b  d4, d6
-            move.b  d6, d1
-            bsr     __c65_set_nz
-            bra     __c65_done2
+            andi.b  #$7D, d2
+            tst.b   d6
+            bne     __op_A8_n
+            ori.b   #$02, d2
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_A8_n:
+            bpl     __op_A8_d
+            ori.b   #$80, d2
+__op_A8_d:
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_98:
             move.b  d6, d4
-            move.b  d4, d1
-            bsr     __c65_set_nz
-            bra     __c65_done2
+            andi.b  #$7D, d2
+            tst.b   d4
+            bne     __op_98_n
+            ori.b   #$02, d2
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_98_n:
+            bpl     __op_98_d
+            ori.b   #$80, d2
+__op_98_d:
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_BA:
             move.b  d3, d5
             move.b  d5, d1
@@ -1402,6 +1563,27 @@ __op_CC:
 __op_E6:
             moveq   #0, d0
             move.b  (a1)+, d0
+            tst.b   20(a6)
+            bne     __op_E6_s
+            tst.b   21(a6)
+            bne     __op_E6_s
+            addq.b  #1, (a2, d0.w)
+            move.b  (a2, d0.w), d1
+            andi.b  #$7D, d2
+            tst.b   d1
+            bne     __op_E6_n
+            ori.b   #$02, d2
+            subq.w  #5, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_E6_n:
+            bpl     __op_E6_d
+            ori.b   #$80, d2
+__op_E6_d:
+            subq.w  #5, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_E6_s:
             bsr     __c65_rd
             addq.b  #1, d1
             bsr     __c65_wr
@@ -1434,6 +1616,27 @@ __op_FE:
 __op_C6:
             moveq   #0, d0
             move.b  (a1)+, d0
+            tst.b   20(a6)
+            bne     __op_C6_s
+            tst.b   21(a6)
+            bne     __op_C6_s
+            subq.b  #1, (a2, d0.w)
+            move.b  (a2, d0.w), d1
+            andi.b  #$7D, d2
+            tst.b   d1
+            bne     __op_C6_n
+            ori.b   #$02, d2
+            subq.w  #5, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_C6_n:
+            bpl     __op_C6_d
+            ori.b   #$80, d2
+__op_C6_d:
+            subq.w  #5, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_C6_s:
             bsr     __c65_rd
             subq.b  #1, d1
             bsr     __c65_wr
@@ -1465,24 +1668,68 @@ __op_DE:
 
 __op_E8:
             addq.b  #1, d5
-            move.b  d5, d1
-            bsr     __c65_set_nz
-            bra     __c65_done2
+            andi.b  #$7D, d2
+            tst.b   d5
+            bne     __op_E8_n
+            ori.b   #$02, d2
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_E8_n:
+            bpl     __op_E8_d
+            ori.b   #$80, d2
+__op_E8_d:
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_CA:
             subq.b  #1, d5
-            move.b  d5, d1
-            bsr     __c65_set_nz
-            bra     __c65_done2
+            andi.b  #$7D, d2
+            tst.b   d5
+            bne     __op_CA_n
+            ori.b   #$02, d2
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_CA_n:
+            bpl     __op_CA_d
+            ori.b   #$80, d2
+__op_CA_d:
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_C8:
             addq.b  #1, d6
-            move.b  d6, d1
-            bsr     __c65_set_nz
-            bra     __c65_done2
+            andi.b  #$7D, d2
+            tst.b   d6
+            bne     __op_C8_n
+            ori.b   #$02, d2
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_C8_n:
+            bpl     __op_C8_d
+            ori.b   #$80, d2
+__op_C8_d:
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_88:
             subq.b  #1, d6
-            move.b  d6, d1
-            bsr     __c65_set_nz
-            bra     __c65_done2
+            andi.b  #$7D, d2
+            tst.b   d6
+            bne     __op_88_n
+            ori.b   #$02, d2
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
+__op_88_n:
+            bpl     __op_88_d
+            ori.b   #$80, d2
+__op_88_d:
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 
 ; --- Shifts & Rotates helpers (operate on d1.b, update C/N/Z in d2) ---
 __c65_do_asl:
@@ -1667,39 +1914,63 @@ __op_7E:
             bsr     __c65_wr
             bra     __c65_done7
 
-; --- Branches ---
+; --- Branches (inline not-taken path avoids bra __c65_branch_not) ---
 __op_10:
             btst    #7, d2
             beq     __c65_branch_taken
-            bra     __c65_branch_not
+            addq.l  #1, a1
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_30:
             btst    #7, d2
             bne     __c65_branch_taken
-            bra     __c65_branch_not
+            addq.l  #1, a1
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_50:
             btst    #6, d2
             beq     __c65_branch_taken
-            bra     __c65_branch_not
+            addq.l  #1, a1
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_70:
             btst    #6, d2
             bne     __c65_branch_taken
-            bra     __c65_branch_not
+            addq.l  #1, a1
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_90:
             btst    #0, d2
             beq     __c65_branch_taken
-            bra     __c65_branch_not
+            addq.l  #1, a1
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_B0:
             btst    #0, d2
             bne     __c65_branch_taken
-            bra     __c65_branch_not
+            addq.l  #1, a1
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_D0:
             btst    #1, d2
             beq     __c65_branch_taken
-            bra     __c65_branch_not
+            addq.l  #1, a1
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 __op_F0:
             btst    #1, d2
             bne     __c65_branch_taken
-            bra     __c65_branch_not
+            addq.l  #1, a1
+            subq.w  #2, d7
+            bgt     __c65_next
+            bra     __c65_exit
 
 ; --- Jumps & Subroutines ---
 __op_4C:
@@ -1918,6 +2189,5 @@ __c65_ret:
             clobbers(d1, a0, a1)
         );
     }
-    flush_fast_c0ec();
     used
 }

@@ -236,14 +236,18 @@ pub fn main() -> u16 {
     CPU.reset(&mut MMU);
     cpu6502_m68k::init_fast_core(&mut CPU, &MMU);
 
-    // Main loop: run 6502 slices, flush dirty video to GVRAM, blink FLASH cursor, poll keyboard
+    // Main loop: run 6502 slices, coalesce video flush to ~60Hz (every 4 slices = 16,384 cycles),
+    // blink FLASH cursor, and poll keyboard.
     let mut flash_on: bool = true;
     let mut slice_tick: u16 = 0u16;
     loop {
         let _used: u16 = cpu6502_m68k::run_slice_fast(&mut CPU, &mut MMU, 4096i16);
-        video_x68k::render_video_dirty(&mut MMU, flash_on);
-
         slice_tick = slice_tick +% 1u16;
+
+        if unlikely((slice_tick & 3u16) == 0u16) {
+            video_x68k::render_video_dirty(&mut MMU, flash_on);
+        }
+
         if unlikely((slice_tick & 63u16) == 0u16) {
             flash_on = !flash_on;
             video_x68k::render_text_flash(&MMU, flash_on);
@@ -256,6 +260,7 @@ pub fn main() -> u16 {
             let mut ch: u8 = (k & 0x00FFu16) as u8;
             if ch == 0x1Bu8 {
                 // ESC opens TVRAM overlay menu (disk browser, swap, WP, reset, quit)
+                cpu6502_m68k::flush_fast_c0ec();
                 let act: u8 = menu_x68k::run_menu(&mut MMU);
                 if act == menu_x68k::MENU_QUIT {
                     break;
@@ -268,6 +273,7 @@ pub fn main() -> u16 {
             if ch == 0u8 {
                 if scan == 0x63u8 {
                     // F1: swap Drive 1 and Drive 2 disks in-place
+                    cpu6502_m68k::flush_fast_c0ec();
                     MMU.swap_disks();
                     menu_x68k::swap_drive_names();
                 } else if scan == 0x3Bu8 {
