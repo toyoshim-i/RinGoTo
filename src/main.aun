@@ -17,6 +17,7 @@ mod x68k;
 
 use cpu6502::Cpu6502;
 use mmu::Mmu;
+use timing::{SyncCtrl, SyncMode, TimeKeeper};
 use x68k::dos;
 use x68k::iocs;
 
@@ -77,6 +78,8 @@ static mut CPU: Cpu6502 = Cpu6502 {
     _pad1: 0u8,
     _pad2: 0u8,
 };
+
+static mut SYNC_CTRL: SyncCtrl = SyncCtrl::Sync;
 
 pub static mut MMU: Mmu;
 
@@ -314,21 +317,52 @@ pub fn main() -> u16 {
     video_x68k::init_video_luts();
     video_x68k::show_text_page();
 
+    let use_vsync_irq: bool = iocs::vsync_start();
+
     CPU.reset(&mut MMU);
     cpu6502_m68k::init_fast_core(&mut CPU, &MMU);
 
-    // Main loop: run 8,192-cycle 6502 slices, flush video and poll IOCS keyboard every
-    // 2 slices (16,384 cycles = ~1 Apple II frame), and blink FLASH cursor every 32 slices.
+    // Main loop: real-time display/FLASH/keyboard driven strictly by host VSYNC (_VDISPST),
+    // with 6502 CPU cycles rationed by TimeKeeper (Sync / Lag / Turbo) at 55.54 Hz.
+    let mut tk: TimeKeeper = TimeKeeper::new_crtc_384x256(2048i16);
+    let mut sync_mode: SyncMode = SYNC_CTRL.set_turbo(false);
     let mut flash_on: bool = true;
-    let mut slice_tick: u16 = 0u16;
-    loop {
-        let _used: u16 = cpu6502_m68k::run_slice_fast(&mut CPU, &mut MMU, 8192i16);
-        slice_tick = slice_tick +% 1u16;
+    let mut flash_vsyncs: u16 = 0u16;
+    let mut last_vsync: u32 = iocs::vsync_ticks();
+    let mut prev_vdisp: bool = iocs::mfp_vdisp_active();
 
-        if unlikely((slice_tick & 1u16) == 0u16) {
+    loop {
+        let mut vsync_fired: bool = false;
+        if likely(use_vsync_irq) {
+            let cur_vsync: u32 = iocs::vsync_ticks();
+            if unlikely(cur_vsync != last_vsync) {
+                let mut delta: u32 = cur_vsync -% last_vsync;
+                if delta > 4u32 {
+                    delta = 4u32;
+                }
+                last_vsync = cur_vsync;
+                let mut d: u32 = 0u32;
+                while d < delta {
+                    sync_mode = tk.on_host_vsync(&mut SYNC_CTRL);
+                    d = d +% 1u32;
+                }
+                vsync_fired = true;
+            }
+        } else {
+            let cur_vdisp: bool = iocs::mfp_vdisp_active();
+            if prev_vdisp && !cur_vdisp {
+                sync_mode = tk.on_host_vsync(&mut SYNC_CTRL);
+                vsync_fired = true;
+            }
+            prev_vdisp = cur_vdisp;
+        }
+
+        if unlikely(vsync_fired) {
             video_x68k::render_video_dirty(&mut MMU, flash_on);
 
-            if unlikely((slice_tick & 31u16) == 0u16) {
+            flash_vsyncs = flash_vsyncs +% 1u16;
+            if unlikely(flash_vsyncs >= 15u16) {
+                flash_vsyncs = 0u16;
                 flash_on = !flash_on;
                 video_x68k::render_text_flash(&mut MMU, flash_on);
             }
@@ -338,12 +372,19 @@ pub fn main() -> u16 {
                 let scan: u8 = (k >> 8u16) as u8;
                 let mut ch: u8 = (k & 0x00FFu16) as u8;
                 if ch == 0x1Bu8 {
-                    // ESC opens TVRAM overlay menu (disk browser, swap, WP, reset, quit)
+                    // ESC opens TVRAM overlay menu (disk browser, swap, WP, speed, reset, quit)
                     cpu6502_m68k::flush_fast_c0ec();
-                    let act: u8 = menu_x68k::run_menu(&mut MMU);
+                    let act: u8 = menu_x68k::run_menu(&mut MMU, sync_mode == SyncMode::Turbo);
+                    last_vsync = iocs::vsync_ticks();
+                    prev_vdisp = iocs::mfp_vdisp_active();
+                    tk.reset_debt();
+                    sync_mode = SYNC_CTRL.set_turbo(menu_x68k::is_turbo_requested());
                     if act == menu_x68k::MENU_QUIT {
                         break;
                     } else if act == menu_x68k::MENU_RESET {
+                        MMU.cold_reset();
+                        video_x68k::show_text_page();
+                        CPU.total_cycles = 0u32;
                         CPU.reset(&mut MMU);
                         cpu6502_m68k::sync_ctx(&MMU);
                     }
@@ -358,9 +399,15 @@ pub fn main() -> u16 {
                     } else if scan == 0x3Bu8 {
                         // Left arrow -> Apple II BS ($08)
                         ch = 0x08u8;
+                    } else if scan == 0x3Cu8 {
+                        // Up arrow -> Apple IIe VT ($0B)
+                        ch = 0x0Bu8;
                     } else if scan == 0x3Du8 {
                         // Right arrow -> Apple II NAK ($15)
                         ch = 0x15u8;
+                    } else if scan == 0x3Eu8 {
+                        // Down arrow -> Apple IIe LF ($0A)
+                        ch = 0x0Au8;
                     }
                 }
                 if ch != 0u8 {
@@ -372,9 +419,16 @@ pub fn main() -> u16 {
                 }
             }
         }
+
+        let budget: i16 = tk.next_slice_budget(sync_mode);
+        if budget > 0i16 {
+            let used: u16 = cpu6502_m68k::run_slice_fast(&mut CPU, &mut MMU, budget);
+            tk.consume(used);
+        }
     }
 
-    // Restore HRL, supervisor mode, flush/close disk files, and restore CRT mode
+    // Unregister VSYNC ISR, restore HRL, return to user mode, flush/close disks, restore CRT mode
+    iocs::vsync_stop();
     video_x68k::restore_crtc_hrl();
     if old_ssp >= 0i32 {
         let _r: i32 = dos::super_mode(old_ssp as u32);
