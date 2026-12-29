@@ -1,19 +1,20 @@
-// Zero-compromise m68k assembly 6502 CPU core realizing docs/DESIGN.md:
+// Interpreter-limit m68k assembly 6502 CPU core realizing docs/DESIGN.md:
 //   - All 15 m68k registers dedicated to 6502 state & 256-entry Read/Write/PC-delta page tables:
 //       d0 = scratch / opcode / addr lo
 //       d1 = scratch / page index / data byte
 //       d2 = A (upper 24 bits = 0), d3 = X (upper 24 bits = 0), d4 = Y (upper 24 bits = 0)
 //       d5 = Lazy N/Z (d5.w bit 15 = N; d5.b == 0 iff Z=1)
-//       d6 = P flags (bit 7=D, bit 6=V, bit 2=I, bit 0=C) in low byte | SP (0..255) in upper word
+//       d6 = P flags (bit 7=D, bit 2=I, bit 1=V, bit 0=C) in low byte | SP (0..255) in upper word
 //       d7 = cycles_left (signed 16-bit)
-//       a0 = physical 6502 PC ((a0)+ fetch)
+//       a0 = physical 6502 PC ((a0)+ fetch; 256B-aligned Apple RAM/ROM banks!)
 //       a1 = scratch page pointer
 //       a2 = Zero Page base (MAIN_RAM or AUX_RAM)
 //       a3 = Stack Page base (MAIN_RAM+$0100 or AUX_RAM+$0100)
 //       a4 = RD_PAGE_TBL[0] (FAST_MEM[16]; FastCtx at -64(a4)..-4(a4))
 //       a5 = WR_PAGE_TBL[0] (FAST_MEM[272]; Aun BSS base a5 saved at -64(a4); PC_DELTA_TBL at 1024(a5))
 //       a6 = __c65_jtbl (256-word signed-offset jump table)
-//   - Out-of-line cold stubs eliminate `bra.s` from all fast paths; non-branch ops omit `ble __c65_exit`.
+//   - Native 68000 ADDX.B ($D501) + MOVE SR,D0 ($40C0) for branchless 62c ADC / 66c SBC.
+//   - Hot code section packed < 7.5 KB (fits inside 68060 8KB I-cache).
 
 use super::cpu6502::{Cpu6502, FLAG_C, FLAG_N, FLAG_V, FLAG_Z};
 use super::disk2;
@@ -329,8 +330,22 @@ __c65_next:
             move.w  (a6, d0.w), d0
             jmp     (a6, d0.w)
 
+; Shared compact epilogues for infrequent opcodes (keeps hot section < 7.5 KB)
+__c65_df2:  subq.w  #2, d7
+            bra.s   __c65_next
+__c65_df3:  subq.w  #3, d7
+            bra.s   __c65_next
+__c65_df4:  subq.w  #4, d7
+            bra.s   __c65_next
+__c65_df5:  subq.w  #5, d7
+            bra.s   __c65_next
+__c65_df6:  subq.w  #6, d7
+            bra.s   __c65_next
+__c65_df7:  subq.w  #7, d7
+            bra.s   __c65_next
+
 ; ============================================================================
-; 256-entry Jump Table & Hot Opcode Handlers (packed tightly for I-cache!)
+; 256-entry Jump Table & Hot Opcode Handlers (target < 7.5 KB for 68060 I-cache)
 ; ============================================================================
 
 __c65_jtbl:
@@ -658,13 +673,11 @@ __ret_la:
 __op_BD_lda_abx:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d3, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_lax
+            add.b   d3, d0
+            bcc.s   __nc_lax
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_lax:
             add.w   d1, d1
@@ -686,13 +699,11 @@ __ret_lax:
 __op_B9_lda_aby:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d4, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_lay
+            add.b   d4, d0
+            bcc.s   __nc_lay
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_lay:
             add.w   d1, d1
@@ -728,12 +739,7 @@ __op_A1_lda_inx:
 __ret_linx:
             move.b  d2, d5
             ext.w   d5
-            subq.w  #6, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df6
 
 __op_B1_lda_iny:
             moveq   #0, d1
@@ -742,11 +748,9 @@ __op_B1_lda_iny:
             move.b  (a2, d1.w), d0
             addq.b  #1, d1
             move.b  (a2, d1.w), d1
-            add.w   d4, d0
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_liny
+            add.b   d4, d0
+            bcc.s   __nc_liny
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_liny:
             add.w   d1, d1
@@ -796,12 +800,7 @@ __op_B6_ldx_zpy:
             move.b  (a2, d0.w), d3
             move.b  d3, d5
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_AE_ldx_abs:
             moveq   #0, d0
@@ -827,13 +826,11 @@ __ret_lxa:
 __op_BE_ldx_aby:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d4, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_lxay
+            add.b   d4, d0
+            bcc.s   __nc_lxay
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_lxay:
             add.w   d1, d1
@@ -845,12 +842,7 @@ __nc_lxay:
 __ret_lxay:
             move.b  d3, d5
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_A0_ldy_imm:
             move.b  (a0)+, d4
@@ -883,12 +875,7 @@ __op_B4_ldy_zpx:
             move.b  (a2, d0.w), d4
             move.b  d4, d5
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_AC_ldy_abs:
             moveq   #0, d0
@@ -914,13 +901,11 @@ __ret_lya:
 __op_BC_ldy_abx:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d3, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_lyax
+            add.b   d3, d0
+            bcc.s   __nc_lyax
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_lyax:
             add.w   d1, d1
@@ -932,12 +917,7 @@ __nc_lyax:
 __ret_lyax:
             move.b  d4, d5
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_85_sta_zp:
             moveq   #0, d0
@@ -984,13 +964,11 @@ __ret_sa:
 __op_9D_sta_abx:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d3, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_sax
+            add.b   d3, d0
+            bcc.s   __nc_sax
             addq.b  #1, d1
-            andi.w  #$00FF, d0
 __nc_sax:
             add.w   d1, d1
             add.w   d1, d1
@@ -1009,13 +987,11 @@ __ret_sax:
 __op_99_sta_aby:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d4, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_say
+            add.b   d4, d0
+            bcc.s   __nc_say
             addq.b  #1, d1
-            andi.w  #$00FF, d0
 __nc_say:
             add.w   d1, d1
             add.w   d1, d1
@@ -1024,12 +1000,7 @@ __nc_say:
             movea.l d1, a1
             move.b  d2, (a1, d0.w)
 __ret_say:
-            subq.w  #5, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df5
 
 __op_81_sta_inx:
             moveq   #0, d1
@@ -1046,12 +1017,7 @@ __op_81_sta_inx:
             movea.l d1, a1
             move.b  d2, (a1, d0.w)
 __ret_sinx:
-            subq.w  #6, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df6
 
 __op_91_sta_iny:
             moveq   #0, d1
@@ -1060,11 +1026,9 @@ __op_91_sta_iny:
             move.b  (a2, d1.w), d0
             addq.b  #1, d1
             move.b  (a2, d1.w), d1
-            add.w   d4, d0
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_siny
+            add.b   d4, d0
+            bcc.s   __nc_siny
             addq.b  #1, d1
-            andi.w  #$00FF, d0
 __nc_siny:
             add.w   d1, d1
             add.w   d1, d1
@@ -1096,12 +1060,7 @@ __op_96_stx_zpy:
             move.b  (a0)+, d0
             add.b   d4, d0
             move.b  d3, (a2, d0.w)
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_8E_stx_abs:
             moveq   #0, d0
@@ -1138,12 +1097,7 @@ __op_94_sty_zpx:
             move.b  (a0)+, d0
             add.b   d3, d0
             move.b  d4, (a2, d0.w)
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_8C_sty_abs:
             moveq   #0, d0
@@ -1214,23 +1168,13 @@ __op_BA_tsx:
             swap    d6
             move.b  d3, d5
             ext.w   d5
-            subq.w  #2, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df2
 
 __op_9A_txs:
             swap    d6
             move.b  d3, d6
             swap    d6
-            subq.w  #2, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df2
 
 __op_E8_inx:
             addq.b  #1, d3
@@ -1307,12 +1251,7 @@ __op_35_and_zpx:
             and.b   (a2, d0.w), d2
             move.b  d2, d5
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_2D_and_abs:
             moveq   #0, d0
@@ -1338,13 +1277,11 @@ __ret_anda:
 __op_3D_and_abx:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d3, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_andx
+            add.b   d3, d0
+            bcc.s   __nc_andx
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_andx:
             add.w   d1, d1
@@ -1356,23 +1293,16 @@ __nc_andx:
 __ret_andx:
             move.b  d2, d5
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_39_and_aby:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d4, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_andy
+            add.b   d4, d0
+            bcc.s   __nc_andy
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_andy:
             add.w   d1, d1
@@ -1384,12 +1314,7 @@ __nc_andy:
 __ret_andy:
             move.b  d2, d5
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_21_and_inx:
             moveq   #0, d1
@@ -1404,18 +1329,12 @@ __op_21_and_inx:
             move.l  (a4, d1.w), d1
             bmi     __cold_andix
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_andix:
             and.b   d1, d2
             move.b  d2, d5
             ext.w   d5
-            subq.w  #6, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df6
 
 __op_31_and_iny:
             moveq   #0, d1
@@ -1424,11 +1343,9 @@ __op_31_and_iny:
             move.b  (a2, d1.w), d0
             addq.b  #1, d1
             move.b  (a2, d1.w), d1
-            add.w   d4, d0
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_andiy
+            add.b   d4, d0
+            bcc.s   __nc_andiy
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_andiy:
             add.w   d1, d1
@@ -1478,12 +1395,7 @@ __op_15_ora_zpx:
             or.b   (a2, d0.w), d2
             move.b  d2, d5
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_0D_ora_abs:
             moveq   #0, d0
@@ -1509,13 +1421,11 @@ __ret_oraa:
 __op_1D_ora_abx:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d3, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_orax
+            add.b   d3, d0
+            bcc.s   __nc_orax
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_orax:
             add.w   d1, d1
@@ -1527,23 +1437,16 @@ __nc_orax:
 __ret_orax:
             move.b  d2, d5
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_19_ora_aby:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d4, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_oray
+            add.b   d4, d0
+            bcc.s   __nc_oray
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_oray:
             add.w   d1, d1
@@ -1555,12 +1458,7 @@ __nc_oray:
 __ret_oray:
             move.b  d2, d5
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_01_ora_inx:
             moveq   #0, d1
@@ -1575,18 +1473,12 @@ __op_01_ora_inx:
             move.l  (a4, d1.w), d1
             bmi     __cold_oraix
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_oraix:
             or.b   d1, d2
             move.b  d2, d5
             ext.w   d5
-            subq.w  #6, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df6
 
 __op_11_ora_iny:
             moveq   #0, d1
@@ -1595,11 +1487,9 @@ __op_11_ora_iny:
             move.b  (a2, d1.w), d0
             addq.b  #1, d1
             move.b  (a2, d1.w), d1
-            add.w   d4, d0
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_oraiy
+            add.b   d4, d0
+            bcc.s   __nc_oraiy
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_oraiy:
             add.w   d1, d1
@@ -1652,12 +1542,7 @@ __op_55_eor_zpx:
             eor.b   d1, d2
             move.b  d2, d5
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_4D_eor_abs:
             moveq   #0, d0
@@ -1669,7 +1554,6 @@ __op_4D_eor_abs:
             move.l  (a4, d1.w), d1
             bmi     __cold_eora
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_eora:
             eor.b   d1, d2
@@ -1685,13 +1569,11 @@ __ret_eora:
 __op_5D_eor_abx:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d3, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_eorx
+            add.b   d3, d0
+            bcc.s   __nc_eorx
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_eorx:
             add.w   d1, d1
@@ -1699,29 +1581,21 @@ __nc_eorx:
             move.l  (a4, d1.w), d1
             bmi     __cold_eorx
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_eorx:
             eor.b   d1, d2
             move.b  d2, d5
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_59_eor_aby:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d4, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_eory
+            add.b   d4, d0
+            bcc.s   __nc_eory
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_eory:
             add.w   d1, d1
@@ -1729,18 +1603,12 @@ __nc_eory:
             move.l  (a4, d1.w), d1
             bmi     __cold_eory
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_eory:
             eor.b   d1, d2
             move.b  d2, d5
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_41_eor_inx:
             moveq   #0, d1
@@ -1755,18 +1623,12 @@ __op_41_eor_inx:
             move.l  (a4, d1.w), d1
             bmi     __cold_eorix
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_eorix:
             eor.b   d1, d2
             move.b  d2, d5
             ext.w   d5
-            subq.w  #6, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df6
 
 __op_51_eor_iny:
             moveq   #0, d1
@@ -1775,11 +1637,9 @@ __op_51_eor_iny:
             move.b  (a2, d1.w), d0
             addq.b  #1, d1
             move.b  (a2, d1.w), d1
-            add.w   d4, d0
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_eoriy
+            add.b   d4, d0
+            bcc.s   __nc_eoriy
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_eoriy:
             add.w   d1, d1
@@ -1787,7 +1647,6 @@ __nc_eoriy:
             move.l  (a4, d1.w), d1
             bmi     __cold_eoriy
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_eoriy:
             eor.b   d1, d2
@@ -1803,12 +1662,11 @@ __ret_eoriy:
 __op_24_bit_zp:
             moveq   #0, d0
             move.b  (a0)+, d0
-            moveq   #0, d1
             move.b  (a2, d0.w), d1
-            andi.b  #$BF, d6
+            andi.b  #$FD, d6
             btst    #6, d1
             beq.s   __bv_z
-            ori.b   #$40, d6
+            ori.b   #$02, d6
 __bv_z:
             move.b  d1, d5
             lsl.w   #8, d5
@@ -1831,13 +1689,12 @@ __op_2C_bit_abs:
             move.l  (a4, d1.w), d1
             bmi     __cold_ba
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_ba:
-            andi.b  #$BF, d6
+            andi.b  #$FD, d6
             btst    #6, d1
             beq.s   __bv_a
-            ori.b   #$40, d6
+            ori.b   #$02, d6
 __bv_a:
             move.b  d1, d5
             lsl.w   #8, d5
@@ -1893,12 +1750,7 @@ __op_D5_cmp_zpx:
             ori.b   #$01, d6
 __cmpc_czx:
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_CD_cmp_abs:
             moveq   #0, d0
@@ -1928,13 +1780,11 @@ __cmpc_ca:
 __op_DD_cmp_abx:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d3, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_cax
+            add.b   d3, d0
+            bcc.s   __nc_cax
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_cax:
             add.w   d1, d1
@@ -1950,23 +1800,16 @@ __ret_cax:
             ori.b   #$01, d6
 __cmpc_cax:
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_D9_cmp_aby:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d4, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_cay
+            add.b   d4, d0
+            bcc.s   __nc_cay
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_cay:
             add.w   d1, d1
@@ -1982,12 +1825,7 @@ __ret_cay:
             ori.b   #$01, d6
 __cmpc_cay:
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_C1_cmp_inx:
             moveq   #0, d1
@@ -2002,7 +1840,6 @@ __op_C1_cmp_inx:
             move.l  (a4, d1.w), d1
             bmi     __cold_cix
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_cix:
             andi.b  #$FE, d6
@@ -2012,12 +1849,7 @@ __ret_cix:
             ori.b   #$01, d6
 __cmpc_cixb:
             ext.w   d5
-            subq.w  #6, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df6
 
 __op_D1_cmp_iny:
             moveq   #0, d1
@@ -2026,11 +1858,9 @@ __op_D1_cmp_iny:
             move.b  (a2, d1.w), d0
             addq.b  #1, d1
             move.b  (a2, d1.w), d1
-            add.w   d4, d0
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_ciy
+            add.b   d4, d0
+            bcc.s   __nc_ciy
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_ciy:
             add.w   d1, d1
@@ -2103,12 +1933,7 @@ __ret_cxa:
             ori.b   #$01, d6
 __cmpc_cxa:
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_C0_cpy_imm:
             andi.b  #$FE, d6
@@ -2160,38 +1985,20 @@ __ret_cya:
             ori.b   #$01, d6
 __cmpc_cya:
             ext.w   d5
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_69_adc_imm:
-            moveq   #0, d1
             move.b  (a0)+, d1
             tst.b   d6
             bmi     __cold_bcd_ai
-            moveq   #0, d0
             move.b  d6, d0
-            andi.b  #$01, d0
-            add.w   d2, d0
-            add.w   d1, d0
-            andi.b  #$BE, d6
-            cmpi.w  #$0100, d0
-            bcs.s   __anc_ai
-            ori.b   #$01, d6
-__anc_ai:
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
             move.b  d2, d5
-            eor.b   d1, d5
-            not.b   d5
-            eor.b   d0, d2
-            and.b   d2, d5
-            bpl.s   __anv_ai
-            ori.b   #$40, d6
-__anv_ai:
-            move.b  d0, d2
-            move.b  d0, d5
             ext.w   d5
 __ret_bcd_ai:
             subq.w  #2, d7
@@ -2204,30 +2011,17 @@ __ret_bcd_ai:
 __op_65_adc_zp:
             moveq   #0, d0
             move.b  (a0)+, d0
-            moveq   #0, d1
             move.b  (a2, d0.w), d1
             tst.b   d6
             bmi     __cold_bcd_az
-            moveq   #0, d0
             move.b  d6, d0
-            andi.b  #$01, d0
-            add.w   d2, d0
-            add.w   d1, d0
-            andi.b  #$BE, d6
-            cmpi.w  #$0100, d0
-            bcs.s   __anc_az
-            ori.b   #$01, d6
-__anc_az:
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
             move.b  d2, d5
-            eor.b   d1, d5
-            not.b   d5
-            eor.b   d0, d2
-            and.b   d2, d5
-            bpl.s   __anv_az
-            ori.b   #$40, d6
-__anv_az:
-            move.b  d0, d2
-            move.b  d0, d5
             ext.w   d5
 __ret_bcd_az:
             subq.w  #3, d7
@@ -2241,30 +2035,17 @@ __op_75_adc_zpx:
             moveq   #0, d0
             move.b  (a0)+, d0
             add.b   d3, d0
-            moveq   #0, d1
             move.b  (a2, d0.w), d1
             tst.b   d6
             bmi     __cold_bcd_azx
-            moveq   #0, d0
             move.b  d6, d0
-            andi.b  #$01, d0
-            add.w   d2, d0
-            add.w   d1, d0
-            andi.b  #$BE, d6
-            cmpi.w  #$0100, d0
-            bcs.s   __anc_azx
-            ori.b   #$01, d6
-__anc_azx:
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
             move.b  d2, d5
-            eor.b   d1, d5
-            not.b   d5
-            eor.b   d0, d2
-            and.b   d2, d5
-            bpl.s   __anv_azx
-            ori.b   #$40, d6
-__anv_azx:
-            move.b  d0, d2
-            move.b  d0, d5
             ext.w   d5
 __ret_bcd_azx:
             subq.w  #4, d7
@@ -2284,31 +2065,18 @@ __op_6D_adc_abs:
             move.l  (a4, d1.w), d1
             bmi     __cold_aa
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_aa:
             tst.b   d6
             bmi     __cold_bcd_aab
-            moveq   #0, d0
             move.b  d6, d0
-            andi.b  #$01, d0
-            add.w   d2, d0
-            add.w   d1, d0
-            andi.b  #$BE, d6
-            cmpi.w  #$0100, d0
-            bcs.s   __anc_aab
-            ori.b   #$01, d6
-__anc_aab:
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
             move.b  d2, d5
-            eor.b   d1, d5
-            not.b   d5
-            eor.b   d0, d2
-            and.b   d2, d5
-            bpl.s   __anv_aab
-            ori.b   #$40, d6
-__anv_aab:
-            move.b  d0, d2
-            move.b  d0, d5
             ext.w   d5
 __ret_bcd_aab:
             subq.w  #4, d7
@@ -2321,13 +2089,11 @@ __ret_bcd_aab:
 __op_7D_adc_abx:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d3, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_aax
+            add.b   d3, d0
+            bcc.s   __nc_aax
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_aax:
             add.w   d1, d1
@@ -2335,50 +2101,30 @@ __nc_aax:
             move.l  (a4, d1.w), d1
             bmi     __cold_aax
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_aax:
             tst.b   d6
             bmi     __cold_bcd_aax
-            moveq   #0, d0
             move.b  d6, d0
-            andi.b  #$01, d0
-            add.w   d2, d0
-            add.w   d1, d0
-            andi.b  #$BE, d6
-            cmpi.w  #$0100, d0
-            bcs.s   __anc_aax
-            ori.b   #$01, d6
-__anc_aax:
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
             move.b  d2, d5
-            eor.b   d1, d5
-            not.b   d5
-            eor.b   d0, d2
-            and.b   d2, d5
-            bpl.s   __anv_aax
-            ori.b   #$40, d6
-__anv_aax:
-            move.b  d0, d2
-            move.b  d0, d5
             ext.w   d5
 __ret_bcd_aax:
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_79_adc_aby:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d4, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_aay
+            add.b   d4, d0
+            bcc.s   __nc_aay
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_aay:
             add.w   d1, d1
@@ -2386,39 +2132,21 @@ __nc_aay:
             move.l  (a4, d1.w), d1
             bmi     __cold_aay
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_aay:
             tst.b   d6
             bmi     __cold_bcd_aay
-            moveq   #0, d0
             move.b  d6, d0
-            andi.b  #$01, d0
-            add.w   d2, d0
-            add.w   d1, d0
-            andi.b  #$BE, d6
-            cmpi.w  #$0100, d0
-            bcs.s   __anc_aay
-            ori.b   #$01, d6
-__anc_aay:
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
             move.b  d2, d5
-            eor.b   d1, d5
-            not.b   d5
-            eor.b   d0, d2
-            and.b   d2, d5
-            bpl.s   __anv_aay
-            ori.b   #$40, d6
-__anv_aay:
-            move.b  d0, d2
-            move.b  d0, d5
             ext.w   d5
 __ret_bcd_aay:
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_61_adc_inx:
             moveq   #0, d1
@@ -2433,39 +2161,21 @@ __op_61_adc_inx:
             move.l  (a4, d1.w), d1
             bmi     __cold_aix
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_aix:
             tst.b   d6
             bmi     __cold_bcd_aix
-            moveq   #0, d0
             move.b  d6, d0
-            andi.b  #$01, d0
-            add.w   d2, d0
-            add.w   d1, d0
-            andi.b  #$BE, d6
-            cmpi.w  #$0100, d0
-            bcs.s   __anc_aix
-            ori.b   #$01, d6
-__anc_aix:
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
             move.b  d2, d5
-            eor.b   d1, d5
-            not.b   d5
-            eor.b   d0, d2
-            and.b   d2, d5
-            bpl.s   __anv_aix
-            ori.b   #$40, d6
-__anv_aix:
-            move.b  d0, d2
-            move.b  d0, d5
             ext.w   d5
 __ret_bcd_aix:
-            subq.w  #6, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df6
 
 __op_71_adc_iny:
             moveq   #0, d1
@@ -2474,11 +2184,9 @@ __op_71_adc_iny:
             move.b  (a2, d1.w), d0
             addq.b  #1, d1
             move.b  (a2, d1.w), d1
-            add.w   d4, d0
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_aiy
+            add.b   d4, d0
+            bcc.s   __nc_aiy
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_aiy:
             add.w   d1, d1
@@ -2486,31 +2194,18 @@ __nc_aiy:
             move.l  (a4, d1.w), d1
             bmi     __cold_aiy
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_aiy:
             tst.b   d6
             bmi     __cold_bcd_aiy
-            moveq   #0, d0
             move.b  d6, d0
-            andi.b  #$01, d0
-            add.w   d2, d0
-            add.w   d1, d0
-            andi.b  #$BE, d6
-            cmpi.w  #$0100, d0
-            bcs.s   __anc_aiy
-            ori.b   #$01, d6
-__anc_aiy:
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
             move.b  d2, d5
-            eor.b   d1, d5
-            not.b   d5
-            eor.b   d0, d2
-            and.b   d2, d5
-            bpl.s   __anv_aiy
-            ori.b   #$40, d6
-__anv_aiy:
-            move.b  d0, d2
-            move.b  d0, d5
             ext.w   d5
 __ret_bcd_aiy:
             subq.w  #5, d7
@@ -2521,31 +2216,18 @@ __ret_bcd_aiy:
             jmp     (a6, d0.w)
 
 __op_E9_sbc_imm:
-            moveq   #0, d1
             move.b  (a0)+, d1
             tst.b   d6
             bmi     __cold_bcd_si
-            eori.b  #$FF, d1
-            moveq   #0, d0
+            not.b   d1
             move.b  d6, d0
-            andi.b  #$01, d0
-            add.w   d2, d0
-            add.w   d1, d0
-            andi.b  #$BE, d6
-            cmpi.w  #$0100, d0
-            bcs.s   __snc_si
-            ori.b   #$01, d6
-__snc_si:
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
             move.b  d2, d5
-            eor.b   d1, d5
-            not.b   d5
-            eor.b   d0, d2
-            and.b   d2, d5
-            bpl.s   __snv_si
-            ori.b   #$40, d6
-__snv_si:
-            move.b  d0, d2
-            move.b  d0, d5
             ext.w   d5
 __ret_bcd_si:
             subq.w  #2, d7
@@ -2558,31 +2240,18 @@ __ret_bcd_si:
 __op_E5_sbc_zp:
             moveq   #0, d0
             move.b  (a0)+, d0
-            moveq   #0, d1
             move.b  (a2, d0.w), d1
             tst.b   d6
             bmi     __cold_bcd_sz
-            eori.b  #$FF, d1
-            moveq   #0, d0
+            not.b   d1
             move.b  d6, d0
-            andi.b  #$01, d0
-            add.w   d2, d0
-            add.w   d1, d0
-            andi.b  #$BE, d6
-            cmpi.w  #$0100, d0
-            bcs.s   __snc_sz
-            ori.b   #$01, d6
-__snc_sz:
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
             move.b  d2, d5
-            eor.b   d1, d5
-            not.b   d5
-            eor.b   d0, d2
-            and.b   d2, d5
-            bpl.s   __snv_sz
-            ori.b   #$40, d6
-__snv_sz:
-            move.b  d0, d2
-            move.b  d0, d5
             ext.w   d5
 __ret_bcd_sz:
             subq.w  #3, d7
@@ -2596,31 +2265,18 @@ __op_F5_sbc_zpx:
             moveq   #0, d0
             move.b  (a0)+, d0
             add.b   d3, d0
-            moveq   #0, d1
             move.b  (a2, d0.w), d1
             tst.b   d6
             bmi     __cold_bcd_szx
-            eori.b  #$FF, d1
-            moveq   #0, d0
+            not.b   d1
             move.b  d6, d0
-            andi.b  #$01, d0
-            add.w   d2, d0
-            add.w   d1, d0
-            andi.b  #$BE, d6
-            cmpi.w  #$0100, d0
-            bcs.s   __snc_szx
-            ori.b   #$01, d6
-__snc_szx:
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
             move.b  d2, d5
-            eor.b   d1, d5
-            not.b   d5
-            eor.b   d0, d2
-            and.b   d2, d5
-            bpl.s   __snv_szx
-            ori.b   #$40, d6
-__snv_szx:
-            move.b  d0, d2
-            move.b  d0, d5
             ext.w   d5
 __ret_bcd_szx:
             subq.w  #4, d7
@@ -2640,32 +2296,19 @@ __op_ED_sbc_abs:
             move.l  (a4, d1.w), d1
             bmi     __cold_sba
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_sba:
             tst.b   d6
             bmi     __cold_bcd_sab
-            eori.b  #$FF, d1
-            moveq   #0, d0
+            not.b   d1
             move.b  d6, d0
-            andi.b  #$01, d0
-            add.w   d2, d0
-            add.w   d1, d0
-            andi.b  #$BE, d6
-            cmpi.w  #$0100, d0
-            bcs.s   __snc_sab
-            ori.b   #$01, d6
-__snc_sab:
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
             move.b  d2, d5
-            eor.b   d1, d5
-            not.b   d5
-            eor.b   d0, d2
-            and.b   d2, d5
-            bpl.s   __snv_sab
-            ori.b   #$40, d6
-__snv_sab:
-            move.b  d0, d2
-            move.b  d0, d5
             ext.w   d5
 __ret_bcd_sab:
             subq.w  #4, d7
@@ -2678,13 +2321,11 @@ __ret_bcd_sab:
 __op_FD_sbc_abx:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d3, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_sbax
+            add.b   d3, d0
+            bcc.s   __nc_sbax
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_sbax:
             add.w   d1, d1
@@ -2692,51 +2333,31 @@ __nc_sbax:
             move.l  (a4, d1.w), d1
             bmi     __cold_sbax
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_sbax:
             tst.b   d6
             bmi     __cold_bcd_sbax
-            eori.b  #$FF, d1
-            moveq   #0, d0
+            not.b   d1
             move.b  d6, d0
-            andi.b  #$01, d0
-            add.w   d2, d0
-            add.w   d1, d0
-            andi.b  #$BE, d6
-            cmpi.w  #$0100, d0
-            bcs.s   __snc_sbax
-            ori.b   #$01, d6
-__snc_sbax:
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
             move.b  d2, d5
-            eor.b   d1, d5
-            not.b   d5
-            eor.b   d0, d2
-            and.b   d2, d5
-            bpl.s   __snv_sbax
-            ori.b   #$40, d6
-__snv_sbax:
-            move.b  d0, d2
-            move.b  d0, d5
             ext.w   d5
 __ret_bcd_sbax:
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_F9_sbc_aby:
             moveq   #0, d0
             move.b  (a0)+, d0
-            add.w   d4, d0
             moveq   #0, d1
             move.b  (a0)+, d1
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_sbay
+            add.b   d4, d0
+            bcc.s   __nc_sbay
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_sbay:
             add.w   d1, d1
@@ -2744,40 +2365,22 @@ __nc_sbay:
             move.l  (a4, d1.w), d1
             bmi     __cold_sbay
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_sbay:
             tst.b   d6
             bmi     __cold_bcd_sbay
-            eori.b  #$FF, d1
-            moveq   #0, d0
+            not.b   d1
             move.b  d6, d0
-            andi.b  #$01, d0
-            add.w   d2, d0
-            add.w   d1, d0
-            andi.b  #$BE, d6
-            cmpi.w  #$0100, d0
-            bcs.s   __snc_sbay
-            ori.b   #$01, d6
-__snc_sbay:
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
             move.b  d2, d5
-            eor.b   d1, d5
-            not.b   d5
-            eor.b   d0, d2
-            and.b   d2, d5
-            bpl.s   __snv_sbay
-            ori.b   #$40, d6
-__snv_sbay:
-            move.b  d0, d2
-            move.b  d0, d5
             ext.w   d5
 __ret_bcd_sbay:
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_E1_sbc_inx:
             moveq   #0, d1
@@ -2792,40 +2395,22 @@ __op_E1_sbc_inx:
             move.l  (a4, d1.w), d1
             bmi     __cold_sbix
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_sbix:
             tst.b   d6
             bmi     __cold_bcd_sbix
-            eori.b  #$FF, d1
-            moveq   #0, d0
+            not.b   d1
             move.b  d6, d0
-            andi.b  #$01, d0
-            add.w   d2, d0
-            add.w   d1, d0
-            andi.b  #$BE, d6
-            cmpi.w  #$0100, d0
-            bcs.s   __snc_sbix
-            ori.b   #$01, d6
-__snc_sbix:
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
             move.b  d2, d5
-            eor.b   d1, d5
-            not.b   d5
-            eor.b   d0, d2
-            and.b   d2, d5
-            bpl.s   __snv_sbix
-            ori.b   #$40, d6
-__snv_sbix:
-            move.b  d0, d2
-            move.b  d0, d5
             ext.w   d5
 __ret_bcd_sbix:
-            subq.w  #6, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df6
 
 __op_F1_sbc_iny:
             moveq   #0, d1
@@ -2834,11 +2419,9 @@ __op_F1_sbc_iny:
             move.b  (a2, d1.w), d0
             addq.b  #1, d1
             move.b  (a2, d1.w), d1
-            add.w   d4, d0
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_sbiy
+            add.b   d4, d0
+            bcc.s   __nc_sbiy
             addq.b  #1, d1
-            andi.w  #$00FF, d0
             subq.w  #1, d7
 __nc_sbiy:
             add.w   d1, d1
@@ -2846,32 +2429,19 @@ __nc_sbiy:
             move.l  (a4, d1.w), d1
             bmi     __cold_sbiy
             movea.l d1, a1
-            moveq   #0, d1
             move.b  (a1, d0.w), d1
 __ret_sbiy:
             tst.b   d6
             bmi     __cold_bcd_sbiy
-            eori.b  #$FF, d1
-            moveq   #0, d0
+            not.b   d1
             move.b  d6, d0
-            andi.b  #$01, d0
-            add.w   d2, d0
-            add.w   d1, d0
-            andi.b  #$BE, d6
-            cmpi.w  #$0100, d0
-            bcs.s   __snc_sbiy
-            ori.b   #$01, d6
-__snc_sbiy:
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
             move.b  d2, d5
-            eor.b   d1, d5
-            not.b   d5
-            eor.b   d0, d2
-            and.b   d2, d5
-            bpl.s   __snv_sbiy
-            ori.b   #$40, d6
-__snv_sbiy:
-            move.b  d0, d2
-            move.b  d0, d5
             ext.w   d5
 __ret_bcd_sbiy:
             subq.w  #5, d7
@@ -2993,8 +2563,18 @@ __sh_aslzx:
             jmp     (a6, d0.w)
 
 __op_0E_asl_abs:
-            bsr     __c65_am_abs
-            bsr     __c65_rd_16
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            moveq   #0, d1
+            move.b  (a0)+, d1
+            add.w   d1, d1
+            add.w   d1, d1
+            movea.l (a4, d1.w), a1
+            move.l  (a5, d1.w), d1
+            bmi     __cold_aslab
+            cmpa.l  d1, a1
+            bne     __cold_aslab
+            move.b  (a1, d0.w), d1
             andi.b  #$FE, d6
             add.b   d1, d1
             bcc.s   __sh_aslab
@@ -3002,7 +2582,8 @@ __op_0E_asl_abs:
 __sh_aslab:
             move.b  d1, d5
             ext.w   d5
-            bsr     __c65_wr_16
+            move.b  d1, (a1, d0.w)
+__ret_aslab:
             subq.w  #6, d7
             moveq   #0, d0
             move.b  (a0)+, d0
@@ -3022,12 +2603,7 @@ __sh_aslax:
             move.b  d1, d5
             ext.w   d5
             bsr     __c65_wr_16
-            subq.w  #7, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df7
 
 __op_46_lsr_zp:
             moveq   #0, d0
@@ -3069,8 +2645,18 @@ __sh_lsrzx:
             jmp     (a6, d0.w)
 
 __op_4E_lsr_abs:
-            bsr     __c65_am_abs
-            bsr     __c65_rd_16
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            moveq   #0, d1
+            move.b  (a0)+, d1
+            add.w   d1, d1
+            add.w   d1, d1
+            movea.l (a4, d1.w), a1
+            move.l  (a5, d1.w), d1
+            bmi     __cold_lsrab
+            cmpa.l  d1, a1
+            bne     __cold_lsrab
+            move.b  (a1, d0.w), d1
             andi.b  #$FE, d6
             lsr.b   #1, d1
             bcc.s   __sh_lsrab
@@ -3078,7 +2664,8 @@ __op_4E_lsr_abs:
 __sh_lsrab:
             move.b  d1, d5
             ext.w   d5
-            bsr     __c65_wr_16
+            move.b  d1, (a1, d0.w)
+__ret_lsrab:
             subq.w  #6, d7
             moveq   #0, d0
             move.b  (a0)+, d0
@@ -3098,12 +2685,7 @@ __sh_lsrax:
             move.b  d1, d5
             ext.w   d5
             bsr     __c65_wr_16
-            subq.w  #7, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df7
 
 __op_26_rol_zp:
             moveq   #0, d0
@@ -3157,8 +2739,18 @@ __re_rolzx:
             jmp     (a6, d0.w)
 
 __op_2E_rol_abs:
-            bsr     __c65_am_abs
-            bsr     __c65_rd_16
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            moveq   #0, d1
+            move.b  (a0)+, d1
+            add.w   d1, d1
+            add.w   d1, d1
+            movea.l (a4, d1.w), a1
+            move.l  (a5, d1.w), d1
+            bmi     __cold_rolab
+            cmpa.l  d1, a1
+            bne     __cold_rolab
+            move.b  (a1, d0.w), d1
             add.b   d1, d1
             btst    #0, d6
             beq.s   __r0_rolab
@@ -3172,7 +2764,8 @@ __r1_rolab:
 __re_rolab:
             move.b  d1, d5
             ext.w   d5
-            bsr     __c65_wr_16
+            move.b  d1, (a1, d0.w)
+__ret_rolab:
             subq.w  #6, d7
             moveq   #0, d0
             move.b  (a0)+, d0
@@ -3198,12 +2791,7 @@ __re_rolax:
             move.b  d1, d5
             ext.w   d5
             bsr     __c65_wr_16
-            subq.w  #7, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df7
 
 __op_66_ror_zp:
             moveq   #0, d0
@@ -3257,8 +2845,18 @@ __re_rorzx:
             jmp     (a6, d0.w)
 
 __op_6E_ror_abs:
-            bsr     __c65_am_abs
-            bsr     __c65_rd_16
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            moveq   #0, d1
+            move.b  (a0)+, d1
+            add.w   d1, d1
+            add.w   d1, d1
+            movea.l (a4, d1.w), a1
+            move.l  (a5, d1.w), d1
+            bmi     __cold_rorab
+            cmpa.l  d1, a1
+            bne     __cold_rorab
+            move.b  (a1, d0.w), d1
             lsr.b   #1, d1
             btst    #0, d6
             beq.s   __r0_rorab
@@ -3272,7 +2870,8 @@ __r1_rorab:
 __re_rorab:
             move.b  d1, d5
             ext.w   d5
-            bsr     __c65_wr_16
+            move.b  d1, (a1, d0.w)
+__ret_rorab:
             subq.w  #6, d7
             moveq   #0, d0
             move.b  (a0)+, d0
@@ -3298,12 +2897,7 @@ __re_rorax:
             move.b  d1, d5
             ext.w   d5
             bsr     __c65_wr_16
-            subq.w  #7, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df7
 
 __op_E6_inc_zp:
             moveq   #0, d0
@@ -3329,20 +2923,26 @@ __op_F6_inc_zpx:
             move.b  d1, (a2, d0.w)
             move.b  d1, d5
             ext.w   d5
-            subq.w  #6, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df6
 
 __op_EE_inc_abs:
-            bsr     __c65_am_abs
-            bsr     __c65_rd_16
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            moveq   #0, d1
+            move.b  (a0)+, d1
+            add.w   d1, d1
+            add.w   d1, d1
+            movea.l (a4, d1.w), a1
+            move.l  (a5, d1.w), d1
+            bmi     __cold_incab
+            cmpa.l  d1, a1
+            bne     __cold_incab
+            move.b  (a1, d0.w), d1
             addq.b  #1, d1
             move.b  d1, d5
             ext.w   d5
-            bsr     __c65_wr_16
+            move.b  d1, (a1, d0.w)
+__ret_incab:
             subq.w  #6, d7
             moveq   #0, d0
             move.b  (a0)+, d0
@@ -3358,12 +2958,7 @@ __op_FE_inc_abx:
             move.b  d1, d5
             ext.w   d5
             bsr     __c65_wr_16
-            subq.w  #7, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df7
 
 __op_C6_dec_zp:
             moveq   #0, d0
@@ -3389,20 +2984,26 @@ __op_D6_dec_zpx:
             move.b  d1, (a2, d0.w)
             move.b  d1, d5
             ext.w   d5
-            subq.w  #6, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df6
 
 __op_CE_dec_abs:
-            bsr     __c65_am_abs
-            bsr     __c65_rd_16
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            moveq   #0, d1
+            move.b  (a0)+, d1
+            add.w   d1, d1
+            add.w   d1, d1
+            movea.l (a4, d1.w), a1
+            move.l  (a5, d1.w), d1
+            bmi     __cold_decab
+            cmpa.l  d1, a1
+            bne     __cold_decab
+            move.b  (a1, d0.w), d1
             subq.b  #1, d1
             move.b  d1, d5
             ext.w   d5
-            bsr     __c65_wr_16
+            move.b  d1, (a1, d0.w)
+__ret_decab:
             subq.w  #6, d7
             moveq   #0, d0
             move.b  (a0)+, d0
@@ -3418,12 +3019,7 @@ __op_DE_dec_abx:
             move.b  d1, d5
             ext.w   d5
             bsr     __c65_wr_16
-            subq.w  #7, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df7
 
 __op_D0_bne:
             tst.b   d5
@@ -3431,9 +3027,8 @@ __op_D0_bne:
             move.b  (a0)+, d0
             ext.w   d0
             move.w  a0, d1
-            add.w   -50(a4), d1
             adda.w  d0, a0
-            add.w   d1, d0
+            move.w  a0, d0
             eor.w   d1, d0
             andi.w  #$FF00, d0
             beq.s   __br_bne_np
@@ -3461,9 +3056,8 @@ __op_F0_beq:
             move.b  (a0)+, d0
             ext.w   d0
             move.w  a0, d1
-            add.w   -50(a4), d1
             adda.w  d0, a0
-            add.w   d1, d0
+            move.w  a0, d0
             eor.w   d1, d0
             andi.w  #$FF00, d0
             beq.s   __br_beq_np
@@ -3491,9 +3085,8 @@ __op_10_bpl:
             move.b  (a0)+, d0
             ext.w   d0
             move.w  a0, d1
-            add.w   -50(a4), d1
             adda.w  d0, a0
-            add.w   d1, d0
+            move.w  a0, d0
             eor.w   d1, d0
             andi.w  #$FF00, d0
             beq.s   __br_bpl_np
@@ -3521,9 +3114,8 @@ __op_30_bmi:
             move.b  (a0)+, d0
             ext.w   d0
             move.w  a0, d1
-            add.w   -50(a4), d1
             adda.w  d0, a0
-            add.w   d1, d0
+            move.w  a0, d0
             eor.w   d1, d0
             andi.w  #$FF00, d0
             beq.s   __br_bmi_np
@@ -3551,9 +3143,8 @@ __op_90_bcc:
             move.b  (a0)+, d0
             ext.w   d0
             move.w  a0, d1
-            add.w   -50(a4), d1
             adda.w  d0, a0
-            add.w   d1, d0
+            move.w  a0, d0
             eor.w   d1, d0
             andi.w  #$FF00, d0
             beq.s   __br_bcc_np
@@ -3581,9 +3172,8 @@ __op_B0_bcs:
             move.b  (a0)+, d0
             ext.w   d0
             move.w  a0, d1
-            add.w   -50(a4), d1
             adda.w  d0, a0
-            add.w   d1, d0
+            move.w  a0, d0
             eor.w   d1, d0
             andi.w  #$FF00, d0
             beq.s   __br_bcs_np
@@ -3606,14 +3196,13 @@ __br_bcs_nt:
             jmp     (a6, d0.w)
 
 __op_50_bvc:
-            btst    #6, d6
+            btst    #1, d6
             bne.s   __br_bvc_nt
             move.b  (a0)+, d0
             ext.w   d0
             move.w  a0, d1
-            add.w   -50(a4), d1
             adda.w  d0, a0
-            add.w   d1, d0
+            move.w  a0, d0
             eor.w   d1, d0
             andi.w  #$FF00, d0
             beq.s   __br_bvc_np
@@ -3636,14 +3225,13 @@ __br_bvc_nt:
             jmp     (a6, d0.w)
 
 __op_70_bvs:
-            btst    #6, d6
+            btst    #1, d6
             beq.s   __br_bvs_nt
             move.b  (a0)+, d0
             ext.w   d0
             move.w  a0, d1
-            add.w   -50(a4), d1
             adda.w  d0, a0
-            add.w   d1, d0
+            move.w  a0, d0
             eor.w   d1, d0
             andi.w  #$FF00, d0
             beq.s   __br_bvs_np
@@ -3698,12 +3286,7 @@ __op_08_php:
             move.b  d1, (a3, d6.w)
             subq.b  #1, d6
             swap    d6
-            subq.w  #3, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df3
 
 __op_28_plp:
             swap    d6
@@ -3711,12 +3294,7 @@ __op_28_plp:
             move.b  (a3, d6.w), d1
             swap    d6
             bsr     __c65_unpack_p
-            subq.w  #4, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df4
 
 __op_18_clc:
             andi.b  #$FE, d6
@@ -3738,48 +3316,23 @@ __op_38_sec:
 
 __op_58_cli:
             andi.b  #$FB, d6
-            subq.w  #2, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df2
 
 __op_78_sei:
             ori.b   #$04, d6
-            subq.w  #2, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df2
 
 __op_B8_clv:
-            andi.b  #$BF, d6
-            subq.w  #2, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            andi.b  #$FD, d6
+            bra     __c65_df2
 
 __op_D8_cld:
             andi.b  #$7F, d6
-            subq.w  #2, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df2
 
 __op_F8_sed:
             ori.b   #$80, d6
-            subq.w  #2, d7
-            moveq   #0, d0
-            move.b  (a0)+, d0
-            add.w   d0, d0
-            move.w  (a6, d0.w), d0
-            jmp     (a6, d0.w)
+            bra     __c65_df2
 
 __op_EA_nop:
             subq.w  #2, d7
@@ -3867,11 +3420,9 @@ __op_60_rts:
             moveq   #0, d1
             move.b  (a3, d6.w), d1
             swap    d6
-            addq.w  #1, d0
-            cmpi.w  #$0100, d0
-            bcs.s   __nc_rts
+            addq.b  #1, d0
+            bne.s   __nc_rts
             addq.b  #1, d1
-            andi.w  #$00FF, d0
 __nc_rts:
             add.w   d1, d1
             add.w   d1, d1
@@ -4160,14 +3711,18 @@ __c65_wr_slow:
 __c65_wr_ret:
             rts
 
-; Pack full 6502 P byte: d6 has bit7=D, bit6=V, bit2=I, bit0=C; d5 has lazy N,Z
+; Pack full 6502 P byte: d6 has bit7=D, bit2=I, bit1=V, bit0=C; d5 has lazy N,Z
 __c65_pack_p:
             move.b  d6, d1
-            andi.b  #$45, d1
+            andi.b  #$05, d1
             ori.b   #$20, d1
             tst.b   d6
-            bpl.s   __c65_pp_n
+            bpl.s   __c65_pp_v
             ori.b   #$08, d1
+__c65_pp_v:
+            btst    #1, d6
+            beq.s   __c65_pp_n
+            ori.b   #$40, d1
 __c65_pp_n:
             tst.w   d5
             bpl.s   __c65_pp_z
@@ -4179,13 +3734,17 @@ __c65_pp_z:
 __c65_pp_e:
             rts
 
-; Unpack full 6502 P byte in d1.b -> d6.b (bit7=D, bit6=V, bit2=I, bit0=C) + d5.w (lazy N,Z)
+; Unpack full 6502 P byte in d1.b -> d6.b (bit7=D, bit2=I, bit1=V, bit0=C) + d5.w (lazy N,Z)
 __c65_unpack_p:
             move.b  d1, d6
-            andi.b  #$45, d6
+            andi.b  #$05, d6
             btst    #3, d1
-            beq.s   __c65_up_z
+            beq.s   __c65_up_v
             ori.b   #$80, d6
+__c65_up_v:
+            btst    #6, d1
+            beq.s   __c65_up_z
+            ori.b   #$02, d6
 __c65_up_z:
             moveq   #1, d5
             btst    #1, d1
@@ -4918,6 +4477,106 @@ __cold_sbiy:
 __cold_bcd_sbiy:
             bsr     __c65_sbc_bcd
             bra     __ret_bcd_sbiy
+
+__cold_aslab:
+            moveq   #0, d1
+            move.b  -1(a0), d1
+            lsl.w   #8, d1
+            or.w    d1, d0
+            bsr     __c65_rd_16
+            andi.b  #$FE, d6
+            add.b   d1, d1
+            bcc.s   __sh_c_aslab
+            ori.b   #$01, d6
+__sh_c_aslab:
+            move.b  d1, d5
+            ext.w   d5
+            bsr     __c65_wr_16
+            bra     __ret_aslab
+
+__cold_lsrab:
+            moveq   #0, d1
+            move.b  -1(a0), d1
+            lsl.w   #8, d1
+            or.w    d1, d0
+            bsr     __c65_rd_16
+            andi.b  #$FE, d6
+            lsr.b   #1, d1
+            bcc.s   __sh_c_lsrab
+            ori.b   #$01, d6
+__sh_c_lsrab:
+            move.b  d1, d5
+            ext.w   d5
+            bsr     __c65_wr_16
+            bra     __ret_lsrab
+
+__cold_rolab:
+            moveq   #0, d1
+            move.b  -1(a0), d1
+            lsl.w   #8, d1
+            or.w    d1, d0
+            bsr     __c65_rd_16
+            add.b   d1, d1
+            btst    #0, d6
+            beq.s   __r0_c_rolab
+            bset    #0, d1
+__r0_c_rolab:
+            bcs.s   __r1_c_rolab
+            andi.b  #$FE, d6
+            bra.s   __re_c_rolab
+__r1_c_rolab:
+            ori.b   #$01, d6
+__re_c_rolab:
+            move.b  d1, d5
+            ext.w   d5
+            bsr     __c65_wr_16
+            bra     __ret_rolab
+
+__cold_rorab:
+            moveq   #0, d1
+            move.b  -1(a0), d1
+            lsl.w   #8, d1
+            or.w    d1, d0
+            bsr     __c65_rd_16
+            lsr.b   #1, d1
+            btst    #0, d6
+            beq.s   __r0_c_rorab
+            bset    #7, d1
+__r0_c_rorab:
+            bcs.s   __r1_c_rorab
+            andi.b  #$FE, d6
+            bra.s   __re_c_rorab
+__r1_c_rorab:
+            ori.b   #$01, d6
+__re_c_rorab:
+            move.b  d1, d5
+            ext.w   d5
+            bsr     __c65_wr_16
+            bra     __ret_rorab
+
+__cold_incab:
+            moveq   #0, d1
+            move.b  -1(a0), d1
+            lsl.w   #8, d1
+            or.w    d1, d0
+            bsr     __c65_rd_16
+            addq.b  #1, d1
+            move.b  d1, d5
+            ext.w   d5
+            bsr     __c65_wr_16
+            bra     __ret_incab
+
+__cold_decab:
+            moveq   #0, d1
+            move.b  -1(a0), d1
+            lsl.w   #8, d1
+            or.w    d1, d0
+            bsr     __c65_rd_16
+            subq.b  #1, d1
+            move.b  d1, d5
+            ext.w   d5
+            bsr     __c65_wr_16
+            bra     __ret_decab
 
 __cold_jmp_abs:
             lsr.w   #2, d1

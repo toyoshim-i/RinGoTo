@@ -5,6 +5,7 @@ use super::disk2;
 use super::video_dirty::{
     HiresDirty, TextDirty, decode_hires_offset, decode_text_offset,
 };
+use super::x68k::dos;
 
 // Soft-switch flags (II Plus + IIe)
 pub struct SoftSwitches {
@@ -94,18 +95,45 @@ impl SoftSwitches {
     }
 }
 
-// Physical memory banks (kept as module-level statics rather than embedded in a
-// >64KB struct, keeping Mmu lightweight and aligned with future high-memory buffers).
-static mut MAIN_RAM: [u8; 49152] = [0u8; 49152];   // $0000-$BFFF (48KB)
-static mut MAIN_LC_HI: [u8; 12288] = [0u8; 12288]; // Bank2 $D000-$DFFF + $E000-$FFFF
-static mut MAIN_LC_B1: [u8; 4096] = [0u8; 4096];   // Bank1 $D000-$DFFF
+// Contiguous runtime-256B-aligned Apple II / IIe physical memory slab (143,616 B + 256 B align pad).
+// Every bank offset is an exact multiple of 256 bytes so (phys_pc & 0xFF) == (virt_pc & 0xFF),
+// eliminating pc_virt_delta reads in m68k branch page-cross checks and enabling High-Memory migration.
+pub const OFF_MAIN_RAM: u32   = 0u32;       // $0000-$BFFF (48KB)
+pub const OFF_MAIN_LC_HI: u32 = 49152u32;   // Bank2 $D000-$DFFF + $E000-$FFFF (12KB)
+pub const OFF_MAIN_LC_B1: u32 = 61440u32;   // Bank1 $D000-$DFFF (4KB)
+pub const OFF_AUX_RAM: u32    = 65536u32;   // Aux $0000-$BFFF (48KB)
+pub const OFF_AUX_LC_HI: u32  = 114688u32;  // Aux LC Hi (12KB)
+pub const OFF_AUX_LC_B1: u32  = 126976u32;  // Aux LC B1 (4KB)
+pub const OFF_SYS_ROM: u32    = 131072u32;  // System ROM $D000-$FFFF (12KB)
+pub const OFF_DISK2_ROM: u32  = 143360u32;  // Slot 6 Disk II Boot ROM $C600-$C6FF (256B)
+pub const APPLE_SLAB_BYTES: u32 = 143616u32;
 
-static mut AUX_RAM: [u8; 49152] = [0u8; 49152];    // Aux $0000-$BFFF (48KB, IIe)
-static mut AUX_LC_HI: [u8; 12288] = [0u8; 12288];
-static mut AUX_LC_B1: [u8; 4096] = [0u8; 4096];
+static mut APPLE_SLAB: [u8; 143872];
+static mut SLAB_ALIGN_OFF: u32 = 0u32;
+static mut HIMEM_RAW_PTR: u32 = 0u32;
+static mut HIMEM_BASE: u32 = 0u32;
 
-static mut SYS_ROM: [u8; 12288] = [0u8; 12288];    // System ROM $D000-$FFFF (12KB)
-static mut DISK2_ROM: [u8; 256] = [0u8; 256];      // Slot 6 Disk II Boot ROM $C600-$C6FF (256B)
+fn slab_read(off: u32) -> u8 {
+    if unlikely(HIMEM_BASE != 0u32) {
+        return dos::read_mem_u8(HIMEM_BASE +% off);
+    }
+    APPLE_SLAB[SLAB_ALIGN_OFF +% off]
+}
+
+fn slab_write(off: u32, val: u8) {
+    if unlikely(HIMEM_BASE != 0u32) {
+        dos::write_mem_u8(HIMEM_BASE +% off, val);
+        return;
+    }
+    APPLE_SLAB[SLAB_ALIGN_OFF +% off] = val;
+}
+
+fn slab_base_ptr() -> u32 {
+    if HIMEM_BASE != 0u32 {
+        return HIMEM_BASE;
+    }
+    (addr_of(APPLE_SLAB[0u16]) as u32) +% SLAB_ALIGN_OFF
+}
 
 // Physical-memory-based dirty trackers (shared interface with VSYNC renderers)
 static mut DIRTY_TEXT_MAIN: TextDirty;
@@ -126,6 +154,8 @@ pub struct Mmu {
 
 impl Mmu {
     pub fn reset(&mut self) {
+        let raw: u32 = addr_of(APPLE_SLAB[0u16]) as u32;
+        SLAB_ALIGN_OFF = (256u32 -% (raw & 0xFFu32)) & 0xFFu32;
         self.sw = SoftSwitches::new();
         disk2::slot6_reset();
         self.disk_cycle = 0u32;
@@ -141,13 +171,63 @@ impl Mmu {
         DIRTY_HIRES1_AUX.clear();
     }
 
+    // Attempt to allocate 256B-aligned Apple 144KB memory in X68000 High Memory ($01000000+).
+    // Falls back silently to the 256B-aligned .bss slab on standard 10MHz/16MHz machines.
+    pub fn try_enable_himem(&mut self) -> bool {
+        if HIMEM_BASE != 0u32 {
+            return true;
+        }
+        let raw: u32 = dos::malloc2(2u16, APPLE_SLAB_BYTES +% 256u32) as u32;
+        // Accept only valid High Memory ($01000000..$7FFFFFFF, bit 31 == 0)
+        if (raw & 0x80000000u32) == 0u32 && raw >= 0x01000000u32 {
+            let aligned: u32 = (raw +% 255u32) & 0xFFFFFF00u32;
+            // Zero-initialize High Memory slab
+            let mut i: u32 = 0u32;
+            while i < APPLE_SLAB_BYTES {
+                dos::write_mem_u8(aligned +% i, 0u8);
+                i = i +% 1u32;
+            }
+            HIMEM_RAW_PTR = raw;
+            HIMEM_BASE = aligned;
+            return true;
+        }
+        if (raw & 0x80000000u32) == 0u32 {
+            let _f: i32 = dos::mfree(raw);
+        }
+        false
+    }
+
+    pub fn free_himem(&mut self) {
+        if HIMEM_RAW_PTR != 0u32 {
+            let _f: i32 = dos::mfree(HIMEM_RAW_PTR);
+            HIMEM_RAW_PTR = 0u32;
+            HIMEM_BASE = 0u32;
+        }
+    }
+
+    pub fn dirty_text_main_ptr(&self) -> u32 {
+        addr_of(DIRTY_TEXT_MAIN) as u32
+    }
+
+    pub fn dirty_hires1_main_ptr(&self) -> u32 {
+        addr_of(DIRTY_HIRES1_MAIN) as u32
+    }
+
+    pub fn dirty_hires2_main_ptr(&self) -> u32 {
+        addr_of(DIRTY_HIRES2_MAIN) as u32
+    }
+
+    pub fn flash_rows_ptr(&self) -> u32 {
+        addr_of(self.flash_rows) as u32
+    }
+
     fn update_aux_flags(&mut self) {
         self.any_aux_read = self.sw.altzp || self.sw.ramrd || self.sw.store80;
         self.any_aux_write = self.sw.altzp || self.sw.ramwrt || self.sw.store80;
     }
 
     pub fn disk2_rom_ptr(&self) -> u32 {
-        addr_of(DISK2_ROM[0u16]) as u32
+        slab_base_ptr() +% OFF_DISK2_ROM
     }
 
     pub fn set_disk2_rom_loaded(&mut self, loaded: bool) {
@@ -156,7 +236,7 @@ impl Mmu {
 
     pub fn load_disk2_rom_byte(&mut self, offset: u16, val: u8) {
         if offset < 256u16 {
-            DISK2_ROM[offset] = val;
+            slab_write(OFF_DISK2_ROM +% (offset as u32), val);
         }
     }
 
@@ -205,27 +285,27 @@ impl Mmu {
     }
 
     pub fn main_ram_ptr(&self) -> u32 {
-        addr_of(MAIN_RAM[0u16]) as u32
+        slab_base_ptr() +% OFF_MAIN_RAM
     }
 
     pub fn lc_hi_ptr(&self) -> u32 {
-        addr_of(MAIN_LC_HI[0u16]) as u32
+        slab_base_ptr() +% OFF_MAIN_LC_HI
     }
 
     pub fn lc_b1_ptr(&self) -> u32 {
-        addr_of(MAIN_LC_B1[0u16]) as u32
+        slab_base_ptr() +% OFF_MAIN_LC_B1
     }
 
     pub fn aux_ram_ptr(&self) -> u32 {
-        addr_of(AUX_RAM[0u16]) as u32
+        slab_base_ptr() +% OFF_AUX_RAM
     }
 
     pub fn aux_lc_hi_ptr(&self) -> u32 {
-        addr_of(AUX_LC_HI[0u16]) as u32
+        slab_base_ptr() +% OFF_AUX_LC_HI
     }
 
     pub fn aux_lc_b1_ptr(&self) -> u32 {
-        addr_of(AUX_LC_B1[0u16]) as u32
+        slab_base_ptr() +% OFF_AUX_LC_B1
     }
 
     pub fn is_lc_write_enabled(&self) -> bool {
@@ -369,15 +449,15 @@ impl Mmu {
     }
 
     pub fn peek_main_ram(&self, addr: u16) -> u8 {
-        MAIN_RAM[addr]
+        slab_read(OFF_MAIN_RAM +% (addr as u32))
     }
 
     pub fn rom_ptr(&self) -> u32 {
-        addr_of(SYS_ROM[0u16]) as u32
+        slab_base_ptr() +% OFF_SYS_ROM
     }
 
     pub fn set_rom_byte(&mut self, offset: u16, val: u8) {
-        SYS_ROM[offset] = val;
+        slab_write(OFF_SYS_ROM +% (offset as u32), val);
     }
 
     pub fn press_key(&mut self, ascii7: u8) {
@@ -509,7 +589,7 @@ impl Mmu {
     #[hot]
     pub fn read_zp(&mut self, zp: u8) -> u8 {
         if likely(!self.any_aux_read && !self.flat_mode) {
-            return MAIN_RAM[zp as u16];
+            return slab_read(OFF_MAIN_RAM +% (zp as u32));
         }
         self.read_u8(zp as u16)
     }
@@ -517,7 +597,7 @@ impl Mmu {
     #[hot]
     pub fn write_zp(&mut self, zp: u8, val: u8) {
         if likely(!self.any_aux_write && !self.flat_mode) {
-            MAIN_RAM[zp as u16] = val;
+            slab_write(OFF_MAIN_RAM +% (zp as u32), val);
             return;
         }
         self.write_u8(zp as u16, val);
@@ -527,7 +607,7 @@ impl Mmu {
     pub fn read_stack(&mut self, sp: u8) -> u8 {
         let addr: u16 = 0x0100u16 | (sp as u16);
         if likely(!self.any_aux_read && !self.flat_mode) {
-            return MAIN_RAM[addr];
+            return slab_read(OFF_MAIN_RAM +% (addr as u32));
         }
         self.read_u8(addr)
     }
@@ -536,7 +616,7 @@ impl Mmu {
     pub fn write_stack(&mut self, sp: u8, val: u8) {
         let addr: u16 = 0x0100u16 | (sp as u16);
         if likely(!self.any_aux_write && !self.flat_mode) {
-            MAIN_RAM[addr] = val;
+            slab_write(OFF_MAIN_RAM +% (addr as u32), val);
             return;
         }
         self.write_u8(addr, val);
@@ -546,44 +626,44 @@ impl Mmu {
     pub fn read_u8(&mut self, addr: u16) -> u8 {
         if unlikely(self.flat_mode) {
             if addr < 0xC000u16 {
-                return MAIN_RAM[addr];
+                return slab_read(OFF_MAIN_RAM +% (addr as u32));
             } else if addr < 0xD000u16 {
-                return MAIN_LC_B1[addr -% 0xC000u16];
+                return slab_read(OFF_MAIN_LC_B1 +% ((addr -% 0xC000u16) as u32));
             } else {
-                return MAIN_LC_HI[addr -% 0xD000u16];
+                return slab_read(OFF_MAIN_LC_HI +% ((addr -% 0xD000u16) as u32));
             }
         }
         if likely(addr < 0xC000u16) {
             if unlikely(self.any_aux_read) {
                 if self.use_aux_for_read(addr) {
-                    return AUX_RAM[addr];
+                    return slab_read(OFF_AUX_RAM +% (addr as u32));
                 }
             }
-            return MAIN_RAM[addr];
+            return slab_read(OFF_MAIN_RAM +% (addr as u32));
         }
         if likely(addr >= 0xD000u16) {
             // $D000-$FFFF: System ROM (fast path) or Language Card RAM
-            let off: u16 = addr -% 0xD000u16;
+            let off: u32 = (addr -% 0xD000u16) as u32;
             if unlikely(self.sw.lc_read_ram) {
                 if addr < 0xE000u16 && !self.sw.lc_bank2 {
                     if self.sw.altzp {
-                        return AUX_LC_B1[off];
+                        return slab_read(OFF_AUX_LC_B1 +% off);
                     }
-                    return MAIN_LC_B1[off];
+                    return slab_read(OFF_MAIN_LC_B1 +% off);
                 }
                 if self.sw.altzp {
-                    return AUX_LC_HI[off];
+                    return slab_read(OFF_AUX_LC_HI +% off);
                 }
-                return MAIN_LC_HI[off];
+                return slab_read(OFF_MAIN_LC_HI +% off);
             }
-            return SYS_ROM[off];
+            return slab_read(OFF_SYS_ROM +% off);
         }
         if addr < 0xC100u16 {
             return self.read_io((addr & 0x00FFu16) as u8);
         }
         // Slot 6 Disk II Boot ROM ($C600-$C6FF)
         if addr >= 0xC600u16 && addr < 0xC700u16 && self.disk2_rom_loaded {
-            return DISK2_ROM[addr -% 0xC600u16];
+            return slab_read(OFF_DISK2_ROM +% ((addr -% 0xC600u16) as u32));
         }
         // $C100-$CFFF: Slot / internal CX ROM (placeholder: 0x00 until ROMs mounted)
         if addr == 0xCFFFu16 {
@@ -598,22 +678,22 @@ impl Mmu {
     pub fn write_u8(&mut self, addr: u16, val: u8) {
         if unlikely(self.flat_mode) {
             if addr < 0xC000u16 {
-                MAIN_RAM[addr] = val;
+                slab_write(OFF_MAIN_RAM +% (addr as u32), val);
             } else if addr < 0xD000u16 {
-                MAIN_LC_B1[addr -% 0xC000u16] = val;
+                slab_write(OFF_MAIN_LC_B1 +% ((addr -% 0xC000u16) as u32), val);
             } else {
-                MAIN_LC_HI[addr -% 0xD000u16] = val;
+                slab_write(OFF_MAIN_LC_HI +% ((addr -% 0xD000u16) as u32), val);
             }
             return;
         }
         if likely(addr < 0xC000u16) {
             if unlikely(self.any_aux_write) {
                 if self.use_aux_for_write(addr) {
-                    let prev: u8 = AUX_RAM[addr];
+                    let prev: u8 = slab_read(OFF_AUX_RAM +% (addr as u32));
                     if prev == val {
                         return;
                     }
-                    AUX_RAM[addr] = val;
+                    slab_write(OFF_AUX_RAM +% (addr as u32), val);
                     if addr >= 0x0400u16 && addr < 0x0800u16 {
                         let rc: u16 = decode_text_offset(addr -% 0x0400u16);
                         if rc != 0xFFFFu16 {
@@ -628,11 +708,11 @@ impl Mmu {
                     return;
                 }
             }
-            let prev: u8 = MAIN_RAM[addr];
+            let prev: u8 = slab_read(OFF_MAIN_RAM +% (addr as u32));
             if prev == val {
                 return;
             }
-            MAIN_RAM[addr] = val;
+            slab_write(OFF_MAIN_RAM +% (addr as u32), val);
             if unlikely(addr >= 0x0400u16 && addr < 0x6000u16) {
                 if addr < 0x0800u16 {
                     let rc: u16 = decode_text_offset(addr -% 0x0400u16);
@@ -666,18 +746,18 @@ impl Mmu {
         }
         // $D000-$FFFF: Language Card RAM write if enabled
         if self.sw.lc_write_ram {
-            let off: u16 = addr -% 0xD000u16;
+            let off: u32 = (addr -% 0xD000u16) as u32;
             if addr < 0xE000u16 && !self.sw.lc_bank2 {
                 if self.sw.altzp {
-                    AUX_LC_B1[off] = val;
+                    slab_write(OFF_AUX_LC_B1 +% off, val);
                 } else {
-                    MAIN_LC_B1[off] = val;
+                    slab_write(OFF_MAIN_LC_B1 +% off, val);
                 }
             } else {
                 if self.sw.altzp {
-                    AUX_LC_HI[off] = val;
+                    slab_write(OFF_AUX_LC_HI +% off, val);
                 } else {
-                    MAIN_LC_HI[off] = val;
+                    slab_write(OFF_MAIN_LC_HI +% off, val);
                 }
             }
         }

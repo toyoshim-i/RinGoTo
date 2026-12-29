@@ -43,6 +43,19 @@ pub fn read_mem_u8(addr: u32) -> u8 {
     val as u8
 }
 
+// Write an 8-bit value to an arbitrary memory address.
+pub fn write_mem_u8(addr: u32, val: u8) {
+    let v: u32 = val as u32;
+    unsafe {
+        asm!(
+            "move.l d1, a0\nmove.b d2, (a0)",
+            in("d1") addr,
+            in("d2") v,
+            clobbers(a0)
+        );
+    }
+}
+
 // _EXIT ($FF00)
 pub fn exit() {
     unsafe {
