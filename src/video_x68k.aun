@@ -302,6 +302,8 @@ pub fn init_video_luts() {
 }
 
 // Fast 32-bit GVRAM text cell blit: 8 scanlines x (move.l x3 + move.w x1).
+// TODO(aun#1018): remove #[inline(never)] once InlineAsm internal labels are uniquified on clone.
+#[inline(never)]
 fn blit_text_cell_32(src_ptr: u32, dst_p2_ptr: u32, dup_mixed: u32) {
     unsafe {
         asm!(
@@ -355,6 +357,8 @@ __btc_end:
 
 // Fast 32-bit GVRAM HIRES span blit using 32KB HIRES_LUT (lsl.w #4 + move.l x3 + move.w x1).
 // count_flags = (count_minus_1) | (start_is_0 << 8) | (end_is_39 << 9) | (start_odd << 10)
+// TODO(aun#1018): remove #[inline(never)] once InlineAsm internal labels are uniquified on clone.
+#[inline(never)]
 fn blit_hires_span_32(ram_ptr: u32, gvram_ptr: u32, lut_ptr: u32, count_flags: u32) {
     unsafe {
         asm!(
@@ -451,6 +455,8 @@ fn draw_text_cell(row: u16, col: u16, ch: u8, flash_on: bool) {
     blit_text_cell_32(src_ptr, dst_ptr, dup_mixed);
 }
 
+// TODO(aun#1018): remove #[inline(never)] once InlineAsm internal labels are uniquified on clone.
+#[inline(never)]
 fn draw_lores_cell(row: u16, col: u16, ch: u8) {
     let top_c: u32 = (ch & 0x0Fu8) as u32;
     let bot_c: u32 = ((ch >> 4u8) & 0x0Fu8) as u32;

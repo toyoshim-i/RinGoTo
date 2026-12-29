@@ -165,6 +165,8 @@ impl Mmu {
     // Power-cycle Cold Reset: clears all 128KB Apple II Main/Aux/LC RAM (including Autostart
     // power-up byte $03F4) and resets soft switches & Disk II controller state, while keeping
     // System ROM, Disk II Boot ROM, and mounted disk image handles intact.
+    // TODO(aun#1018): remove #[inline(never)] once InlineAsm internal labels are uniquified on clone.
+    #[inline(never)]
     pub fn cold_reset(&mut self) {
         let ram_base: u32 = slab_base_ptr();
         unsafe {

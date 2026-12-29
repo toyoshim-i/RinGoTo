@@ -155,6 +155,8 @@ static mut VSYNC_IRQ_ACTIVE: bool = false;
 
 // Register a zero-clobber _VDISPST ISR firing once per VBLANK start (mode=0, count=1).
 // Returns true if hardware IRQ registration succeeded, false if caller should fall back to MFP GPIP.
+// TODO(aun#1018): remove #[inline(never)] once InlineAsm internal labels are uniquified on clone.
+#[inline(never)]
 pub fn vsync_start() -> bool {
     VSYNC_TICKS = 0u32;
     let cnt_ptr: u32 = addr_of(VSYNC_TICKS) as u32;
