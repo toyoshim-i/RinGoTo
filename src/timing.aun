@@ -35,18 +35,18 @@ pub machine SyncCtrl {
         Turbo -> Sync;
     }
 
+    // TODO(aun#1020): keep `goto`-performing state methods unit-returning and read `mode()`
+    // separately; aun-front currently lowers `goto` in value-returning methods to `Return(None)`.
     on Sync {
-        pub fn on_vsync(&mut self, debt: i32) -> SyncMode {
+        pub fn on_vsync(&mut self, debt: i32) {
             if debt > (APPLE_CYCLES_PER_FRAME as i32) {
                 goto Lag;
             }
-            SyncMode::Sync
         }
-        pub fn set_turbo(&mut self, enable: bool) -> SyncMode {
+        pub fn set_turbo(&mut self, enable: bool) {
             if enable {
                 goto Turbo;
             }
-            SyncMode::Sync
         }
         pub fn mode(&self) -> SyncMode {
             SyncMode::Sync
@@ -54,17 +54,15 @@ pub machine SyncCtrl {
     }
 
     on Lag {
-        pub fn on_vsync(&mut self, debt: i32) -> SyncMode {
+        pub fn on_vsync(&mut self, debt: i32) {
             if debt <= 0i32 {
                 goto Sync;
             }
-            SyncMode::Lag
         }
-        pub fn set_turbo(&mut self, enable: bool) -> SyncMode {
+        pub fn set_turbo(&mut self, enable: bool) {
             if enable {
                 goto Turbo;
             }
-            SyncMode::Lag
         }
         pub fn mode(&self) -> SyncMode {
             SyncMode::Lag
@@ -72,14 +70,11 @@ pub machine SyncCtrl {
     }
 
     on Turbo {
-        pub fn on_vsync(&mut self, _debt: i32) -> SyncMode {
-            SyncMode::Turbo
-        }
-        pub fn set_turbo(&mut self, enable: bool) -> SyncMode {
+        pub fn on_vsync(&mut self, _debt: i32) {}
+        pub fn set_turbo(&mut self, enable: bool) {
             if !enable {
                 goto Sync;
             }
-            SyncMode::Turbo
         }
         pub fn mode(&self) -> SyncMode {
             SyncMode::Turbo
@@ -146,7 +141,8 @@ impl TimeKeeper {
             next_debt = MAX_DEBT_CYCLES;
         }
         self.debt_cycles = next_debt;
-        ctrl.on_vsync(next_debt)
+        ctrl.on_vsync(next_debt);
+        ctrl.mode()
     }
 
     // Determine next CPU slice budget (clamped to slice_limit).
@@ -192,8 +188,10 @@ static mut TEST_CTRL: SyncCtrl = SyncCtrl::Sync;
 fn timing_sync_lag_turbo_and_vbl() {
     let mut tk: TimeKeeper = TimeKeeper::new_31khz(512i16);
 
-    // 1st VSYNC: debt = 18400 > 17030 -> transitions to Lag on check if unconsumed
-    let _m1: SyncMode = tk.on_host_vsync(&mut TEST_CTRL);
+    // 1st VSYNC: debt = 18400 > 17030 -> transitions to Lag and returns Lag
+    let m1: SyncMode = tk.on_host_vsync(&mut TEST_CTRL);
+    assert!(m1 == SyncMode::Lag);
+    assert!(TEST_CTRL.mode() == SyncMode::Lag);
     assert!(tk.debt_cycles == 18400i32);
 
     // Consume all 18400 cycles in slices
@@ -214,8 +212,8 @@ fn timing_sync_lag_turbo_and_vbl() {
     assert!(tk.is_vbl());
 
     // Turbo toggle
-    let _t: SyncMode = TEST_CTRL.set_turbo(true);
+    TEST_CTRL.set_turbo(true);
     assert!(TEST_CTRL.mode() == SyncMode::Turbo);
-    let _s: SyncMode = TEST_CTRL.set_turbo(false);
+    TEST_CTRL.set_turbo(false);
     assert!(TEST_CTRL.mode() == SyncMode::Sync);
 }

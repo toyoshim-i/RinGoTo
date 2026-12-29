@@ -415,7 +415,8 @@ pub fn main() -> u16 {
     // Main loop: real-time display/FLASH/keyboard driven strictly by host VSYNC (_VDISPST),
     // with 6502 CPU cycles rationed by TimeKeeper (Sync / Lag / Turbo) at 55.54 Hz.
     let mut tk: TimeKeeper = TimeKeeper::new_crtc_384x256(2048i16);
-    let mut sync_mode: SyncMode = SYNC_CTRL.set_turbo(false);
+    SYNC_CTRL.set_turbo(false);
+    let mut sync_mode: SyncMode = SYNC_CTRL.mode();
     let mut flash_on: bool = true;
     let mut flash_vsyncs: u16 = 0u16;
     let mut last_vsync: u32 = iocs::vsync_ticks();
@@ -468,7 +469,8 @@ pub fn main() -> u16 {
                     last_vsync = iocs::vsync_ticks();
                     prev_vdisp = iocs::mfp_vdisp_active();
                     tk.reset_debt();
-                    sync_mode = SYNC_CTRL.set_turbo(menu_x68k::is_turbo_requested());
+                    SYNC_CTRL.set_turbo(menu_x68k::is_turbo_requested());
+                    sync_mode = SYNC_CTRL.mode();
                     if act == menu_x68k::MENU_QUIT {
                         break;
                     } else if act == menu_x68k::MENU_RESET {

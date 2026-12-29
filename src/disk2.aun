@@ -264,23 +264,23 @@ pub fn decode_sector_6and2(nibbles: &[u8; 343], out: &mut [u8; 256]) -> bool {
     let mut prev: u8 = 0u8;
 
     let mut a: u16 = 0u16;
-    let mut idx: u32 = 0u32;
     while a < 86u16 {
-        let d: u8 = decode_6and2_nibble(nibbles[idx]);
+        let d: u8 = decode_6and2_nibble(nibbles[a as u32]);
         if d == 0xFFu8 {
             return false;
         }
         prev = prev ^ d;
         aux[a] = prev;
-        idx = idx +% 1u32;
         a = a +% 1u16;
     }
 
+    // TODO(aun#1019): avoid separate `idx` updated before a branch on global `NIB_TMP`;
+    // hoist_index::bias_global_array_index_slots otherwise doubles &NIB_TMP on the back-edge.
     let mut p: u32 = 0u32;
     let mut aux_idx: u16 = 0u16;
     let mut shift: u8 = 0u8;
     while p < 256u32 {
-        let d: u8 = decode_6and2_nibble(nibbles[idx]);
+        let d: u8 = decode_6and2_nibble(nibbles[86u32 +% p]);
         if d == 0xFFu8 {
             return false;
         }
@@ -288,7 +288,6 @@ pub fn decode_sector_6and2(nibbles: &[u8; 343], out: &mut [u8; 256]) -> bool {
         let pair: u8 = (aux[aux_idx] >> shift) & 0x03u8;
         let low2: u8 = ((pair & 0x01u8) << 1u8) | ((pair & 0x02u8) >> 1u8);
         out[p] = (prev << 2u8) | low2;
-        idx = idx +% 1u32;
         p = p +% 1u32;
         aux_idx = aux_idx +% 1u16;
         if aux_idx == 86u16 {
