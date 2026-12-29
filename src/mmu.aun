@@ -465,6 +465,42 @@ impl Mmu {
     }
 
     #[hot]
+    pub fn read_zp(&mut self, zp: u8) -> u8 {
+        if likely(!self.any_aux_read && !self.flat_mode) {
+            return MAIN_RAM[zp as u16];
+        }
+        self.read_u8(zp as u16)
+    }
+
+    #[hot]
+    pub fn write_zp(&mut self, zp: u8, val: u8) {
+        if likely(!self.any_aux_write && !self.flat_mode) {
+            MAIN_RAM[zp as u16] = val;
+            return;
+        }
+        self.write_u8(zp as u16, val);
+    }
+
+    #[hot]
+    pub fn read_stack(&mut self, sp: u8) -> u8 {
+        let addr: u16 = 0x0100u16 | (sp as u16);
+        if likely(!self.any_aux_read && !self.flat_mode) {
+            return MAIN_RAM[addr];
+        }
+        self.read_u8(addr)
+    }
+
+    #[hot]
+    pub fn write_stack(&mut self, sp: u8, val: u8) {
+        let addr: u16 = 0x0100u16 | (sp as u16);
+        if likely(!self.any_aux_write && !self.flat_mode) {
+            MAIN_RAM[addr] = val;
+            return;
+        }
+        self.write_u8(addr, val);
+    }
+
+    #[hot]
     pub fn read_u8(&mut self, addr: u16) -> u8 {
         if unlikely(self.flat_mode) {
             if addr < 0xC000u16 {
