@@ -1,5 +1,5 @@
 // Disk II controller: 4-phase stepper (half-track), lazy-evaluated nibble
-// rotation with 32-cycle latch window, 1-track on-demand passthrough cache
+// rotation with 32-cycle latch window, 4-track-per-drive LRU passthrough cache
 // backed by Human68k DOS file handles, and 6-and-2 nibblizer / denibblizer.
 
 use super::x68k::dos;
@@ -11,10 +11,21 @@ pub const DSK_IMAGE_BYTES: u32 = 143360u32;    // 35 * 16 * 256
 pub const CYCLES_PER_NIBBLE_SHIFT: u32 = 5u32; // 32 cycles per nibble
 pub const MAX_HALF_TRACK: u8 = 69u8;           // 35 tracks * 2 - 1
 pub const TRACK_UNLOADED: u8 = 0xFFu8;
+pub const CACHE_WAYS: u8 = 4u8;
 
-// Drive 1 & Drive 2 single-track nibble caches (6,656 bytes each in .bss = ~13 KB total).
-static mut DISK1_TRACK: [u8; 6656];
-static mut DISK2_TRACK: [u8; 6656];
+// Precomputed byte offsets for the 8 cache slots (4 ways * 2 drives, 6656 B each).
+const SLOT_OFFSETS: [u32; 8] = [
+    0u32, 6656u32, 13312u32, 19968u32,
+    26624u32, 33280u32, 39936u32, 46592u32,
+];
+
+// 8-slot nibble track cache (4 ways per drive * 6,656 B = 53,248 B in .bss).
+// Pool 0 uses slots 0..3; Pool 1 uses slots 4..7.
+static mut DISK_CACHE: [u8; 53248];
+static mut CACHE_TRACK: [u8; 8] = [0xFFu8; 8];
+static mut CACHE_DIRTY: [u8; 8] = [0u8; 8];
+static mut CACHE_LRU: [u32; 8] = [0u32; 8];
+static mut CACHE_CLOCK: u32 = 1u32;
 
 // Shared 4KB raw track I/O staging buffer + 6-and-2 sector scratch buffers (kept static to bound stack usage).
 static mut TRACK_IO_BUF: [u8; 4096];
@@ -46,13 +57,21 @@ static mut SLOT6_DISK2: Disk2Ctrl = Disk2Ctrl {
     is_po1: false,
     cached_track0: 0xFFu8,
     cached_track1: 0xFFu8,
-    dirty0: false,
-    dirty1: false,
+    active_slot0: 0u8,
+    active_slot1: 4u8,
     latch: 0u8,
 };
 
 pub fn slot6_reset() {
     SLOT6_DISK2 = Disk2Ctrl::new();
+    let mut s: u16 = 0u16;
+    while s < 8u16 {
+        CACHE_TRACK[s] = TRACK_UNLOADED;
+        CACHE_DIRTY[s] = 0u8;
+        CACHE_LRU[s] = 0u32;
+        s = s +% 1u16;
+    }
+    CACHE_CLOCK = 1u32;
 }
 
 pub fn slot6_mount_file(drive: u8, handle: i32, is_po: bool, wp: bool) {
@@ -104,23 +123,18 @@ pub fn slot6_c0ec_track_ptr() -> u32 {
     if !SLOT6_DISK2.motor_on || SLOT6_DISK2.q7 || SLOT6_DISK2.q6 {
         return 0u32;
     }
-    if !SLOT6_DISK2.cur_inserted() {
+    let is_d0: bool = SLOT6_DISK2.drive_sel == 0u8;
+    let ins: bool = if is_d0 { SLOT6_DISK2.inserted0 } else { SLOT6_DISK2.inserted1 };
+    if !ins {
         return 0u32;
     }
-    let trk: u8 = SLOT6_DISK2.cur_half_track() >> 1u8;
-    let cached: u8 = if SLOT6_DISK2.drive_sel == 0u8 {
-        SLOT6_DISK2.cached_track0
-    } else {
-        SLOT6_DISK2.cached_track1
-    };
+    let trk: u8 = (if is_d0 { SLOT6_DISK2.half_track0 } else { SLOT6_DISK2.half_track1 }) >> 1u8;
+    let cached: u8 = if is_d0 { SLOT6_DISK2.cached_track0 } else { SLOT6_DISK2.cached_track1 };
     if cached != trk {
         return 0u32;
     }
-    if SLOT6_DISK2.cur_buf_id() == 0u8 {
-        addr_of(DISK1_TRACK[0u16]) as u32
-    } else {
-        addr_of(DISK2_TRACK[0u16]) as u32
-    }
+    let slot: u8 = if is_d0 { SLOT6_DISK2.active_slot0 } else { SLOT6_DISK2.active_slot1 };
+    (addr_of(DISK_CACHE[0u16]) as u32) +% SLOT_OFFSETS[slot as u16]
 }
 
 pub fn slot6_get_base_cycle() -> u32 {
@@ -141,25 +155,9 @@ pub fn slot6_write_io(reg: u8, val: u8, now_cycle: u32) {
     SLOT6_DISK2.write_io(reg, val, now_cycle);
 }
 
-fn write_track_buf(buf_id: u8, idx: u32, val: u8) {
-    if buf_id == 0u8 {
-        DISK1_TRACK[idx] = val;
-    } else {
-        DISK2_TRACK[idx] = val;
-    }
-}
-
-fn read_track_buf(buf_id: u8, idx: u32) -> u8 {
-    if buf_id == 0u8 {
-        DISK1_TRACK[idx]
-    } else {
-        DISK2_TRACK[idx]
-    }
-}
-
-fn read_track_wrap(buf_id: u8, pos: u32) -> u8 {
+fn read_slot_wrap(slot_base: u32, pos: u32) -> u8 {
     let idx: u32 = if pos >= 6656u32 { pos -% 6656u32 } else { pos };
-    read_track_buf(buf_id, idx)
+    DISK_CACHE[slot_base +% idx]
 }
 
 // 6-and-2 disk write translate table (64 valid Disk II nibbles)
@@ -299,54 +297,86 @@ pub fn decode_sector_6and2(nibbles: &[u8; 343], out: &mut [u8; 256]) -> bool {
     chk != 0xFFu8 && (prev ^ chk) == 0u8
 }
 
-// Nibblize a single 16-sector track (4096 bytes) into DISK1_TRACK (buf_id=0) or DISK2_TRACK (buf_id=1).
+// Encode a 256-byte sector directly from track_data[src_off..] into DISK_CACHE[dst_base..],
+// avoiding intermediate SEC_TMP and NIB_TMP copies during track nibblization.
+fn encode_sector_6and2_to_cache(track_data: &[u8; 4096], src_off: u16, dst_base: u32) {
+    let mut aux: [u8; 86] = [0u8; 86];
+    let mut i: u16 = 0u16;
+    while i < 86u16 {
+        let s0: u16 = src_off +% i;
+        let b0: u8 = track_data[s0];
+        let b1: u8 = track_data[s0 +% 86u16];
+        let mut a: u8 = ((b0 & 0x01u8) << 1u8) | ((b0 & 0x02u8) >> 1u8);
+        a = a | ((((b1 & 0x01u8) << 1u8) | ((b1 & 0x02u8) >> 1u8)) << 2u8);
+        if i < 84u16 {
+            let b2: u8 = track_data[s0 +% 172u16];
+            a = a | ((((b2 & 0x01u8) << 1u8) | ((b2 & 0x02u8) >> 1u8)) << 4u8);
+        }
+        aux[i] = a;
+        i = i +% 1u16;
+    }
+
+    let mut prev: u8 = 0u8;
+    let mut dst: u32 = dst_base;
+    let mut a: u16 = 0u16;
+    while a < 86u16 {
+        let v: u8 = aux[a] & 0x3Fu8;
+        DISK_CACHE[dst] = WRITE_TABLE_6AND2[(v ^ prev) as u16];
+        prev = v;
+        dst = dst +% 1u32;
+        a = a +% 1u16;
+    }
+    let mut p: u16 = 0u16;
+    while p < 256u16 {
+        let v: u8 = track_data[src_off +% p] >> 2u8;
+        DISK_CACHE[dst] = WRITE_TABLE_6AND2[(v ^ prev) as u16];
+        prev = v;
+        dst = dst +% 1u32;
+        p = p +% 1u16;
+    }
+    DISK_CACHE[dst] = WRITE_TABLE_6AND2[prev as u16];
+}
+
+// Nibblize a single 16-sector track (4096 bytes) into DISK_CACHE slot `slot` (0..7).
 // Each physical sector takes exactly 416 nibbles (48 sync + 14 addr + 5 sync + 349 data),
 // totaling 16 * 416 = 6656 nibbles per track.
-pub fn nibblize_track(buf_id: u8, track: u8, track_data: &[u8; 4096], is_po: bool) {
-    let mut dst: u32 = 0u32;
+pub fn nibblize_track(slot: u8, track: u8, track_data: &[u8; 4096], is_po: bool) {
+    let mut dst: u32 = SLOT_OFFSETS[slot as u16];
     let vol: u8 = 254u8;
 
     let mut phys: u8 = 0u8;
     while phys < 16u8 {
         // Gap 1: 48 self-sync 0xFF bytes
         let mut g: u32 = 0u32;
-        if buf_id == 0u8 {
-            while g < 48u32 {
-                DISK1_TRACK[dst +% g] = 0xFFu8;
-                g = g +% 1u32;
-            }
-        } else {
-            while g < 48u32 {
-                DISK2_TRACK[dst +% g] = 0xFFu8;
-                g = g +% 1u32;
-            }
+        while g < 48u32 {
+            DISK_CACHE[dst +% g] = 0xFFu8;
+            g = g +% 1u32;
         }
         dst = dst +% 48u32;
 
         // Address field (14 bytes): D5 AA 96 + 4-and-4 (vol, trk, sec, chk) + DE AA EB
         let chk: u8 = vol ^ track ^ phys;
-        write_track_buf(buf_id, dst, 0xD5u8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, 0xAAu8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, 0x96u8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, (vol >> 1u8) | 0xAAu8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, vol | 0xAAu8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, (track >> 1u8) | 0xAAu8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, track | 0xAAu8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, (phys >> 1u8) | 0xAAu8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, phys | 0xAAu8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, (chk >> 1u8) | 0xAAu8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, chk | 0xAAu8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, 0xDEu8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, 0xAAu8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, 0xEBu8); dst = dst +% 1u32;
+        DISK_CACHE[dst] = 0xD5u8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = 0xAAu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = 0x96u8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = (vol >> 1u8) | 0xAAu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = vol | 0xAAu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = (track >> 1u8) | 0xAAu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = track | 0xAAu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = (phys >> 1u8) | 0xAAu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = phys | 0xAAu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = (chk >> 1u8) | 0xAAu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = chk | 0xAAu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = 0xDEu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = 0xAAu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = 0xEBu8; dst = dst +% 1u32;
 
         // Gap 2: 5 sync 0xFF bytes
-        let mut g2: u16 = 0u16;
-        while g2 < 5u16 {
-            write_track_buf(buf_id, dst, 0xFFu8);
-            dst = dst +% 1u32;
-            g2 = g2 +% 1u16;
-        }
+        DISK_CACHE[dst] = 0xFFu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = 0xFFu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = 0xFFu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = 0xFFu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = 0xFFu8; dst = dst +% 1u32;
 
         // Data field (349 bytes): D5 AA AD + 343 6-and-2 nibbles + DE AA EB
         let log_sec: u8 = if is_po {
@@ -355,52 +385,36 @@ pub fn nibblize_track(buf_id: u8, track: u8, track_data: &[u8; 4096], is_po: boo
             DOS33_INTERLEAVE[phys as u16]
         };
         let src_off: u16 = (log_sec as u16) << 8u16;
-        let mut b: u16 = 0u16;
-        while b < 256u16 {
-            SEC_TMP[b] = track_data[src_off +% b];
-            b = b +% 1u16;
-        }
-        encode_sector_6and2(&SEC_TMP, &mut NIB_TMP);
 
-        write_track_buf(buf_id, dst, 0xD5u8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, 0xAAu8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, 0xADu8); dst = dst +% 1u32;
-        let mut n: u32 = 0u32;
-        if buf_id == 0u8 {
-            while n < 343u32 {
-                DISK1_TRACK[dst +% n] = NIB_TMP[n as u16];
-                n = n +% 1u32;
-            }
-        } else {
-            while n < 343u32 {
-                DISK2_TRACK[dst +% n] = NIB_TMP[n as u16];
-                n = n +% 1u32;
-            }
-        }
+        DISK_CACHE[dst] = 0xD5u8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = 0xAAu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = 0xADu8; dst = dst +% 1u32;
+        encode_sector_6and2_to_cache(track_data, src_off, dst);
         dst = dst +% 343u32;
-        write_track_buf(buf_id, dst, 0xDEu8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, 0xAAu8); dst = dst +% 1u32;
-        write_track_buf(buf_id, dst, 0xEBu8); dst = dst +% 1u32;
+        DISK_CACHE[dst] = 0xDEu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = 0xAAu8; dst = dst +% 1u32;
+        DISK_CACHE[dst] = 0xEBu8; dst = dst +% 1u32;
 
         phys = phys +% 1u8;
     }
 }
 
-// Denibblize a 6656-byte track cache back into a 4096-byte raw track buffer.
+// Denibblize a 6656-byte track cache slot (0..7) back into a 4096-byte raw track buffer.
 // Returns the number of valid sectors decoded (0..16).
-pub fn denibblize_track(buf_id: u8, out_track: &mut [u8; 4096], is_po: bool) -> u8 {
+pub fn denibblize_track(slot: u8, out_track: &mut [u8; 4096], is_po: bool) -> u8 {
+    let slot_base: u32 = SLOT_OFFSETS[slot as u16];
     let mut decoded_mask: u16 = 0u16;
     let mut count: u8 = 0u8;
     let mut i: u32 = 0u32;
     while i < 6656u32 && count < 16u8 {
-        if read_track_wrap(buf_id, i) == 0xD5u8
-            && read_track_wrap(buf_id, i +% 1u32) == 0xAAu8
-            && read_track_wrap(buf_id, i +% 2u32) == 0x96u8
+        if read_slot_wrap(slot_base, i) == 0xD5u8
+            && read_slot_wrap(slot_base, i +% 1u32) == 0xAAu8
+            && read_slot_wrap(slot_base, i +% 2u32) == 0x96u8
         {
-            let vol: u8 = ((read_track_wrap(buf_id, i +% 3u32) << 1u8) | 1u8) & read_track_wrap(buf_id, i +% 4u32);
-            let trk: u8 = ((read_track_wrap(buf_id, i +% 5u32) << 1u8) | 1u8) & read_track_wrap(buf_id, i +% 6u32);
-            let phys: u8 = ((read_track_wrap(buf_id, i +% 7u32) << 1u8) | 1u8) & read_track_wrap(buf_id, i +% 8u32);
-            let chk: u8 = ((read_track_wrap(buf_id, i +% 9u32) << 1u8) | 1u8) & read_track_wrap(buf_id, i +% 10u32);
+            let vol: u8 = ((read_slot_wrap(slot_base, i +% 3u32) << 1u8) | 1u8) & read_slot_wrap(slot_base, i +% 4u32);
+            let trk: u8 = ((read_slot_wrap(slot_base, i +% 5u32) << 1u8) | 1u8) & read_slot_wrap(slot_base, i +% 6u32);
+            let phys: u8 = ((read_slot_wrap(slot_base, i +% 7u32) << 1u8) | 1u8) & read_slot_wrap(slot_base, i +% 8u32);
+            let chk: u8 = ((read_slot_wrap(slot_base, i +% 9u32) << 1u8) | 1u8) & read_slot_wrap(slot_base, i +% 10u32);
             if phys < 16u8 && chk == (vol ^ trk ^ phys) {
                 let bit: u16 = 1u16 << (phys as u16);
                 if (decoded_mask & bit) == 0u16 {
@@ -408,13 +422,13 @@ pub fn denibblize_track(buf_id: u8, out_track: &mut [u8; 4096], is_po: bool) -> 
                     let mut p: u32 = i +% 14u32;
                     let limit: u32 = p +% 64u32;
                     while p < limit {
-                        if read_track_wrap(buf_id, p) == 0xD5u8
-                            && read_track_wrap(buf_id, p +% 1u32) == 0xAAu8
-                            && read_track_wrap(buf_id, p +% 2u32) == 0xADu8
+                        if read_slot_wrap(slot_base, p) == 0xD5u8
+                            && read_slot_wrap(slot_base, p +% 1u32) == 0xAAu8
+                            && read_slot_wrap(slot_base, p +% 2u32) == 0xADu8
                         {
                             let mut n: u32 = 0u32;
                             while n < 343u32 {
-                                NIB_TMP[n] = read_track_wrap(buf_id, p +% 3u32 +% n);
+                                NIB_TMP[n] = read_slot_wrap(slot_base, p +% 3u32 +% n);
                                 n = n +% 1u32;
                             }
                             if decode_sector_6and2(&NIB_TMP, &mut SEC_TMP) {
@@ -476,9 +490,21 @@ pub struct Disk2Ctrl {
     is_po1: bool,
     cached_track0: u8,
     cached_track1: u8,
-    dirty0: bool,
-    dirty1: bool,
+    active_slot0: u8,
+    active_slot1: u8,
     latch: u8,
+}
+
+fn clear_pool_cache(pool: u8) {
+    let base: u16 = (pool as u16) << 2u16;
+    let mut i: u16 = 0u16;
+    while i < 4u16 {
+        let s: u16 = base +% i;
+        CACHE_TRACK[s] = TRACK_UNLOADED;
+        CACHE_DIRTY[s] = 0u8;
+        CACHE_LRU[s] = 0u32;
+        i = i +% 1u16;
+    }
 }
 
 impl Disk2Ctrl {
@@ -507,8 +533,8 @@ impl Disk2Ctrl {
             is_po1: false,
             cached_track0: TRACK_UNLOADED,
             cached_track1: TRACK_UNLOADED,
-            dirty0: false,
-            dirty1: false,
+            active_slot0: 0u8,
+            active_slot1: 4u8,
             latch: 0u8,
         }
     }
@@ -520,14 +546,16 @@ impl Disk2Ctrl {
             self.wp0 = wp;
             self.inserted0 = handle >= 0i32;
             self.cached_track0 = TRACK_UNLOADED;
-            self.dirty0 = false;
+            self.active_slot0 = self.buf0 << 2u8;
+            clear_pool_cache(self.buf0);
         } else {
             self.handle1 = handle;
             self.is_po1 = is_po;
             self.wp1 = wp;
             self.inserted1 = handle >= 0i32;
             self.cached_track1 = TRACK_UNLOADED;
-            self.dirty1 = false;
+            self.active_slot1 = self.buf1 << 2u8;
+            clear_pool_cache(self.buf1);
         }
         self.has_read = false;
     }
@@ -536,12 +564,18 @@ impl Disk2Ctrl {
         if drive == 0u8 {
             self.inserted0 = inserted;
             if inserted && self.handle0 < 0i32 {
+                let s: u8 = self.buf0 << 2u8;
+                self.active_slot0 = s;
                 self.cached_track0 = 0u8;
+                CACHE_TRACK[s as u16] = 0u8;
             }
         } else {
             self.inserted1 = inserted;
             if inserted && self.handle1 < 0i32 {
+                let s: u8 = self.buf1 << 2u8;
+                self.active_slot1 = s;
                 self.cached_track1 = 0u8;
+                CACHE_TRACK[s as u16] = 0u8;
             }
         }
         self.has_read = false;
@@ -563,18 +597,21 @@ impl Disk2Ctrl {
         let tw: bool = self.wp0; self.wp0 = self.wp1; self.wp1 = tw;
         let tp: bool = self.is_po0; self.is_po0 = self.is_po1; self.is_po1 = tp;
         let tc: u8 = self.cached_track0; self.cached_track0 = self.cached_track1; self.cached_track1 = tc;
-        let td: bool = self.dirty0; self.dirty0 = self.dirty1; self.dirty1 = td;
+        let ts: u8 = self.active_slot0; self.active_slot0 = self.active_slot1; self.active_slot1 = ts;
         self.has_read = false;
     }
 
-    fn flush_drive(&mut self, drive: u8) {
+    fn flush_slot(&mut self, drive: u8, slot: u8) {
+        let su: u16 = slot as u16;
+        if CACHE_DIRTY[su] == 0u8 {
+            return;
+        }
         let is_d0: bool = drive == 0u8;
-        let dirty: bool = if is_d0 { self.dirty0 } else { self.dirty1 };
         let handle: i32 = if is_d0 { self.handle0 } else { self.handle1 };
         let wp: bool = if is_d0 { self.wp0 } else { self.wp1 };
-        let trk: u8 = if is_d0 { self.cached_track0 } else { self.cached_track1 };
-        if !dirty || handle < 0i32 || wp || trk >= 35u8 {
-            if is_d0 { self.dirty0 = false; } else { self.dirty1 = false; }
+        let trk: u8 = CACHE_TRACK[su];
+        if handle < 0i32 || wp || trk >= 35u8 {
+            CACHE_DIRTY[su] = 0u8;
             return;
         }
         let h: u16 = handle as u16;
@@ -583,14 +620,26 @@ impl Disk2Ctrl {
         // Pre-read existing track so any untouched/partial sector is preserved
         let _s0: i32 = dos::seek(h, offset, 0u16);
         let _r0: i32 = dos::read(h, buf_ptr, TRACK_RAW_BYTES);
-        let buf_id: u8 = if is_d0 { self.buf0 } else { self.buf1 };
         let is_po: bool = if is_d0 { self.is_po0 } else { self.is_po1 };
-        let decoded: u8 = denibblize_track(buf_id, &mut TRACK_IO_BUF, is_po);
+        let decoded: u8 = denibblize_track(slot, &mut TRACK_IO_BUF, is_po);
         if decoded > 0u8 {
             let _s1: i32 = dos::seek(h, offset, 0u16);
             let _w1: i32 = dos::write(h, buf_ptr, TRACK_RAW_BYTES);
         }
-        if is_d0 { self.dirty0 = false; } else { self.dirty1 = false; }
+        CACHE_DIRTY[su] = 0u8;
+    }
+
+    fn flush_drive(&mut self, drive: u8) {
+        let pool: u8 = if drive == 0u8 { self.buf0 } else { self.buf1 };
+        let base: u8 = pool << 2u8;
+        let mut i: u8 = 0u8;
+        while i < 4u8 {
+            let slot: u8 = base +% i;
+            if CACHE_DIRTY[slot as u16] != 0u8 {
+                self.flush_slot(drive, slot);
+            }
+            i = i +% 1u8;
+        }
     }
 
     pub fn unmount_drive(&mut self, drive: u8) {
@@ -602,7 +651,7 @@ impl Disk2Ctrl {
             }
             self.inserted0 = false;
             self.cached_track0 = TRACK_UNLOADED;
-            self.dirty0 = false;
+            clear_pool_cache(self.buf0);
         } else {
             if self.handle1 >= 0i32 {
                 let _c: i32 = dos::close(self.handle1 as u16);
@@ -610,7 +659,7 @@ impl Disk2Ctrl {
             }
             self.inserted1 = false;
             self.cached_track1 = TRACK_UNLOADED;
-            self.dirty1 = false;
+            clear_pool_cache(self.buf1);
         }
         self.has_read = false;
     }
@@ -628,64 +677,89 @@ impl Disk2Ctrl {
         }
     }
 
-    // Ensure the active drive's 1-track cache holds `track`. Fast path: 1-byte compare.
+    // Ensure the active drive's 4-way LRU cache holds `track`.
+    // Fast path: 1-byte compare against the drive's MRU active track.
     #[hot]
     fn ensure_track_loaded(&mut self, track: u8) {
         let drive: u8 = self.drive_sel;
-        let cached: u8 = if drive == 0u8 { self.cached_track0 } else { self.cached_track1 };
+        let is_d0: bool = drive == 0u8;
+        let cached: u8 = if is_d0 { self.cached_track0 } else { self.cached_track1 };
         if likely(cached == track) {
             return;
         }
-        let handle: i32 = if drive == 0u8 { self.handle0 } else { self.handle1 };
+        let pool: u8 = if is_d0 { self.buf0 } else { self.buf1 };
+        let base: u8 = pool << 2u8;
+
+        // Check all 4 ways in this drive's cache pool for a hit
+        let mut hit: u8 = 0xFFu8;
+        let mut victim: u8 = base;
+        let mut min_lru: u32 = 0xFFFFFFFFu32;
+        let mut w: u8 = 0u8;
+        while w < 4u8 {
+            let s: u8 = base +% w;
+            let su: u16 = s as u16;
+            let ct: u8 = CACHE_TRACK[su];
+            if ct == track {
+                hit = s;
+                break;
+            }
+            if ct == TRACK_UNLOADED {
+                if min_lru > 0u32 {
+                    min_lru = 0u32;
+                    victim = s;
+                }
+            } else if CACHE_LRU[su] < min_lru {
+                min_lru = CACHE_LRU[su];
+                victim = s;
+            }
+            w = w +% 1u8;
+        }
+
+        CACHE_CLOCK = CACHE_CLOCK +% 1u32;
+        if hit != 0xFFu8 {
+            CACHE_LRU[hit as u16] = CACHE_CLOCK;
+            if is_d0 {
+                self.cached_track0 = track;
+                self.active_slot0 = hit;
+            } else {
+                self.cached_track1 = track;
+                self.active_slot1 = hit;
+            }
+            return;
+        }
+
+        // Cache miss: load track from backing DOS file into victim slot
+        let handle: i32 = if is_d0 { self.handle0 } else { self.handle1 };
         if handle < 0i32 {
             return;
         }
-        self.flush_drive(drive);
+        if CACHE_DIRTY[victim as u16] != 0u8 {
+            self.flush_slot(drive, victim);
+        }
         let h: u16 = handle as u16;
         let offset: i32 = ((track as u32) << 12u32) as i32; // track * 4096
         let buf_ptr: u32 = addr_of(TRACK_IO_BUF[0u16]) as u32;
         let _s: i32 = dos::seek(h, offset, 0u16);
         let n: i32 = dos::read(h, buf_ptr, TRACK_RAW_BYTES);
         if n == (TRACK_RAW_BYTES as i32) {
-            let buf_id: u8 = if drive == 0u8 { self.buf0 } else { self.buf1 };
-            let is_po: bool = if drive == 0u8 { self.is_po0 } else { self.is_po1 };
-            nibblize_track(buf_id, track, &TRACK_IO_BUF, is_po);
-            if drive == 0u8 {
+            let is_po: bool = if is_d0 { self.is_po0 } else { self.is_po1 };
+            nibblize_track(victim, track, &TRACK_IO_BUF, is_po);
+            let vu: u16 = victim as u16;
+            CACHE_TRACK[vu] = track;
+            CACHE_DIRTY[vu] = 0u8;
+            CACHE_LRU[vu] = CACHE_CLOCK;
+            if is_d0 {
                 self.cached_track0 = track;
-                self.dirty0 = false;
+                self.active_slot0 = victim;
             } else {
                 self.cached_track1 = track;
-                self.dirty1 = false;
+                self.active_slot1 = victim;
             }
         }
     }
 
     pub fn is_motor_on(&self) -> bool {
         self.motor_on
-    }
-
-    fn cur_half_track(&self) -> u8 {
-        if self.drive_sel == 0u8 { self.half_track0 } else { self.half_track1 }
-    }
-
-    fn set_cur_half_track(&mut self, ht: u8) {
-        if self.drive_sel == 0u8 {
-            self.half_track0 = ht;
-        } else {
-            self.half_track1 = ht;
-        }
-    }
-
-    fn cur_inserted(&self) -> bool {
-        if self.drive_sel == 0u8 { self.inserted0 } else { self.inserted1 }
-    }
-
-    fn cur_wp(&self) -> bool {
-        if self.drive_sel == 0u8 { self.wp0 } else { self.wp1 }
-    }
-
-    fn cur_buf_id(&self) -> u8 {
-        if self.drive_sel == 0u8 { self.buf0 } else { self.buf1 }
     }
 
     // Advance lazy rotation state without 32-bit multiply/divide.
@@ -753,13 +827,14 @@ impl Disk2Ctrl {
             let bit: u8 = 1u8 << phase;
             if is_on {
                 self.phase_mask = self.phase_mask | bit;
-                let ht: u8 = self.cur_half_track();
+                let is_d0: bool = self.drive_sel == 0u8;
+                let ht: u8 = if is_d0 { self.half_track0 } else { self.half_track1 };
                 let cur: u8 = ht & 3u8;
                 let diff: u8 = (phase -% cur) & 3u8;
                 if diff == 1u8 && ht < MAX_HALF_TRACK {
-                    self.set_cur_half_track(ht +% 1u8);
+                    if is_d0 { self.half_track0 = ht +% 1u8; } else { self.half_track1 = ht +% 1u8; }
                 } else if diff == 3u8 && ht > 0u8 {
-                    self.set_cur_half_track(ht -% 1u8);
+                    if is_d0 { self.half_track0 = ht -% 1u8; } else { self.half_track1 = ht -% 1u8; }
                 }
             } else {
                 self.phase_mask = self.phase_mask & !bit;
@@ -770,7 +845,7 @@ impl Disk2Ctrl {
             8u8 => {
                 self.normalize_rotation(now_cycle);
                 self.motor_on = false;
-                // Flush dirty track back to backing image when motor stops
+                // Flush dirty tracks back to backing image when motor stops
                 self.flush_drive(self.drive_sel);
             }
             9u8 => {
@@ -791,32 +866,35 @@ impl Disk2Ctrl {
     }
 
     fn commit_write_nibble(&mut self, now_cycle: u32) {
-        if !self.cur_inserted() || self.cur_wp() {
+        let is_d0: bool = self.drive_sel == 0u8;
+        let ins: bool = if is_d0 { self.inserted0 } else { self.inserted1 };
+        let wp: bool = if is_d0 { self.wp0 } else { self.wp1 };
+        if !ins || wp {
             return;
         }
-        let track: u8 = self.cur_half_track() >> 1u8;
+        let track: u8 = (if is_d0 { self.half_track0 } else { self.half_track1 }) >> 1u8;
         self.ensure_track_loaded(track);
         let pos: u32 = self.advance_rotation(now_cycle) as u32;
-        write_track_buf(self.cur_buf_id(), pos, self.latch);
-        if self.drive_sel == 0u8 {
-            self.dirty0 = true;
-        } else {
-            self.dirty1 = true;
-        }
+        let slot: u8 = if is_d0 { self.active_slot0 } else { self.active_slot1 };
+        DISK_CACHE[SLOT_OFFSETS[slot as u16] +% pos] = self.latch;
+        CACHE_DIRTY[slot as u16] = 1u8;
     }
 
-    // Fast path for $C0EC (Q6L) polling loop: skips access_switch match entirely.
+    // Fast path for $C0EC (Q6L) polling loop: skips access_switch match and getter calls.
     #[hot]
     pub fn read_c0ec_fast(&mut self, now_cycle: u32) -> u8 {
         self.q6 = false;
         if likely(!self.q7) {
-            if unlikely(!self.cur_inserted()) {
+            let is_d0: bool = self.drive_sel == 0u8;
+            let ins: bool = if is_d0 { self.inserted0 } else { self.inserted1 };
+            if unlikely(!ins) {
                 return 0xFFu8;
             }
-            let track: u8 = self.cur_half_track() >> 1u8;
+            let track: u8 = (if is_d0 { self.half_track0 } else { self.half_track1 }) >> 1u8;
             self.ensure_track_loaded(track);
             let pos: u32 = self.advance_rotation(now_cycle) as u32;
-            let nib: u8 = read_track_buf(self.cur_buf_id(), pos);
+            let slot: u8 = if is_d0 { self.active_slot0 } else { self.active_slot1 };
+            let nib: u8 = DISK_CACHE[SLOT_OFFSETS[slot as u16] +% pos];
             if self.has_read {
                 self.latch = nib & 0x7Fu8;
             } else {
@@ -836,19 +914,23 @@ impl Disk2Ctrl {
         if (reg & 1u8) != 0u8 {
             return 0u8;
         }
+        let is_d0: bool = self.drive_sel == 0u8;
         if likely(!self.q7) {
             if unlikely(self.q6) {
                 // Q6H + Q7L: sense write-protect status in bit 7
-                return if self.cur_wp() { 0x80u8 } else { 0x00u8 };
+                let wp: bool = if is_d0 { self.wp0 } else { self.wp1 };
+                return if wp { 0x80u8 } else { 0x00u8 };
             }
             // Q6L + Q7L: read next nibble from active drive
-            if unlikely(!self.cur_inserted()) {
+            let ins: bool = if is_d0 { self.inserted0 } else { self.inserted1 };
+            if unlikely(!ins) {
                 return 0xFFu8;
             }
-            let track: u8 = self.cur_half_track() >> 1u8;
+            let track: u8 = (if is_d0 { self.half_track0 } else { self.half_track1 }) >> 1u8;
             self.ensure_track_loaded(track);
             let pos: u32 = self.advance_rotation(now_cycle) as u32;
-            let nib: u8 = read_track_buf(self.cur_buf_id(), pos);
+            let slot: u8 = if is_d0 { self.active_slot0 } else { self.active_slot1 };
+            let nib: u8 = DISK_CACHE[SLOT_OFFSETS[slot as u16] +% pos];
             if self.has_read {
                 self.latch = nib & 0x7Fu8;
             } else {
@@ -934,8 +1016,8 @@ fn disk2_6and2_roundtrip_and_lazy_rotation() {
 #[test]
 fn disk2_two_drives_write_and_swap() {
     slot6_reset();
-    DISK1_TRACK[0u32] = 0xD5u8;
-    DISK2_TRACK[0u32] = 0xAAu8;
+    DISK_CACHE[SLOT_OFFSETS[0u16]] = 0xD5u8;
+    DISK_CACHE[SLOT_OFFSETS[4u16]] = 0xAAu8;
     slot6_set_inserted(0u8, true);
     slot6_set_inserted(1u8, true);
     slot6_set_write_protect(0u8, true);
@@ -952,7 +1034,7 @@ fn disk2_two_drives_write_and_swap() {
     let r1: u8 = slot6_read_io(12u8, 0u32); // Q6L + Q7L
     assert!(r1 == 0xD5u8);
 
-    // Swap drives: Drive 1 now has DISK2 (0xAA, writable), Drive 2 has DISK1 (0xD5, WP)
+    // Swap drives: Drive 1 now has Pool 1 (0xAA, writable), Drive 2 has Pool 0 (0xD5, WP)
     slot6_swap_drives();
     let _q6h2: u8 = slot6_read_io(13u8, 32u32);
     let wp_after: u8 = slot6_read_io(14u8, 32u32);
@@ -960,10 +1042,10 @@ fn disk2_two_drives_write_and_swap() {
     let r_after: u8 = slot6_read_io(12u8, 0u32);
     assert!(r_after == 0xAAu8);
 
-    // Write 0x96 to Drive 1 (currently DISK2_TRACK[0]) at cycle 0
+    // Write 0x96 to Drive 1 (currently Pool 1 slot 4) at cycle 0
     slot6_write_io(15u8, 0u8, 0u32);   // Q7H (write mode)
     slot6_write_io(13u8, 0x96u8, 0u32); // Q6H (load latch = 0x96)
     let _c: u8 = slot6_read_io(12u8, 0u32); // Q6L (shift out to track)
-    assert!(DISK2_TRACK[0u32] == 0x96u8);
-    assert!(DISK1_TRACK[0u32] == 0xD5u8); // Drive 2 untouched
+    assert!(DISK_CACHE[SLOT_OFFSETS[4u16]] == 0x96u8);
+    assert!(DISK_CACHE[SLOT_OFFSETS[0u16]] == 0xD5u8); // Drive 2 untouched
 }
