@@ -5,10 +5,13 @@ pub const APPLE_CYCLES_PER_FRAME: u32 = 17030u32;
 pub const MAX_DEBT_CYCLES: i32 = 34060i32; // 2 Apple II frames
 
 // Rational cycle ration per host VSYNC:
-//   31kHz X68000 (~55.46 Hz): 1,020,484 / 55.46 ~= 18,400.36 cycles/VSYNC
+//   31kHz standard (~55.46 Hz): 1,020,484 / 55.46 ~= 18,400.36 cycles/VSYNC
+//   31kHz 384x256 CRTC (55.537 Hz): 1,020,484 / 55.537 ~= 18,374.85 cycles/VSYNC
 //   Represented as integer + fractional numerator / 1000.
 pub const RATION_31KHZ_INT: i32 = 18400i32;
 pub const RATION_31KHZ_FRAC: u16 = 360u16;
+pub const RATION_384X256_INT: i32 = 18374i32;
+pub const RATION_384X256_FRAC: u16 = 850u16;
 pub const RATION_15KHZ_INT: i32 = 16604i32;
 pub const RATION_15KHZ_FRAC: u16 = 36u16;
 const FRAC_DENOM: u16 = 1000u16;
@@ -107,6 +110,24 @@ impl TimeKeeper {
             emu_frames: 0u32,
             frame_rem: 0u32,
         }
+    }
+
+    pub fn new_crtc_384x256(slice_limit: i16) -> Self {
+        Self {
+            total_cycles: 0u32,
+            debt_cycles: 0i32,
+            frac_acc: 0u16,
+            ration_int: RATION_384X256_INT,
+            ration_frac: RATION_384X256_FRAC,
+            slice_limit: slice_limit,
+            emu_frames: 0u32,
+            frame_rem: 0u32,
+        }
+    }
+
+    pub fn reset_debt(&mut self) {
+        self.debt_cycles = 0i32;
+        self.frac_acc = 0u16;
     }
 
     // Called once per host VSYNC: adds error-accumulated ration to debt and clamps at 2 frames.
