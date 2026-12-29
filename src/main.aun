@@ -231,6 +231,7 @@ pub fn main() -> u16 {
 
     video_x68k::init_crtc_384x256();
     video_x68k::init_palette();
+    video_x68k::init_video_luts();
     video_x68k::show_text_page();
 
     CPU.reset(&mut MMU);

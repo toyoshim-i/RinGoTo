@@ -26,6 +26,13 @@ static mut PREV_LORES_MODE: bool = false;
 static mut PREV_MIXED_MODE: bool = false;
 static mut PREV_VICON_R2: u16 = 0u16;
 
+// Precomputed 16B-aligned GVRAM pixel LUTs (docs/DESIGN.md):
+//   HIRES_LUT: 2,048 entries x 8 words (32 KB), indexed by
+//     (col_odd << 10) | (right_bit << 9) | (cur_b << 1) | left_bit
+//   TEXT_LUT: 128 glyphs (0..63 normal, 64..127 inverse) x 8 lines x 8 words (16 KB)
+static mut HIRES_LUT: [u16; 16384];
+static mut TEXT_LUT: [u16; 8192];
+
 // GVRAM 16-color 512x512 base addresses (1 pixel = 1 word, 512 words/line = 1024 bytes/line)
 pub const GVRAM_PAGE0: u32 = 0x00C00000u32; // HIRES PAGE1
 pub const GVRAM_PAGE1: u32 = 0x00C80000u32; // HIRES PAGE2
@@ -230,6 +237,195 @@ pub fn init_palette() {
     }
 }
 
+// Precompute 32KB HIRES LUT and 16KB TEXT LUT once at startup so GVRAM blits
+// perform direct 32-bit move.l x3 + move.w x1 transfers with zero pixel math.
+pub fn init_video_luts() {
+    // 1. Build 2,048-entry HIRES LUT (each entry = 8 words = 16 bytes)
+    let mut idx: u16 = 0u16;
+    while idx < 2048u16 {
+        let left_bit: u16 = idx & 1u16;
+        let cur_b: u16 = (idx >> 1u16) & 0xFFu16;
+        let right_bit: u16 = (idx >> 9u16) & 1u16;
+        let mut x_odd: bool = (idx & 0x0400u16) != 0u16;
+        let mut win: u16 = left_bit | ((cur_b & 0x7Fu16) << 1u16) | (right_bit << 8u16);
+        let hi_pal: bool = (cur_b & 0x80u16) != 0u16;
+        let even_c: u16 = if hi_pal { 6u16 } else { 3u16 };
+        let odd_c: u16 = if hi_pal { 9u16 } else { 12u16 };
+        let base: u16 = idx << 3u16;
+        let mut k: u16 = 0u16;
+        while k < 7u16 {
+            let px: u16 = if (win & 2u16) == 0u16 {
+                0u16
+            } else if (win & 5u16) != 0u16 {
+                15u16
+            } else if x_odd {
+                odd_c
+            } else {
+                even_c
+            };
+            HIRES_LUT[base +% k] = px;
+            win = win >> 1u16;
+            x_odd = !x_odd;
+            k = k +% 1u16;
+        }
+        HIRES_LUT[base +% 7u16] = 0u16;
+        idx = idx +% 1u16;
+    }
+
+    // 2. Build 128-glyph TEXT LUT (0..63 normal, 64..127 inverse; 8 scanlines x 8 words each)
+    let mut inv: u16 = 0u16;
+    while inv < 2u16 {
+        let fg: u16 = if inv != 0u16 { 0u16 } else { 15u16 };
+        let bg: u16 = if inv != 0u16 { 15u16 } else { 0u16 };
+        let mut g: u16 = 0u16;
+        while g < 64u16 {
+            let font_base: u16 = g << 3u16;
+            let lut_g: u16 = (inv << 6u16) | g;
+            let mut dy: u16 = 0u16;
+            while dy < 8u16 {
+                let bits: u8 = FONT_5X7[font_base +% dy];
+                let dst: u16 = (lut_g << 6u16) +% (dy << 3u16);
+                TEXT_LUT[dst] = bg;
+                TEXT_LUT[dst +% 1u16] = if (bits & 0x10u8) != 0u8 { fg } else { bg };
+                TEXT_LUT[dst +% 2u16] = if (bits & 0x08u8) != 0u8 { fg } else { bg };
+                TEXT_LUT[dst +% 3u16] = if (bits & 0x04u8) != 0u8 { fg } else { bg };
+                TEXT_LUT[dst +% 4u16] = if (bits & 0x02u8) != 0u8 { fg } else { bg };
+                TEXT_LUT[dst +% 5u16] = if (bits & 0x01u8) != 0u8 { fg } else { bg };
+                TEXT_LUT[dst +% 6u16] = bg;
+                TEXT_LUT[dst +% 7u16] = 0u16;
+                dy = dy +% 1u16;
+            }
+            g = g +% 1u16;
+        }
+        inv = inv +% 1u16;
+    }
+}
+
+// Fast 32-bit GVRAM text cell blit: 8 scanlines x (move.l x3 + move.w x1).
+fn blit_text_cell_32(src_ptr: u32, dst_p2_ptr: u32, dup_mixed: u32) {
+    unsafe {
+        asm!(
+            "
+            movea.l d0, a0
+            movea.l d1, a1
+            tst.l   d2
+            bne.s   __btc_mix
+            moveq   #7, d0
+__btc_lp:
+            move.l  (a0)+, (a1)+
+            move.l  (a0)+, (a1)+
+            move.l  (a0)+, (a1)+
+            move.w  (a0)+, (a1)
+            addq.l  #2, a0
+            lea     1012(a1), a1
+            dbra    d0, __btc_lp
+            bra.s   __btc_end
+__btc_mix:
+            move.l  a2, -(sp)
+            movea.l a1, a2
+            adda.l  #$00080000, a2
+            moveq   #7, d0
+__btc_mlp:
+            move.l  (a0)+, d1
+            move.l  d1, (a1)+
+            move.l  d1, (a2)+
+            move.l  (a0)+, d1
+            move.l  d1, (a1)+
+            move.l  d1, (a2)+
+            move.l  (a0)+, d1
+            move.l  d1, (a1)+
+            move.l  d1, (a2)+
+            move.w  (a0)+, d1
+            move.w  d1, (a1)
+            move.w  d1, (a2)
+            addq.l  #2, a0
+            lea     1012(a1), a1
+            lea     1012(a2), a2
+            dbra    d0, __btc_mlp
+            movea.l (sp)+, a2
+__btc_end:
+            ",
+            in("d0") src_ptr,
+            in("d1") dst_p2_ptr,
+            in("d2") dup_mixed,
+            clobbers(d0, d1, a0, a1)
+        );
+    }
+}
+
+// Fast 32-bit GVRAM HIRES span blit using 32KB HIRES_LUT (lsl.w #4 + move.l x3 + move.w x1).
+// count_flags = (count_minus_1) | (start_is_0 << 8) | (end_is_39 << 9) | (start_odd << 10)
+fn blit_hires_span_32(ram_ptr: u32, gvram_ptr: u32, lut_ptr: u32, count_flags: u32) {
+    unsafe {
+        asm!(
+            "
+            movem.l d4-d6/a2-a4, -(sp)
+            movea.l d0, a0          ; ram_ptr (&MAIN_RAM[row_addr + start_col])
+            movea.l d1, a1          ; gvram_ptr
+            movea.l d2, a2          ; &HIRES_LUT[0]
+            move.w  d3, d4
+            andi.w  #$00FF, d4      ; d4 = dbra counter (count - 1)
+            ; prev_b -> d5.b (bit 0 = left_bit = (prev_b >> 6) & 1)
+            moveq   #0, d5
+            btst    #8, d3
+            bne.s   __bhs_p0
+            move.b  -1(a0), d5
+            lsr.b   #6, d5
+            andi.w  #$0001, d5
+__bhs_p0:
+            ; col_odd mask in d6.w ($0000 or $0400)
+            moveq   #0, d6
+            btst    #10, d3
+            beq.s   __bhs_o0
+            move.w  #$0400, d6
+__bhs_o0:
+            ; Load first cur_b into d1.w
+            moveq   #0, d1
+            move.b  (a0)+, d1
+__bhs_lp:
+            ; Load next_b into d2.w (0 if last iteration and end_col == 39)
+            moveq   #0, d2
+            tst.w   d4
+            bne.s   __bhs_rdn
+            btst    #9, d3
+            bne.s   __bhs_n0
+__bhs_rdn:
+            move.b  (a0)+, d2
+__bhs_n0:
+            ; Build 11-bit LUT index: (col_odd<<10) | ((next_b & 1)<<9) | (cur_b<<1) | left_bit
+            move.w  d1, d0
+            add.w   d0, d0
+            or.w    d5, d0
+            or.w    d6, d0
+            btst    #0, d2
+            beq.s   __bhs_nr
+            ori.w   #$0200, d0
+__bhs_nr:
+            lsl.w   #4, d0          ; d0.w = idx * 16 (0..32752, always positive!)
+            movea.l a2, a3
+            adda.w  d0, a3
+            move.l  (a3)+, (a1)+
+            move.l  (a3)+, (a1)+
+            move.l  (a3)+, (a1)+
+            move.w  (a3), (a1)+
+            ; Advance sliding window: left_bit = (cur_b >> 6) & 1, cur_b = next_b, flip col_odd
+            move.w  d1, d5
+            lsr.w   #6, d5
+            andi.w  #$0001, d5
+            move.w  d2, d1
+            eori.w  #$0400, d6
+            dbra    d4, __bhs_lp
+            movem.l (sp)+, d4-d6/a2-a4
+            ",
+            in("d0") ram_ptr,
+            in("d1") gvram_ptr,
+            in("d2") lut_ptr,
+            in("d3") count_flags,
+            clobbers(d0, d1, d2, d3, a0, a1)
+        );
+    }
+}
+
 // Enable GVRAM page 2 (TEXT/LORES) via VICON R2 (bit 2 = G2 ON).
 pub fn show_text_page() {
     PREV_LORES_MODE = false;
@@ -245,64 +441,50 @@ fn draw_text_cell(row: u16, col: u16, ch: u8, flash_on: bool) {
     // Map Apple II screen byte to 0..63 index into FONT_5X7 (0x20..0x5F)
     let raw: u8 = ch & 0x3Fu8;
     let ascii: u8 = if raw < 0x20u8 { raw +% 0x40u8 } else { raw };
-    let glyph_base: u16 = ((ascii -% 0x20u8) as u16) << 3u16;
+    let g_idx: u16 = ((ascii -% 0x20u8) as u16) | (if inverse { 64u16 } else { 0u16 });
 
-    let fg: u16 = if inverse { 0u16 } else { 15u16 };
-    let bg: u16 = if inverse { 15u16 } else { 0u16 };
-
+    let src_ptr: u32 = (addr_of(TEXT_LUT[0u16]) as u32) +% ((g_idx as u32) << 7u32);
     let x0: u32 = (ORIGIN_X +% (col *% 7u16)) as u32;
     let y0: u32 = (ORIGIN_Y +% (row << 3u16)) as u32;
-    let dup_mixed: bool = row >= 20u16;
-
-    let mut base: u32 = (y0 << 9u32) +% x0;
-    let mut dy: u16 = 0u16;
-    while dy < 8u16 {
-        let bits: u8 = FONT_5X7[glyph_base +% dy];
-        let p1: u16 = if (bits & 0x10u8) != 0u8 { fg } else { bg };
-        let p2: u16 = if (bits & 0x08u8) != 0u8 { fg } else { bg };
-        let p3: u16 = if (bits & 0x04u8) != 0u8 { fg } else { bg };
-        let p4: u16 = if (bits & 0x02u8) != 0u8 { fg } else { bg };
-        let p5: u16 = if (bits & 0x01u8) != 0u8 { fg } else { bg };
-        // 7 pixels wide: 1 left margin (bg) + 5 glyph pixels + 1 right margin (bg)
-        GVRAM_P2[base] = bg;
-        GVRAM_P2[base +% 1u32] = p1;
-        GVRAM_P2[base +% 2u32] = p2;
-        GVRAM_P2[base +% 3u32] = p3;
-        GVRAM_P2[base +% 4u32] = p4;
-        GVRAM_P2[base +% 5u32] = p5;
-        GVRAM_P2[base +% 6u32] = bg;
-        if dup_mixed {
-            GVRAM_P3[base] = bg;
-            GVRAM_P3[base +% 1u32] = p1;
-            GVRAM_P3[base +% 2u32] = p2;
-            GVRAM_P3[base +% 3u32] = p3;
-            GVRAM_P3[base +% 4u32] = p4;
-            GVRAM_P3[base +% 5u32] = p5;
-            GVRAM_P3[base +% 6u32] = bg;
-        }
-        base = base +% 512u32;
-        dy = dy +% 1u16;
-    }
+    let dst_ptr: u32 = GVRAM_PAGE2 +% (y0 << 10u32) +% (x0 << 1u32);
+    let dup_mixed: u32 = if row >= 20u16 { 1u32 } else { 0u32 };
+    blit_text_cell_32(src_ptr, dst_ptr, dup_mixed);
 }
 
 fn draw_lores_cell(row: u16, col: u16, ch: u8) {
-    let top_c: u16 = (ch & 0x0Fu8) as u16;
-    let bot_c: u16 = ((ch >> 4u8) & 0x0Fu8) as u16;
+    let top_c: u32 = (ch & 0x0Fu8) as u32;
+    let bot_c: u32 = ((ch >> 4u8) & 0x0Fu8) as u32;
+    let top_pair: u32 = (top_c << 16u32) | top_c;
+    let bot_pair: u32 = (bot_c << 16u32) | bot_c;
     let x0: u32 = (ORIGIN_X +% (col *% 7u16)) as u32;
     let y0: u32 = (ORIGIN_Y +% (row << 3u16)) as u32;
-
-    let mut dy: u16 = 0u16;
-    while dy < 8u16 {
-        let c: u16 = if dy < 4u16 { top_c } else { bot_c };
-        let base: u32 = ((y0 +% (dy as u32)) << 9u32) +% x0;
-        GVRAM_P2[base] = c;
-        GVRAM_P2[base +% 1u32] = c;
-        GVRAM_P2[base +% 2u32] = c;
-        GVRAM_P2[base +% 3u32] = c;
-        GVRAM_P2[base +% 4u32] = c;
-        GVRAM_P2[base +% 5u32] = c;
-        GVRAM_P2[base +% 6u32] = c;
-        dy = dy +% 1u16;
+    let dst_ptr: u32 = GVRAM_PAGE2 +% (y0 << 10u32) +% (x0 << 1u32);
+    unsafe {
+        asm!(
+            "
+            movea.l d0, a0
+            moveq   #3, d0
+__dlc_t:
+            move.l  d1, (a0)+
+            move.l  d1, (a0)+
+            move.l  d1, (a0)+
+            move.w  d1, (a0)
+            lea     1012(a0), a0
+            dbra    d0, __dlc_t
+            moveq   #3, d0
+__dlc_b:
+            move.l  d2, (a0)+
+            move.l  d2, (a0)+
+            move.l  d2, (a0)+
+            move.w  d2, (a0)
+            lea     1012(a0), a0
+            dbra    d0, __dlc_b
+            ",
+            in("d0") dst_ptr,
+            in("d1") top_pair,
+            in("d2") bot_pair,
+            clobbers(d0, a0)
+        );
     }
 }
 
@@ -311,54 +493,6 @@ fn hires_row_addr(base_addr: u16, y: u16) -> u16 {
     let mid: u16 = ((y >> 3u16) & 7u16) << 7u16;
     let grp: u16 = if y >= 128u16 { 80u16 } else if y >= 64u16 { 40u16 } else { 0u16 };
     base_addr +% sub +% mid +% grp
-}
-
-fn draw_hires_byte(page: u8, dst_base: u32, start_x_odd: bool, prev_b: u8, cur_b: u8, next_b: u8) {
-    let left_bit: u16 = ((prev_b >> 6u8) & 1u8) as u16;
-    let mid_bits: u16 = (cur_b & 0x7Fu8) as u16;
-    let right_bit: u16 = (next_b & 1u8) as u16;
-    // 9-bit sliding window: bit 0 = left neighbor, bit 1 = current pixel, bit 2 = right neighbor
-    let mut win: u16 = left_bit | (mid_bits << 1u16) | (right_bit << 8u16);
-    let hi_pal: bool = (cur_b & 0x80u8) != 0u8;
-    let even_c: u16 = if hi_pal { 6u16 } else { 3u16 };  // Blue / Purple
-    let odd_c: u16 = if hi_pal { 9u16 } else { 12u16 };  // Orange / Green
-    let mut x_odd: bool = start_x_odd;
-
-    // Hoist page branch outside the 7-pixel loop and shift window by 1 (eliminates 3x variable shifts/px)
-    let mut k: u32 = 0u32;
-    if page == 0u8 {
-        while k < 7u32 {
-            let px: u16 = if (win & 2u16) == 0u16 {
-                0u16
-            } else if (win & 5u16) != 0u16 {
-                15u16 // Adjacent ON (bit 0 or bit 2) -> White
-            } else if x_odd {
-                odd_c
-            } else {
-                even_c
-            };
-            GVRAM_P0[dst_base +% k] = px;
-            win = win >> 1u16;
-            x_odd = !x_odd;
-            k = k +% 1u32;
-        }
-    } else {
-        while k < 7u32 {
-            let px: u16 = if (win & 2u16) == 0u16 {
-                0u16
-            } else if (win & 5u16) != 0u16 {
-                15u16
-            } else if x_odd {
-                odd_c
-            } else {
-                even_c
-            };
-            GVRAM_P1[dst_base +% k] = px;
-            win = win >> 1u16;
-            x_odd = !x_odd;
-            k = k +% 1u32;
-        }
-    }
 }
 
 fn render_hires_page(mmu: &mut Mmu, page: u8) {
@@ -371,6 +505,10 @@ fn render_hires_page(mmu: &mut Mmu, page: u8) {
         return;
     }
     let ram_base: u16 = if page == 0u8 { 0x2000u16 } else { 0x4000u16 };
+    let main_ram_ptr: u32 = mmu.main_ram_ptr();
+    let gvram_page: u32 = if page == 0u8 { GVRAM_PAGE0 } else { GVRAM_PAGE1 };
+    let lut_ptr: u32 = addr_of(HIRES_LUT[0u16]) as u32;
+
     let mut w: u16 = 0u16;
     while w < 6u16 {
         let mut mask: u32 = if page == 0u8 {
@@ -397,29 +535,14 @@ fn render_hires_page(mmu: &mut Mmu, page: u8) {
             let end_col: u16 = if raw_max < 39u16 { raw_max +% 1u16 } else { 39u16 };
             let row_addr: u16 = hires_row_addr(ram_base, y);
 
-            // Sliding 3-byte window & incremental GVRAM x offset (eliminates mulu.w #7 and 2/3 of RAM reads)
-            let mut dst_base: u32 = (((ORIGIN_Y +% y) as u32) << 9u32) +% ((ORIGIN_X +% (start_col *% 7u16)) as u32);
-            let mut x_odd: bool = (start_col & 1u16) != 0u16; // 7 is odd, so (col * 7) & 1 == col & 1
-            let mut prev_b: u8 = if start_col > 0u16 {
-                mmu.peek_main_ram(row_addr +% start_col -% 1u16)
-            } else {
-                0u8
-            };
-            let mut cur_b: u8 = mmu.peek_main_ram(row_addr +% start_col);
-            let mut col: u16 = start_col;
-            while col <= end_col {
-                let next_b: u8 = if col < 39u16 {
-                    mmu.peek_main_ram(row_addr +% col +% 1u16)
-                } else {
-                    0u8
-                };
-                draw_hires_byte(page, dst_base, x_odd, prev_b, cur_b, next_b);
-                prev_b = cur_b;
-                cur_b = next_b;
-                dst_base = dst_base +% 7u32;
-                x_odd = !x_odd;
-                col = col +% 1u16;
-            }
+            let ram_ptr: u32 = main_ram_ptr +% ((row_addr +% start_col) as u32);
+            let gx: u32 = (ORIGIN_X +% (start_col *% 7u16)) as u32;
+            let gvram_ptr: u32 = gvram_page +% (((ORIGIN_Y +% y) as u32) << 10u32) +% (gx << 1u32);
+            let mut cf: u32 = (end_col -% start_col) as u32;
+            if start_col == 0u16 { cf = cf | 0x0100u32; }
+            if end_col == 39u16 { cf = cf | 0x0200u32; }
+            if (start_col & 1u16) != 0u16 { cf = cf | 0x0400u32; }
+            blit_hires_span_32(ram_ptr, gvram_ptr, lut_ptr, cf);
         }
         w = w +% 1u16;
     }
