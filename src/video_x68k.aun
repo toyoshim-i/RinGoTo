@@ -254,10 +254,10 @@ fn draw_text_cell(row: u16, col: u16, ch: u8, flash_on: bool) {
     let y0: u32 = (ORIGIN_Y +% (row << 3u16)) as u32;
     let dup_mixed: bool = row >= 20u16;
 
+    let mut base: u32 = (y0 << 9u32) +% x0;
     let mut dy: u16 = 0u16;
     while dy < 8u16 {
         let bits: u8 = FONT_5X7[glyph_base +% dy];
-        let base: u32 = ((y0 +% (dy as u32)) << 9u32) +% x0;
         let p1: u16 = if (bits & 0x10u8) != 0u8 { fg } else { bg };
         let p2: u16 = if (bits & 0x08u8) != 0u8 { fg } else { bg };
         let p3: u16 = if (bits & 0x04u8) != 0u8 { fg } else { bg };
@@ -280,6 +280,7 @@ fn draw_text_cell(row: u16, col: u16, ch: u8, flash_on: bool) {
             GVRAM_P3[base +% 5u32] = p5;
             GVRAM_P3[base +% 6u32] = bg;
         }
+        base = base +% 512u32;
         dy = dy +% 1u16;
     }
 }
@@ -308,11 +309,11 @@ fn draw_lores_cell(row: u16, col: u16, ch: u8) {
 fn hires_row_addr(base_addr: u16, y: u16) -> u16 {
     let sub: u16 = (y & 7u16) << 10u16;
     let mid: u16 = ((y >> 3u16) & 7u16) << 7u16;
-    let grp: u16 = (y >> 6u16) *% 40u16;
+    let grp: u16 = if y >= 128u16 { 80u16 } else if y >= 64u16 { 40u16 } else { 0u16 };
     base_addr +% sub +% mid +% grp
 }
 
-fn draw_hires_byte(page: u8, y: u16, col: u16, prev_b: u8, cur_b: u8, next_b: u8) {
+fn draw_hires_byte(page: u8, dst_base: u32, start_x_odd: bool, prev_b: u8, cur_b: u8, next_b: u8) {
     let left_bit: u16 = ((prev_b >> 6u8) & 1u8) as u16;
     let mid_bits: u16 = (cur_b & 0x7Fu8) as u16;
     let right_bit: u16 = (next_b & 1u8) as u16;
@@ -321,10 +322,7 @@ fn draw_hires_byte(page: u8, y: u16, col: u16, prev_b: u8, cur_b: u8, next_b: u8
     let hi_pal: bool = (cur_b & 0x80u8) != 0u8;
     let even_c: u16 = if hi_pal { 6u16 } else { 3u16 };  // Blue / Purple
     let odd_c: u16 = if hi_pal { 9u16 } else { 12u16 };  // Orange / Green
-
-    let x0: u32 = (ORIGIN_X +% (col *% 7u16)) as u32;
-    let dst_base: u32 = (((ORIGIN_Y +% y) as u32) << 9u32) +% x0;
-    let mut x_odd: bool = ((col *% 7u16) & 1u16) != 0u16;
+    let mut x_odd: bool = start_x_odd;
 
     // Hoist page branch outside the 7-pixel loop and shift window by 1 (eliminates 3x variable shifts/px)
     let mut k: u32 = 0u32;
@@ -399,20 +397,27 @@ fn render_hires_page(mmu: &mut Mmu, page: u8) {
             let end_col: u16 = if raw_max < 39u16 { raw_max +% 1u16 } else { 39u16 };
             let row_addr: u16 = hires_row_addr(ram_base, y);
 
+            // Sliding 3-byte window & incremental GVRAM x offset (eliminates mulu.w #7 and 2/3 of RAM reads)
+            let mut dst_base: u32 = (((ORIGIN_Y +% y) as u32) << 9u32) +% ((ORIGIN_X +% (start_col *% 7u16)) as u32);
+            let mut x_odd: bool = (start_col & 1u16) != 0u16; // 7 is odd, so (col * 7) & 1 == col & 1
+            let mut prev_b: u8 = if start_col > 0u16 {
+                mmu.peek_main_ram(row_addr +% start_col -% 1u16)
+            } else {
+                0u8
+            };
+            let mut cur_b: u8 = mmu.peek_main_ram(row_addr +% start_col);
             let mut col: u16 = start_col;
             while col <= end_col {
-                let prev_b: u8 = if col > 0u16 {
-                    mmu.peek_main_ram(row_addr +% col -% 1u16)
-                } else {
-                    0u8
-                };
-                let cur_b: u8 = mmu.peek_main_ram(row_addr +% col);
                 let next_b: u8 = if col < 39u16 {
                     mmu.peek_main_ram(row_addr +% col +% 1u16)
                 } else {
                     0u8
                 };
-                draw_hires_byte(page, y, col, prev_b, cur_b, next_b);
+                draw_hires_byte(page, dst_base, x_odd, prev_b, cur_b, next_b);
+                prev_b = cur_b;
+                cur_b = next_b;
+                dst_base = dst_base +% 7u32;
+                x_odd = !x_odd;
                 col = col +% 1u16;
             }
         }
@@ -486,26 +491,34 @@ pub fn render_video_dirty(mmu: &mut Mmu, flash_on: bool) {
     }
 }
 
-// Redraw only FLASH attribute cells (0x40..0x7F, e.g. cursor 0x60) when blink phase toggles.
-pub fn render_text_flash(mmu: &Mmu, flash_on: bool) {
+// Redraw only FLASH attribute cells (0x40..0x7F, e.g. cursor 0x60) using the 24-bit flash_rows mask.
+pub fn render_text_flash(mmu: &mut Mmu, flash_on: bool) {
     let text_mode: bool = mmu.is_text();
     let mixed_mode: bool = mmu.is_mixed();
     if !text_mode && !mixed_mode {
         return;
     }
-    let start_row: u16 = if text_mode { 0u16 } else { 20u16 };
-    let mut r: u16 = start_row;
-    while r < 24u16 {
+    let mut mask: u32 = mmu.text_flash_rows();
+    if !text_mode {
+        mask = mask & 0x00F00000u32; // MIXED mode: rows 20..23 only
+    }
+    while mask != 0u32 {
+        let r: u16 = ctz(mask) as u16;
+        mask = mask & (mask -% 1u32);
         let row_addr: u16 = TEXT_ROW_BASE[r];
+        let mut found: bool = false;
         let mut col: u16 = 0u16;
         while col < 40u16 {
             let ch: u8 = mmu.peek_main_ram(row_addr +% col);
             if (ch & 0xC0u8) == 0x40u8 {
                 draw_text_cell(r, col, ch, flash_on);
+                found = true;
             }
             col = col +% 1u16;
         }
-        r = r +% 1u16;
+        if !found {
+            mmu.clear_text_flash_row(r);
+        }
     }
 }
 

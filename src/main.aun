@@ -250,7 +250,7 @@ pub fn main() -> u16 {
 
         if unlikely((slice_tick & 63u16) == 0u16) {
             flash_on = !flash_on;
-            video_x68k::render_text_flash(&MMU, flash_on);
+            video_x68k::render_text_flash(&mut MMU, flash_on);
         }
 
         // Poll ROM IOCS keyboard every 4 slices (16,384 6502 cycles) to avoid 10MHz bus ROM stalls
