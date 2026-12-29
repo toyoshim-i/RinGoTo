@@ -399,16 +399,25 @@ fn main() {
         vm.run_steps(2_000_000);
         type_text(&mut vm, "RINGOTO\r", 400_000);
         vm.run_steps(8_000_000);
-        // Open ESC menu
+        // Open ESC menu, move cursor down 5 times (to SPEED), toggle SYNC -> TURBO
         type_text(&mut vm, "\x1b", 400_000);
         vm.run_steps(4_000_000);
+        type_text(&mut vm, "jjjjj ", 400_000);
+        vm.run_steps(2_000_000);
         let px1 = dump_gvram_page2_ppm(&mut vm, &PathBuf::from("build/menu_main.ppm"));
-        eprintln!("[menu] Main menu px={px1}");
-        // Open Drive 1 file browser
+        eprintln!("[menu] Main menu (after cursor move + TURBO toggle) px={px1}");
+        // Open Drive 1 file browser, move down twice & up once to test partial row redraw
         type_text(&mut vm, "1", 400_000);
         vm.run_steps(4_000_000);
+        type_text(&mut vm, "jjk", 400_000);
+        vm.run_steps(2_000_000);
         let px2 = dump_gvram_page2_ppm(&mut vm, &PathBuf::from("build/menu_browse.ppm"));
-        eprintln!("[menu] File browser px={px2}");
+        eprintln!("[menu] File browser (after jjk cursor move) px={px2}");
+        // Back to main menu and trigger Cold Reset (R)
+        type_text(&mut vm, "\x1br", 400_000);
+        vm.run_steps(12_000_000);
+        let px3 = dump_gvram_page2_ppm(&mut vm, &PathBuf::from("build/menu_reset.ppm"));
+        eprintln!("[menu] After Cold Reset px={px3}, VICON_R2=${:04X}", vm.bus.read_u16(0x00E8_2600, true).unwrap_or(0));
         return;
     }
 
