@@ -216,6 +216,38 @@ impl Mmu {
         addr_of(MAIN_LC_B1[0u16]) as u32
     }
 
+    pub fn aux_ram_ptr(&self) -> u32 {
+        addr_of(AUX_RAM[0u16]) as u32
+    }
+
+    pub fn aux_lc_hi_ptr(&self) -> u32 {
+        addr_of(AUX_LC_HI[0u16]) as u32
+    }
+
+    pub fn aux_lc_b1_ptr(&self) -> u32 {
+        addr_of(AUX_LC_B1[0u16]) as u32
+    }
+
+    pub fn is_lc_write_enabled(&self) -> bool {
+        self.sw.lc_write_ram
+    }
+
+    pub fn is_altzp(&self) -> bool {
+        self.sw.altzp
+    }
+
+    pub fn is_ramrd(&self) -> bool {
+        self.sw.ramrd
+    }
+
+    pub fn is_ramwrt(&self) -> bool {
+        self.sw.ramwrt
+    }
+
+    pub fn is_store80(&self) -> bool {
+        self.sw.store80
+    }
+
     pub fn is_any_aux_read(&self) -> bool {
         self.any_aux_read
     }
