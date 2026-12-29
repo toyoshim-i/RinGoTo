@@ -21,6 +21,7 @@ impl TextDirty {
         }
     }
 
+    #[hot]
     pub fn is_clean(&self) -> bool {
         self.bitmap == 0u32
     }
@@ -55,6 +56,7 @@ impl TextDirty {
         }
     }
 
+    #[hot]
     pub fn clear(&mut self) {
         self.bitmap = 0u32;
     }
@@ -76,6 +78,7 @@ impl HiresDirty {
         }
     }
 
+    #[hot]
     pub fn is_clean(&self) -> bool {
         (self.bitmap[0u16]
             | self.bitmap[1u16]
@@ -106,6 +109,7 @@ impl HiresDirty {
         }
     }
 
+    #[hot]
     pub fn clear(&mut self) {
         let mut w: u16 = 0u16;
         while w < 6u16 {

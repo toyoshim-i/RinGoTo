@@ -27,11 +27,17 @@ static mut FILBUF: [u8; 64];
 static mut CURDIR_BUF: [u8; 80];
 static mut TRACK_PROBE_BUF: [u8; 4096];
 
-// Directory listing storage (flat byte array avoids struct-array FieldAddr #1005)
+// Flat byte-array directory listing storage (96 entries x 24 bytes)
 static mut ENTRY_NAMES: [u8; 2304]; // 96 * 24 bytes
 static mut ENTRY_IS_DIR: [u8; 96];
 static mut ENTRY_COUNT: u16 = 0u16;
 static mut TURBO_MODE: bool = false;
+
+// Shift-add avoids 32-bit runtime mul32 (`idx * 24`) on MC68000 (TODO(aun#1023)).
+fn entry_name_off(idx: u16) -> u32 {
+    let i: u32 = idx as u32;
+    (i << 4u32) +% (i << 3u32)
+}
 
 pub fn is_turbo_requested() -> bool {
     TURBO_MODE
@@ -191,7 +197,7 @@ fn scan_directory() {
         let is_dir: bool = (atr & 0x10u8) != 0u8;
         let is_dot: bool = FILBUF[30u32] == b'.' && FILBUF[31u32] == 0u8;
         if is_dir && !is_dot {
-            let dst_base: u32 = (ENTRY_COUNT as u32) *% NAME_STRIDE;
+            let dst_base: u32 = entry_name_off(ENTRY_COUNT);
             let mut k: u32 = 0u32;
             while k < 23u32 {
                 let c: u8 = FILBUF[30u32 +% k];
@@ -213,7 +219,7 @@ fn scan_directory() {
     while r == 0i32 && ENTRY_COUNT < MAX_ENTRIES {
         let atr: u8 = FILBUF[21u32];
         if (atr & 0x10u8) == 0u8 && is_disk_image_entry() {
-            let dst_base: u32 = (ENTRY_COUNT as u32) *% NAME_STRIDE;
+            let dst_base: u32 = entry_name_off(ENTRY_COUNT);
             let mut k: u32 = 0u32;
             while k < 23u32 {
                 let c: u8 = FILBUF[30u32 +% k];
@@ -283,7 +289,7 @@ fn draw_browser_row(row: u16, idx: u16, is_sel: bool, clear_first: bool) {
         video_x68k::menu_draw_str(row, 3u16, addr_of(S_TAG_EJECT[0u16]) as u32, color);
         return;
     }
-    let name_ptr: u32 = addr_of(ENTRY_NAMES[0u16]) as u32 +% ((idx as u32) *% NAME_STRIDE);
+    let name_ptr: u32 = addr_of(ENTRY_NAMES[0u16]) as u32 +% entry_name_off(idx);
     if kind == ENTRY_DIR {
         video_x68k::menu_draw_str(row, 3u16, addr_of(S_TAG_DIR[0u16]) as u32, color);
         video_x68k::menu_draw_str(row, 9u16, name_ptr, color);
@@ -397,7 +403,7 @@ fn run_file_browser(mmu: &mut Mmu, drive: u8) {
                 }
                 return;
             }
-            let name_ptr: u32 = addr_of(ENTRY_NAMES[0u16]) as u32 +% ((sel as u32) *% NAME_STRIDE);
+            let name_ptr: u32 = addr_of(ENTRY_NAMES[0u16]) as u32 +% entry_name_off(sel);
             if kind == ENTRY_DIR {
                 let _r: i32 = dos::chdir(name_ptr);
                 scan_directory();

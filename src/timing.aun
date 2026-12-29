@@ -150,6 +150,7 @@ impl TimeKeeper {
     }
 
     // Determine next CPU slice budget (clamped to slice_limit).
+    #[hot]
     pub fn next_slice_budget(&self, mode: SyncMode) -> i16 {
         if mode == SyncMode::Turbo {
             return self.slice_limit;
@@ -166,6 +167,7 @@ impl TimeKeeper {
     }
 
     // Record consumed CPU cycles and advance emulated frame counter.
+    #[hot]
     pub fn consume(&mut self, cycles: u16) {
         let c: u32 = cycles as u32;
         self.total_cycles = self.total_cycles +% c;

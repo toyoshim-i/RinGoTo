@@ -204,10 +204,10 @@ pub fn vsync_ticks() -> u32 {
     let mut val: u32 = 0u32;
     unsafe {
         asm!(
-            "movea.l d1, a0\nmove.l (a0), d0",
-            in("d1") ptr,
+            "move.l (a0), d0",
+            in("a0") ptr,
             out("d0") val,
-            clobbers(a0)
+            clobbers()
         );
     }
     val

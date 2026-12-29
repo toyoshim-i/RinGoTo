@@ -5,7 +5,6 @@ target x68000 : m68k {
 }
 
 mod cpu6502;
-mod cpu6502_m68k;
 mod disk2;
 mod menu_x68k;
 mod mmu;
@@ -14,6 +13,9 @@ mod timing;
 mod video_dirty;
 mod video_x68k;
 mod x68k;
+// Place large inline-asm 6502 core last so main -> video/timing/iocs BSR stays within +/-32 KiB.
+// TODO(aun#1025): remove module-order dependency once aun-m68k performs call-graph .text ordering.
+mod cpu6502_m68k;
 
 use cpu6502::Cpu6502;
 use mmu::Mmu;
@@ -423,95 +425,104 @@ pub fn main() -> u16 {
     let mut prev_vdisp: bool = iocs::mfp_vdisp_active();
 
     loop {
-        let mut vsync_fired: bool = false;
         if likely(use_vsync_irq) {
             let cur_vsync: u32 = iocs::vsync_ticks();
-            if unlikely(cur_vsync != last_vsync) {
-                let mut delta: u32 = cur_vsync -% last_vsync;
-                if delta > 4u32 {
-                    delta = 4u32;
+            if likely(cur_vsync == last_vsync) {
+                let budget: i16 = tk.next_slice_budget(sync_mode);
+                if budget > 0i16 {
+                    let used: u16 = cpu6502_m68k::run_slice_fast(&mut CPU, &mut MMU, budget);
+                    tk.consume(used);
                 }
-                last_vsync = cur_vsync;
-                let mut d: u32 = 0u32;
-                while d < delta {
-                    sync_mode = tk.on_host_vsync(&mut SYNC_CTRL);
-                    d = d +% 1u32;
-                }
-                vsync_fired = true;
+                continue;
+            }
+            let mut delta: u32 = cur_vsync -% last_vsync;
+            if delta > 4u32 {
+                delta = 4u32;
+            }
+            last_vsync = cur_vsync;
+            let mut d: u32 = 0u32;
+            while d < delta {
+                sync_mode = tk.on_host_vsync(&mut SYNC_CTRL);
+                d = d +% 1u32;
             }
         } else {
             let cur_vdisp: bool = iocs::mfp_vdisp_active();
-            if prev_vdisp && !cur_vdisp {
-                sync_mode = tk.on_host_vsync(&mut SYNC_CTRL);
-                vsync_fired = true;
-            }
+            let fired: bool = prev_vdisp && !cur_vdisp;
             prev_vdisp = cur_vdisp;
+            if !fired {
+                let budget: i16 = tk.next_slice_budget(sync_mode);
+                if budget > 0i16 {
+                    let used: u16 = cpu6502_m68k::run_slice_fast(&mut CPU, &mut MMU, budget);
+                    tk.consume(used);
+                }
+                continue;
+            }
+            sync_mode = tk.on_host_vsync(&mut SYNC_CTRL);
         }
 
-        if unlikely(vsync_fired) {
-            video_x68k::render_video_dirty(&mut MMU, flash_on);
+        // Host VSYNC tick: flush dirty video, update FLASH blink (15 VSYNCs), and poll keyboard.
+        video_x68k::render_video_dirty(&mut MMU, flash_on);
 
-            flash_vsyncs = flash_vsyncs +% 1u16;
-            if unlikely(flash_vsyncs >= 15u16) {
-                flash_vsyncs = 0u16;
-                flash_on = !flash_on;
-                video_x68k::render_text_flash(&mut MMU, flash_on);
+        flash_vsyncs = flash_vsyncs +% 1u16;
+        if unlikely(flash_vsyncs >= 15u16) {
+            flash_vsyncs = 0u16;
+            flash_on = !flash_on;
+            video_x68k::render_text_flash(&mut MMU, flash_on);
+        }
+
+        if unlikely(iocs::b_keysns() != 0u32) {
+            let k: u16 = iocs::b_keyinp();
+            let scan: u8 = (k >> 8u16) as u8;
+            let mut ch: u8 = (k & 0x00FFu16) as u8;
+            if ch == 0x1Bu8 {
+                // ESC opens TVRAM overlay menu (disk browser, swap, WP, speed, reset, quit)
+                cpu6502_m68k::flush_fast_c0ec();
+                let act: u8 = menu_x68k::run_menu(&mut MMU, sync_mode == SyncMode::Turbo);
+                last_vsync = iocs::vsync_ticks();
+                prev_vdisp = iocs::mfp_vdisp_active();
+                tk.reset_debt();
+                SYNC_CTRL.set_turbo(menu_x68k::is_turbo_requested());
+                sync_mode = SYNC_CTRL.mode();
+                if act == menu_x68k::MENU_QUIT {
+                    break;
+                } else if act == menu_x68k::MENU_RESET {
+                    MMU.cold_reset();
+                    video_x68k::show_text_page();
+                    CPU.total_cycles = 0u32;
+                    CPU.reset(&mut MMU);
+                    cpu6502_m68k::sync_ctx(&MMU);
+                } else {
+                    // Refresh Slot 6 ROM visibility if user inserted a disk in the menu
+                    cpu6502_m68k::sync_ctx(&MMU);
+                }
+                continue;
             }
-
-            if unlikely(iocs::b_keysns() != 0u32) {
-                let k: u16 = iocs::b_keyinp();
-                let scan: u8 = (k >> 8u16) as u8;
-                let mut ch: u8 = (k & 0x00FFu16) as u8;
-                if ch == 0x1Bu8 {
-                    // ESC opens TVRAM overlay menu (disk browser, swap, WP, speed, reset, quit)
+            if ch == 0u8 {
+                if scan == 0x63u8 {
+                    // F1: swap Drive 1 and Drive 2 disks in-place
                     cpu6502_m68k::flush_fast_c0ec();
-                    let act: u8 = menu_x68k::run_menu(&mut MMU, sync_mode == SyncMode::Turbo);
-                    last_vsync = iocs::vsync_ticks();
-                    prev_vdisp = iocs::mfp_vdisp_active();
-                    tk.reset_debt();
-                    SYNC_CTRL.set_turbo(menu_x68k::is_turbo_requested());
-                    sync_mode = SYNC_CTRL.mode();
-                    if act == menu_x68k::MENU_QUIT {
-                        break;
-                    } else if act == menu_x68k::MENU_RESET {
-                        MMU.cold_reset();
-                        video_x68k::show_text_page();
-                        CPU.total_cycles = 0u32;
-                        CPU.reset(&mut MMU);
-                        cpu6502_m68k::sync_ctx(&MMU);
-                    } else {
-                        // Refresh Slot 6 ROM visibility if user inserted a disk in the menu
-                        cpu6502_m68k::sync_ctx(&MMU);
-                    }
-                    continue;
+                    MMU.swap_disks();
+                    menu_x68k::swap_drive_names();
+                } else if scan == 0x3Bu8 {
+                    // Left arrow -> Apple II BS ($08)
+                    ch = 0x08u8;
+                } else if scan == 0x3Cu8 {
+                    // Up arrow -> Apple IIe VT ($0B)
+                    ch = 0x0Bu8;
+                } else if scan == 0x3Du8 {
+                    // Right arrow -> Apple II NAK ($15)
+                    ch = 0x15u8;
+                } else if scan == 0x3Eu8 {
+                    // Down arrow -> Apple IIe LF ($0A)
+                    ch = 0x0Au8;
                 }
-                if ch == 0u8 {
-                    if scan == 0x63u8 {
-                        // F1: swap Drive 1 and Drive 2 disks in-place
-                        cpu6502_m68k::flush_fast_c0ec();
-                        MMU.swap_disks();
-                        menu_x68k::swap_drive_names();
-                    } else if scan == 0x3Bu8 {
-                        // Left arrow -> Apple II BS ($08)
-                        ch = 0x08u8;
-                    } else if scan == 0x3Cu8 {
-                        // Up arrow -> Apple IIe VT ($0B)
-                        ch = 0x0Bu8;
-                    } else if scan == 0x3Du8 {
-                        // Right arrow -> Apple II NAK ($15)
-                        ch = 0x15u8;
-                    } else if scan == 0x3Eu8 {
-                        // Down arrow -> Apple IIe LF ($0A)
-                        ch = 0x0Au8;
-                    }
+            }
+            if ch != 0u8 {
+                // Apple II Plus expects uppercase ASCII
+                if ch >= b'a' && ch <= b'z' {
+                    ch = ch -% 32u8;
                 }
-                if ch != 0u8 {
-                    // Apple II Plus expects uppercase ASCII
-                    if ch >= b'a' && ch <= b'z' {
-                        ch = ch -% 32u8;
-                    }
-                    MMU.press_key(ch);
-                }
+                MMU.press_key(ch);
             }
         }
 

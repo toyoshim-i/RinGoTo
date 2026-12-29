@@ -365,7 +365,7 @@ fn blit_hires_span_32(ram_ptr: u32, gvram_ptr: u32, lut_ptr: u32, count_flags: u
     unsafe {
         asm!(
             "
-            movem.l d4-d6/a2-a4, -(sp)
+            movem.l d4-d6/a2-a3, -(sp)
             movea.l d0, a0          ; ram_ptr (&MAIN_RAM[row_addr + start_col])
             movea.l d1, a1          ; gvram_ptr
             movea.l d2, a2          ; &HIRES_LUT[0]
@@ -421,7 +421,7 @@ __bhs_nr:
             move.w  d2, d1
             eori.w  #$0400, d6
             dbra    d4, __bhs_lp
-            movem.l (sp)+, d4-d6/a2-a4
+            movem.l (sp)+, d4-d6/a2-a3
             ",
             in("d0") ram_ptr,
             in("d1") gvram_ptr,
@@ -450,7 +450,7 @@ fn draw_text_cell(row: u16, col: u16, ch: u8, flash_on: bool) {
     let g_idx: u16 = ((ascii -% 0x20u8) as u16) | (if inverse { 64u16 } else { 0u16 });
 
     let src_ptr: u32 = (addr_of(TEXT_LUT[0u16]) as u32) +% ((g_idx as u32) << 7u32);
-    let x0: u32 = (ORIGIN_X +% (col *% 7u16)) as u32;
+    let x0: u32 = (ORIGIN_X +% ((col << 3u16) -% col)) as u32;
     let y0: u32 = (ORIGIN_Y +% (row << 3u16)) as u32;
     let dst_ptr: u32 = GVRAM_PAGE2 +% (y0 << 10u32) +% (x0 << 1u32);
     let dup_mixed: u32 = if row >= 20u16 { 1u32 } else { 0u32 };
@@ -464,7 +464,7 @@ fn draw_lores_cell(row: u16, col: u16, ch: u8) {
     let bot_c: u32 = ((ch >> 4u8) & 0x0Fu8) as u32;
     let top_pair: u32 = (top_c << 16u32) | top_c;
     let bot_pair: u32 = (bot_c << 16u32) | bot_c;
-    let x0: u32 = (ORIGIN_X +% (col *% 7u16)) as u32;
+    let x0: u32 = (ORIGIN_X +% ((col << 3u16) -% col)) as u32;
     let y0: u32 = (ORIGIN_Y +% (row << 3u16)) as u32;
     let dst_ptr: u32 = GVRAM_PAGE2 +% (y0 << 10u32) +% (x0 << 1u32);
     unsafe {
@@ -496,13 +496,35 @@ __dlc_b:
     }
 }
 
-fn hires_row_addr(base_addr: u16, y: u16) -> u16 {
-    let sub: u16 = (y & 7u16) << 10u16;
-    let mid: u16 = ((y >> 3u16) & 7u16) << 7u16;
-    let grp: u16 = if y >= 128u16 { 80u16 } else if y >= 64u16 { 40u16 } else { 0u16 };
-    base_addr +% sub +% mid +% grp
-}
+// Precomputed Apple II HIRES scanline offsets (0..191) relative to $2000/$4000
+const HIRES_ROW_OFF: [u16; 192] = [
+    0x0000u16, 0x0400u16, 0x0800u16, 0x0C00u16, 0x1000u16, 0x1400u16, 0x1800u16, 0x1C00u16,
+    0x0080u16, 0x0480u16, 0x0880u16, 0x0C80u16, 0x1080u16, 0x1480u16, 0x1880u16, 0x1C80u16,
+    0x0100u16, 0x0500u16, 0x0900u16, 0x0D00u16, 0x1100u16, 0x1500u16, 0x1900u16, 0x1D00u16,
+    0x0180u16, 0x0580u16, 0x0980u16, 0x0D80u16, 0x1180u16, 0x1580u16, 0x1980u16, 0x1D80u16,
+    0x0200u16, 0x0600u16, 0x0A00u16, 0x0E00u16, 0x1200u16, 0x1600u16, 0x1A00u16, 0x1E00u16,
+    0x0280u16, 0x0680u16, 0x0A80u16, 0x0E80u16, 0x1280u16, 0x1680u16, 0x1A80u16, 0x1E80u16,
+    0x0300u16, 0x0700u16, 0x0B00u16, 0x0F00u16, 0x1300u16, 0x1700u16, 0x1B00u16, 0x1F00u16,
+    0x0380u16, 0x0780u16, 0x0B80u16, 0x0F80u16, 0x1380u16, 0x1780u16, 0x1B80u16, 0x1F80u16,
+    0x0028u16, 0x0428u16, 0x0828u16, 0x0C28u16, 0x1028u16, 0x1428u16, 0x1828u16, 0x1C28u16,
+    0x00A8u16, 0x04A8u16, 0x08A8u16, 0x0CA8u16, 0x10A8u16, 0x14A8u16, 0x18A8u16, 0x1CA8u16,
+    0x0128u16, 0x0528u16, 0x0928u16, 0x0D28u16, 0x1128u16, 0x1528u16, 0x1928u16, 0x1D28u16,
+    0x01A8u16, 0x05A8u16, 0x09A8u16, 0x0DA8u16, 0x11A8u16, 0x15A8u16, 0x19A8u16, 0x1DA8u16,
+    0x0228u16, 0x0628u16, 0x0A28u16, 0x0E28u16, 0x1228u16, 0x1628u16, 0x1A28u16, 0x1E28u16,
+    0x02A8u16, 0x06A8u16, 0x0AA8u16, 0x0EA8u16, 0x12A8u16, 0x16A8u16, 0x1AA8u16, 0x1EA8u16,
+    0x0328u16, 0x0728u16, 0x0B28u16, 0x0F28u16, 0x1328u16, 0x1728u16, 0x1B28u16, 0x1F28u16,
+    0x03A8u16, 0x07A8u16, 0x0BA8u16, 0x0FA8u16, 0x13A8u16, 0x17A8u16, 0x1BA8u16, 0x1FA8u16,
+    0x0050u16, 0x0450u16, 0x0850u16, 0x0C50u16, 0x1050u16, 0x1450u16, 0x1850u16, 0x1C50u16,
+    0x00D0u16, 0x04D0u16, 0x08D0u16, 0x0CD0u16, 0x10D0u16, 0x14D0u16, 0x18D0u16, 0x1CD0u16,
+    0x0150u16, 0x0550u16, 0x0950u16, 0x0D50u16, 0x1150u16, 0x1550u16, 0x1950u16, 0x1D50u16,
+    0x01D0u16, 0x05D0u16, 0x09D0u16, 0x0DD0u16, 0x11D0u16, 0x15D0u16, 0x19D0u16, 0x1DD0u16,
+    0x0250u16, 0x0650u16, 0x0A50u16, 0x0E50u16, 0x1250u16, 0x1650u16, 0x1A50u16, 0x1E50u16,
+    0x02D0u16, 0x06D0u16, 0x0AD0u16, 0x0ED0u16, 0x12D0u16, 0x16D0u16, 0x1AD0u16, 0x1ED0u16,
+    0x0350u16, 0x0750u16, 0x0B50u16, 0x0F50u16, 0x1350u16, 0x1750u16, 0x1B50u16, 0x1F50u16,
+    0x03D0u16, 0x07D0u16, 0x0BD0u16, 0x0FD0u16, 0x13D0u16, 0x17D0u16, 0x1BD0u16, 0x1FD0u16,
+];
 
+#[specialize(page)]
 fn render_hires_page(mmu: &mut Mmu, page: u8) {
     let clean: bool = if page == 0u8 {
         mmu.is_hires1_main_clean()
@@ -512,8 +534,7 @@ fn render_hires_page(mmu: &mut Mmu, page: u8) {
     if clean {
         return;
     }
-    let ram_base: u16 = if page == 0u8 { 0x2000u16 } else { 0x4000u16 };
-    let main_ram_ptr: u32 = mmu.main_ram_ptr();
+    let page_ram_ptr: u32 = mmu.main_ram_ptr() +% (if page == 0u8 { 0x2000u32 } else { 0x4000u32 });
     let gvram_page: u32 = if page == 0u8 { GVRAM_PAGE0 } else { GVRAM_PAGE1 };
     let lut_ptr: u32 = addr_of(HIRES_LUT[0u16]) as u32;
 
@@ -524,33 +545,44 @@ fn render_hires_page(mmu: &mut Mmu, page: u8) {
         } else {
             mmu.hires2_main_bitmap_word(w)
         };
+        // Incremental bit scan with 16/8-bit skip avoids repeated 66-cycle/bit ctz(mask) (TODO(aun#1024)).
+        let mut y: u16 = w << 5u16;
         while mask != 0u32 {
-            let bit: u16 = ctz(mask) as u16;
-            mask = mask & (mask -% 1u32);
-            let y: u16 = (w << 5u16) +% bit;
-            let raw_min: u16 = if page == 0u8 {
-                mmu.hires1_main_min_col(y) as u16
-            } else {
-                mmu.hires2_main_min_col(y) as u16
-            };
-            let raw_max: u16 = if page == 0u8 {
-                mmu.hires1_main_max_col(y) as u16
-            } else {
-                mmu.hires2_main_max_col(y) as u16
-            };
-            // Expand by 1 byte on each side for Apple II HIRES adjacent-pixel color bleed
-            let start_col: u16 = if raw_min > 0u16 { raw_min -% 1u16 } else { 0u16 };
-            let end_col: u16 = if raw_max < 39u16 { raw_max +% 1u16 } else { 39u16 };
-            let row_addr: u16 = hires_row_addr(ram_base, y);
+            if (mask & 0x0000FFFFu32) == 0u32 {
+                mask = mask >> 16u32;
+                y = y +% 16u16;
+            }
+            if (mask & 0x000000FFu32) == 0u32 {
+                mask = mask >> 8u32;
+                y = y +% 8u16;
+            }
+            if (mask & 1u32) != 0u32 {
+                let raw_min: u16 = if page == 0u8 {
+                    mmu.hires1_main_min_col(y) as u16
+                } else {
+                    mmu.hires2_main_min_col(y) as u16
+                };
+                let raw_max: u16 = if page == 0u8 {
+                    mmu.hires1_main_max_col(y) as u16
+                } else {
+                    mmu.hires2_main_max_col(y) as u16
+                };
+                // Expand by 1 byte on each side for Apple II HIRES adjacent-pixel color bleed
+                let start_col: u16 = if raw_min > 0u16 { raw_min -% 1u16 } else { 0u16 };
+                let end_col: u16 = if raw_max < 39u16 { raw_max +% 1u16 } else { 39u16 };
+                let row_off: u16 = HIRES_ROW_OFF[y];
 
-            let ram_ptr: u32 = main_ram_ptr +% ((row_addr +% start_col) as u32);
-            let gx: u32 = (ORIGIN_X +% (start_col *% 7u16)) as u32;
-            let gvram_ptr: u32 = gvram_page +% (((ORIGIN_Y +% y) as u32) << 10u32) +% (gx << 1u32);
-            let mut cf: u32 = (end_col -% start_col) as u32;
-            if start_col == 0u16 { cf = cf | 0x0100u32; }
-            if end_col == 39u16 { cf = cf | 0x0200u32; }
-            if (start_col & 1u16) != 0u16 { cf = cf | 0x0400u32; }
-            blit_hires_span_32(ram_ptr, gvram_ptr, lut_ptr, cf);
+                let ram_ptr: u32 = page_ram_ptr +% ((row_off +% start_col) as u32);
+                let gx: u32 = (ORIGIN_X +% ((start_col << 3u16) -% start_col)) as u32;
+                let gvram_ptr: u32 = gvram_page +% (((ORIGIN_Y +% y) as u32) << 10u32) +% (gx << 1u32);
+                let mut cf: u32 = (end_col -% start_col) as u32;
+                if start_col == 0u16 { cf = cf | 0x0100u32; }
+                if end_col == 39u16 { cf = cf | 0x0200u32; }
+                if (start_col & 1u16) != 0u16 { cf = cf | 0x0400u32; }
+                blit_hires_span_32(ram_ptr, gvram_ptr, lut_ptr, cf);
+            }
+            mask = mask >> 1u32;
+            y = y +% 1u16;
         }
         w = w +% 1u16;
     }
@@ -578,23 +610,39 @@ pub fn render_video_dirty(mmu: &mut Mmu, flash_on: bool) {
 
     // 1. TEXT / LORES dirty rows -> Page 2 (+ Page 3 for rows 20..23)
     if !mmu.is_text_main_clean() {
+        let main_ram_ptr: u32 = mmu.main_ram_ptr();
         let mut mask: u32 = mmu.text_main_dirty_bitmap();
+        let mut r: u16 = 0u16;
         while mask != 0u32 {
-            let r: u16 = ctz(mask) as u16;
-            mask = mask & (mask -% 1u32);
-            let mut col: u16 = mmu.text_main_min_col(r) as u16;
-            let end: u16 = mmu.text_main_max_col(r) as u16;
-            let row_addr: u16 = TEXT_ROW_BASE[r];
-            let as_lores: bool = lores_mode && (!mixed_mode || r < 20u16);
-            while col <= end {
-                let ch: u8 = mmu.peek_main_ram(row_addr +% col);
-                if as_lores {
-                    draw_lores_cell(r, col, ch);
-                } else {
-                    draw_text_cell(r, col, ch, flash_on);
-                }
-                col = col +% 1u16;
+            if (mask & 0x0000FFFFu32) == 0u32 {
+                mask = mask >> 16u32;
+                r = r +% 16u16;
             }
+            if (mask & 0x000000FFu32) == 0u32 {
+                mask = mask >> 8u32;
+                r = r +% 8u16;
+            }
+            if (mask & 1u32) != 0u32 {
+                let mut col: u16 = mmu.text_main_min_col(r) as u16;
+                let end: u16 = mmu.text_main_max_col(r) as u16;
+                let row_ptr: u32 = main_ram_ptr +% (TEXT_ROW_BASE[r] as u32);
+                let as_lores: bool = lores_mode && (!mixed_mode || r < 20u16);
+                if as_lores {
+                    while col <= end {
+                        let ch: u8 = unsafe { mem_read_u8(row_ptr +% (col as u32)) };
+                        draw_lores_cell(r, col, ch);
+                        col = col +% 1u16;
+                    }
+                } else {
+                    while col <= end {
+                        let ch: u8 = unsafe { mem_read_u8(row_ptr +% (col as u32)) };
+                        draw_text_cell(r, col, ch, flash_on);
+                        col = col +% 1u16;
+                    }
+                }
+            }
+            mask = mask >> 1u32;
+            r = r +% 1u16;
         }
         mmu.clear_text_main_dirty();
     }
@@ -633,23 +681,38 @@ pub fn render_text_flash(mmu: &mut Mmu, flash_on: bool) {
     if !text_mode {
         mask = mask & 0x00F00000u32; // MIXED mode: rows 20..23 only
     }
+    if mask == 0u32 {
+        return;
+    }
+    let main_ram_ptr: u32 = mmu.main_ram_ptr();
+    let mut r: u16 = 0u16;
     while mask != 0u32 {
-        let r: u16 = ctz(mask) as u16;
-        mask = mask & (mask -% 1u32);
-        let row_addr: u16 = TEXT_ROW_BASE[r];
-        let mut found: bool = false;
-        let mut col: u16 = 0u16;
-        while col < 40u16 {
-            let ch: u8 = mmu.peek_main_ram(row_addr +% col);
-            if (ch & 0xC0u8) == 0x40u8 {
-                draw_text_cell(r, col, ch, flash_on);
-                found = true;
+        if (mask & 0x0000FFFFu32) == 0u32 {
+            mask = mask >> 16u32;
+            r = r +% 16u16;
+        }
+        if (mask & 0x000000FFu32) == 0u32 {
+            mask = mask >> 8u32;
+            r = r +% 8u16;
+        }
+        if (mask & 1u32) != 0u32 {
+            let row_ptr: u32 = main_ram_ptr +% (TEXT_ROW_BASE[r] as u32);
+            let mut found: bool = false;
+            let mut col: u16 = 0u16;
+            while col < 40u16 {
+                let ch: u8 = unsafe { mem_read_u8(row_ptr +% (col as u32)) };
+                if (ch & 0xC0u8) == 0x40u8 {
+                    draw_text_cell(r, col, ch, flash_on);
+                    found = true;
+                }
+                col = col +% 1u16;
             }
-            col = col +% 1u16;
+            if !found {
+                mmu.clear_text_flash_row(r);
+            }
         }
-        if !found {
-            mmu.clear_text_flash_row(r);
-        }
+        mask = mask >> 1u32;
+        r = r +% 1u16;
     }
 }
 
@@ -707,7 +770,7 @@ pub fn menu_draw_char(row: u16, col: u16, ch: u8, color: u8) {
         0u16
     };
     let font_off: u16 = glyph_idx << 3u16;
-    let y0: u32 = 8u32 +% ((row as u32) *% 10u32);
+    let y0: u32 = 8u32 +% (((row << 3u16) +% (row << 1u16)) as u32);
     let col32: u32 = col as u32;
     let p0_on: bool = (color & 1u8) != 0u8;
     let p1_on: bool = (color & 2u8) != 0u8;
@@ -740,7 +803,7 @@ pub fn menu_clear_row(row: u16) {
     if row >= 24u16 {
         return;
     }
-    let y0: u32 = 8u32 +% ((row as u32) *% 10u32);
+    let y0: u32 = 8u32 +% (((row << 3u16) +% (row << 1u16)) as u32);
     let mut dy: u32 = 0u32;
     while dy < 8u32 {
         let base: u32 = (y0 +% dy) << 7u32;

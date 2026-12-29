@@ -110,6 +110,7 @@ pub const APPLE_SLAB_BYTES: u32 = 143616u32;
 
 static mut APPLE_SLAB: [u8; 143872];
 static mut SLAB_ALIGN_OFF: u32 = 0u32;
+static mut SLAB_BASE_PTR: u32 = 0u32;
 
 fn slab_read(off: u32) -> u8 {
     APPLE_SLAB[SLAB_ALIGN_OFF +% off]
@@ -120,7 +121,7 @@ fn slab_write(off: u32, val: u8) {
 }
 
 fn slab_base_ptr() -> u32 {
-    (addr_of(APPLE_SLAB[0u16]) as u32) +% SLAB_ALIGN_OFF
+    SLAB_BASE_PTR
 }
 
 // Physical-memory-based dirty trackers (shared interface with VSYNC renderers)
@@ -147,9 +148,11 @@ pub struct Mmu {
 }
 
 impl Mmu {
+    #[cold]
     pub fn reset(&mut self) {
         let raw: u32 = addr_of(APPLE_SLAB[0u16]) as u32;
         SLAB_ALIGN_OFF = (256u32 -% (raw & 0xFFu32)) & 0xFFu32;
+        SLAB_BASE_PTR = raw +% SLAB_ALIGN_OFF;
         self.sw = SoftSwitches::new();
         disk2::slot6_reset();
         self.disk_cycle = 0u32;
@@ -220,9 +223,12 @@ __mmu_clr_ram_lp:
         addr_of(self.flash_rows) as u32
     }
 
+    // Keep out-of-line so 8 call sites in write_io do not duplicate 460 B of short-circuit logic.
+    #[inline(never)]
     fn update_aux_flags(&mut self) {
-        self.any_aux_read = self.sw.altzp || self.sw.ramrd || self.sw.store80;
-        self.any_aux_write = self.sw.altzp || self.sw.ramwrt || self.sw.store80;
+        let az_or_s80: bool = self.sw.altzp || self.sw.store80;
+        self.any_aux_read = az_or_s80 || self.sw.ramrd;
+        self.any_aux_write = az_or_s80 || self.sw.ramwrt;
     }
 
     pub fn disk2_rom_ptr(&self) -> u32 {
@@ -239,6 +245,7 @@ __mmu_clr_ram_lp:
         }
     }
 
+    #[cold]
     pub fn mount_disk_file(&mut self, drive: u8, handle: i32, is_po: bool, wp: bool) {
         disk2::slot6_mount_file(drive, handle, is_po, wp);
         if handle >= 0i32 && self.disk2_rom_loaded {
@@ -261,10 +268,12 @@ __mmu_clr_ram_lp:
         disk2::slot6_swap_drives();
     }
 
+    #[cold]
     pub fn close_all_disks(&mut self) {
         disk2::slot6_flush_and_close_all();
     }
 
+    #[cold]
     pub fn unmount_disk(&mut self, drive: u8) {
         disk2::slot6_unmount_drive(drive);
     }
@@ -514,40 +523,45 @@ __mmu_clr_ram_lp:
             self.sw.access_lc(reg, false);
             return 0u8;
         }
+        // TODO(aun#1025): isolate dense $10..$1F range so switch_detect emits an O(1) jump table.
+        if reg >= 0x10u8 && reg <= 0x1Fu8 {
+            return match reg {
+                0x10u8 => {
+                    self.sw.key_latch = self.sw.key_latch & 0x7Fu8;
+                    if self.sw.key_down { 0x80u8 } else { 0u8 }
+                }
+                0x11u8 => if self.sw.lc_bank2 { 0x80u8 } else { 0u8 },
+                0x12u8 => if self.sw.lc_read_ram { 0x80u8 } else { 0u8 },
+                0x13u8 => if self.sw.ramrd { 0x80u8 } else { 0u8 },
+                0x14u8 => if self.sw.ramwrt { 0x80u8 } else { 0u8 },
+                0x15u8 => if self.sw.intcxrom { 0x80u8 } else { 0u8 },
+                0x16u8 => if self.sw.altzp { 0x80u8 } else { 0u8 },
+                0x17u8 => if self.sw.slotc3rom { 0x80u8 } else { 0u8 },
+                0x18u8 => if self.sw.store80 { 0x80u8 } else { 0u8 },
+                0x19u8 => {
+                    // Apple IIe RDVBLBAR: bit 7 = 1 during active display (0..12479), 0 during VBL (12480..17029).
+                    let mut diff: u32 = self.disk_cycle -% self.vbl_frame_base;
+                    while diff >= 1703000u32 {
+                        self.vbl_frame_base = self.vbl_frame_base +% 1703000u32;
+                        diff = diff -% 1703000u32;
+                    }
+                    while diff >= 17030u32 {
+                        self.vbl_frame_base = self.vbl_frame_base +% 17030u32;
+                        diff = diff -% 17030u32;
+                    }
+                    if diff >= 12480u32 { 0x00u8 } else { 0x80u8 }
+                }
+                0x1Au8 => if self.sw.text { 0x80u8 } else { 0u8 },
+                0x1Bu8 => if self.sw.mixed { 0x80u8 } else { 0u8 },
+                0x1Cu8 => if self.sw.page2 { 0x80u8 } else { 0u8 },
+                0x1Du8 => if self.sw.hires { 0x80u8 } else { 0u8 },
+                0x1Eu8 => if self.sw.altcharset { 0x80u8 } else { 0u8 },
+                0x1Fu8 => if self.sw.col80 { 0x80u8 } else { 0u8 },
+                _ => 0u8,
+            };
+        }
         match reg {
             0x00u8 => self.sw.key_latch,
-            0x10u8 => {
-                self.sw.key_latch = self.sw.key_latch & 0x7Fu8;
-                if self.sw.key_down { 0x80u8 } else { 0u8 }
-            }
-            // IIe soft-switch readbacks ($C011-$C01F)
-            0x11u8 => if self.sw.lc_bank2 { 0x80u8 } else { 0u8 },
-            0x12u8 => if self.sw.lc_read_ram { 0x80u8 } else { 0u8 },
-            0x13u8 => if self.sw.ramrd { 0x80u8 } else { 0u8 },
-            0x14u8 => if self.sw.ramwrt { 0x80u8 } else { 0u8 },
-            0x15u8 => if self.sw.intcxrom { 0x80u8 } else { 0u8 },
-            0x16u8 => if self.sw.altzp { 0x80u8 } else { 0u8 },
-            0x17u8 => if self.sw.slotc3rom { 0x80u8 } else { 0u8 },
-            0x18u8 => if self.sw.store80 { 0x80u8 } else { 0u8 },
-            0x19u8 => {
-                // Apple IIe RDVBLBAR: bit 7 = 1 during active display (0..12479), 0 during VBL (12480..17029).
-                let mut diff: u32 = self.disk_cycle -% self.vbl_frame_base;
-                while diff >= 1703000u32 {
-                    self.vbl_frame_base = self.vbl_frame_base +% 1703000u32;
-                    diff = diff -% 1703000u32;
-                }
-                while diff >= 17030u32 {
-                    self.vbl_frame_base = self.vbl_frame_base +% 17030u32;
-                    diff = diff -% 17030u32;
-                }
-                if diff >= 12480u32 { 0x00u8 } else { 0x80u8 }
-            }
-            0x1Au8 => if self.sw.text { 0x80u8 } else { 0u8 },
-            0x1Bu8 => if self.sw.mixed { 0x80u8 } else { 0u8 },
-            0x1Cu8 => if self.sw.page2 { 0x80u8 } else { 0u8 },
-            0x1Du8 => if self.sw.hires { 0x80u8 } else { 0u8 },
-            0x1Eu8 => if self.sw.altcharset { 0x80u8 } else { 0u8 },
-            0x1Fu8 => if self.sw.col80 { 0x80u8 } else { 0u8 },
             // Speaker toggle
             0x30u8 => {
                 self.sw.speaker_toggles = self.sw.speaker_toggles +% 1u32;
@@ -575,24 +589,31 @@ __mmu_clr_ram_lp:
             self.sw.access_lc(reg, true);
             return;
         }
+        // TODO(aun#1025): isolate dense $00..$10 range so switch_detect emits an O(1) jump table.
+        if reg <= 0x10u8 {
+            match reg {
+                0x00u8 => { self.sw.store80 = false; self.update_aux_flags(); }
+                0x01u8 => { self.sw.store80 = true; self.update_aux_flags(); }
+                0x02u8 => { self.sw.ramrd = false; self.update_aux_flags(); }
+                0x03u8 => { self.sw.ramrd = true; self.update_aux_flags(); }
+                0x04u8 => { self.sw.ramwrt = false; self.update_aux_flags(); }
+                0x05u8 => { self.sw.ramwrt = true; self.update_aux_flags(); }
+                0x06u8 => { self.sw.intcxrom = false; }
+                0x07u8 => { self.sw.intcxrom = true; }
+                0x08u8 => { self.sw.altzp = false; self.update_aux_flags(); }
+                0x09u8 => { self.sw.altzp = true; self.update_aux_flags(); }
+                0x0Au8 => { self.sw.slotc3rom = false; }
+                0x0Bu8 => { self.sw.slotc3rom = true; }
+                0x0Cu8 => { self.sw.col80 = false; }
+                0x0Du8 => { self.sw.col80 = true; }
+                0x0Eu8 => { self.sw.altcharset = false; }
+                0x0Fu8 => { self.sw.altcharset = true; }
+                0x10u8 => { self.sw.key_latch = self.sw.key_latch & 0x7Fu8; }
+                _ => {}
+            }
+            return;
+        }
         match reg {
-            0x00u8 => { self.sw.store80 = false; self.update_aux_flags(); }
-            0x01u8 => { self.sw.store80 = true; self.update_aux_flags(); }
-            0x02u8 => { self.sw.ramrd = false; self.update_aux_flags(); }
-            0x03u8 => { self.sw.ramrd = true; self.update_aux_flags(); }
-            0x04u8 => { self.sw.ramwrt = false; self.update_aux_flags(); }
-            0x05u8 => { self.sw.ramwrt = true; self.update_aux_flags(); }
-            0x06u8 => { self.sw.intcxrom = false; }
-            0x07u8 => { self.sw.intcxrom = true; }
-            0x08u8 => { self.sw.altzp = false; self.update_aux_flags(); }
-            0x09u8 => { self.sw.altzp = true; self.update_aux_flags(); }
-            0x0Au8 => { self.sw.slotc3rom = false; }
-            0x0Bu8 => { self.sw.slotc3rom = true; }
-            0x0Cu8 => { self.sw.col80 = false; }
-            0x0Du8 => { self.sw.col80 = true; }
-            0x0Eu8 => { self.sw.altcharset = false; }
-            0x0Fu8 => { self.sw.altcharset = true; }
-            0x10u8 => { self.sw.key_latch = self.sw.key_latch & 0x7Fu8; }
             0x30u8 => { self.sw.speaker_toggles = self.sw.speaker_toggles +% 1u32; }
             0x50u8 => { self.sw.text = false; }
             0x51u8 => { self.sw.text = true; }
@@ -603,6 +624,48 @@ __mmu_clr_ram_lp:
             0x56u8 => { self.sw.hires = false; }
             0x57u8 => { self.sw.hires = true; }
             _ => {}
+        }
+    }
+
+    // TODO(aun#1025): outline cold video-dirty marking out of Mmu::write_u8 so non-video
+    // Main/Aux/LC writes avoid register-pressure spillover and 84-cycle movem.l saves.
+    #[inline(never)]
+    fn mark_main_video_dirty(&mut self, addr: u16, val: u8) {
+        if addr < 0x0800u16 {
+            let rc: u16 = decode_text_offset(addr -% 0x0400u16);
+            if rc != 0xFFFFu16 {
+                let row: u8 = (rc >> 8u16) as u8;
+                DIRTY_TEXT_MAIN.mark(row, (rc & 0x00FFu16) as u8);
+                if unlikely((val & 0xC0u8) == 0x40u8) {
+                    self.flash_rows = self.flash_rows | (1u32 << (row as u32));
+                }
+            }
+        } else if addr >= 0x2000u16 && addr < 0x4000u16 {
+            let rc: u16 = decode_hires_offset(addr -% 0x2000u16);
+            if rc != 0xFFFFu16 {
+                DIRTY_HIRES1_MAIN.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
+            }
+        } else if addr >= 0x4000u16 {
+            let rc: u16 = decode_hires_offset(addr -% 0x4000u16);
+            if rc != 0xFFFFu16 {
+                DIRTY_HIRES2_MAIN.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
+            }
+        }
+    }
+
+    // TODO(aun#1025): see mark_main_video_dirty.
+    #[inline(never)]
+    fn mark_aux_video_dirty(addr: u16) {
+        if addr >= 0x0400u16 && addr < 0x0800u16 {
+            let rc: u16 = decode_text_offset(addr -% 0x0400u16);
+            if rc != 0xFFFFu16 {
+                DIRTY_TEXT_AUX.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
+            }
+        } else if addr >= 0x2000u16 && addr < 0x4000u16 {
+            let rc: u16 = decode_hires_offset(addr -% 0x2000u16);
+            if rc != 0xFFFFu16 {
+                DIRTY_HIRES1_AUX.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
+            }
         }
     }
 
@@ -709,51 +772,24 @@ __mmu_clr_ram_lp:
         if likely(addr < 0xC000u16) {
             if unlikely(self.any_aux_write) {
                 if self.use_aux_for_write(addr) {
-                    let prev: u8 = slab_read(OFF_AUX_RAM +% (addr as u32));
-                    if prev == val {
+                    let off: u32 = SLAB_ALIGN_OFF +% OFF_AUX_RAM +% (addr as u32);
+                    if APPLE_SLAB[off] == val {
                         return;
                     }
-                    slab_write(OFF_AUX_RAM +% (addr as u32), val);
-                    if addr >= 0x0400u16 && addr < 0x0800u16 {
-                        let rc: u16 = decode_text_offset(addr -% 0x0400u16);
-                        if rc != 0xFFFFu16 {
-                            DIRTY_TEXT_AUX.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
-                        }
-                    } else if addr >= 0x2000u16 && addr < 0x4000u16 {
-                        let rc: u16 = decode_hires_offset(addr -% 0x2000u16);
-                        if rc != 0xFFFFu16 {
-                            DIRTY_HIRES1_AUX.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
-                        }
+                    APPLE_SLAB[off] = val;
+                    if unlikely(addr >= 0x0400u16 && addr < 0x4000u16) {
+                        Mmu::mark_aux_video_dirty(addr);
                     }
                     return;
                 }
             }
-            let prev: u8 = slab_read(OFF_MAIN_RAM +% (addr as u32));
-            if prev == val {
+            let off: u32 = SLAB_ALIGN_OFF +% OFF_MAIN_RAM +% (addr as u32);
+            if APPLE_SLAB[off] == val {
                 return;
             }
-            slab_write(OFF_MAIN_RAM +% (addr as u32), val);
+            APPLE_SLAB[off] = val;
             if unlikely(addr >= 0x0400u16 && addr < 0x6000u16) {
-                if addr < 0x0800u16 {
-                    let rc: u16 = decode_text_offset(addr -% 0x0400u16);
-                    if rc != 0xFFFFu16 {
-                        let row: u8 = (rc >> 8u16) as u8;
-                        DIRTY_TEXT_MAIN.mark(row, (rc & 0x00FFu16) as u8);
-                        if unlikely((val & 0xC0u8) == 0x40u8) {
-                            self.flash_rows = self.flash_rows | (1u32 << (row as u32));
-                        }
-                    }
-                } else if addr >= 0x2000u16 && addr < 0x4000u16 {
-                    let rc: u16 = decode_hires_offset(addr -% 0x2000u16);
-                    if rc != 0xFFFFu16 {
-                        DIRTY_HIRES1_MAIN.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
-                    }
-                } else if addr >= 0x4000u16 {
-                    let rc: u16 = decode_hires_offset(addr -% 0x4000u16);
-                    if rc != 0xFFFFu16 {
-                        DIRTY_HIRES2_MAIN.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
-                    }
-                }
+                self.mark_main_video_dirty(addr, val);
             }
             return;
         }

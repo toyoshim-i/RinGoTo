@@ -87,22 +87,52 @@ pub fn sync_ctx(mmu: &Mmu) {
     let hires: bool = mmu.is_hires();
     let s80_base: u32 = if page2 { aux_ram } else { main_ram };
     let aux_wr_active: bool = mmu.is_any_aux_write();
+    let txt_rb: u32 = if store80 { s80_base } else { rd_base };
+    let txt_wb: u32 = if store80 { s80_base } else { wr_base };
+    let h1_rb: u32 = if store80 && hires { s80_base } else { rd_base };
+    let h1_wb: u32 = if store80 && hires { s80_base } else { wr_base };
 
+    // Pages $02-$03 (non-video RAM)
     let mut p: u16 = 2u16;
+    while p < 0x04u16 {
+        let off: u32 = (p as u32) << 8u32;
+        FAST_MEM[RD_TBL_OFF +% p] = rd_base +% off;
+        FAST_MEM[WR_TBL_OFF +% p] = wr_base +% off;
+        p = p +% 1u16;
+    }
+    // Pages $04-$07 (TEXT/LORES page 1)
+    while p < 0x08u16 {
+        let off: u32 = (p as u32) << 8u32;
+        FAST_MEM[RD_TBL_OFF +% p] = txt_rb +% off;
+        FAST_MEM[WR_TBL_OFF +% p] = if aux_wr_active { SLOW_BIT } else { (txt_wb +% off) | SLOW_BIT };
+        p = p +% 1u16;
+    }
+    // Pages $08-$1F (non-video RAM)
+    while p < 0x20u16 {
+        let off: u32 = (p as u32) << 8u32;
+        FAST_MEM[RD_TBL_OFF +% p] = rd_base +% off;
+        FAST_MEM[WR_TBL_OFF +% p] = wr_base +% off;
+        p = p +% 1u16;
+    }
+    // Pages $20-$3F (HIRES page 1)
+    while p < 0x40u16 {
+        let off: u32 = (p as u32) << 8u32;
+        FAST_MEM[RD_TBL_OFF +% p] = h1_rb +% off;
+        FAST_MEM[WR_TBL_OFF +% p] = if aux_wr_active { SLOW_BIT } else { (h1_wb +% off) | SLOW_BIT };
+        p = p +% 1u16;
+    }
+    // Pages $40-$5F (HIRES page 2)
+    while p < 0x60u16 {
+        let off: u32 = (p as u32) << 8u32;
+        FAST_MEM[RD_TBL_OFF +% p] = rd_base +% off;
+        FAST_MEM[WR_TBL_OFF +% p] = if aux_wr_active { SLOW_BIT } else { (wr_base +% off) | SLOW_BIT };
+        p = p +% 1u16;
+    }
+    // Pages $60-$BF (non-video RAM)
     while p < 0xC0u16 {
         let off: u32 = (p as u32) << 8u32;
-        let is_txt: bool = p >= 0x04u16 && p < 0x08u16;
-        let is_h1: bool = p >= 0x20u16 && p < 0x40u16;
-        let is_h2: bool = p >= 0x40u16 && p < 0x60u16;
-        let rb: u32 = if store80 && (is_txt || (hires && is_h1)) { s80_base } else { rd_base };
-        let wb: u32 = if store80 && (is_txt || (hires && is_h1)) { s80_base } else { wr_base };
-        FAST_MEM[RD_TBL_OFF +% p] = rb +% off;
-        let wptr: u32 = wb +% off;
-        FAST_MEM[WR_TBL_OFF +% p] = if is_txt || is_h1 || is_h2 {
-            if aux_wr_active { SLOW_BIT } else { wptr | SLOW_BIT }
-        } else {
-            wptr
-        };
+        FAST_MEM[RD_TBL_OFF +% p] = rd_base +% off;
+        FAST_MEM[WR_TBL_OFF +% p] = wr_base +% off;
         p = p +% 1u16;
     }
 
@@ -124,32 +154,21 @@ pub fn sync_ctx(mmu: &Mmu) {
     let lc_rd: bool = mmu.is_lc_read_ram();
     let lc_wr: bool = mmu.is_lc_write_enabled();
     let lc_b2: bool = mmu.is_lc_bank2();
+    let d_rd_base: u32 = if !lc_rd { rom } else if lc_b2 { lc_hi } else { lc_b1 };
+    let d_wr_base: u32 = if !lc_wr { dummy_wr } else if lc_b2 { lc_hi } else { lc_b1 };
+    let e_rd_base: u32 = if lc_rd { lc_hi } else { rom };
 
     let mut d: u16 = 0u16;
     while d < 0x10u16 {
         let off: u32 = (d as u32) << 8u32;
-        let rptr: u32 = if !lc_rd {
-            rom +% off
-        } else if lc_b2 {
-            lc_hi +% off
-        } else {
-            lc_b1 +% off
-        };
-        let wptr: u32 = if !lc_wr {
-            dummy_wr
-        } else if lc_b2 {
-            lc_hi +% off
-        } else {
-            lc_b1 +% off
-        };
-        FAST_MEM[RD_TBL_OFF +% 0xD0u16 +% d] = rptr;
-        FAST_MEM[WR_TBL_OFF +% 0xD0u16 +% d] = wptr;
+        FAST_MEM[RD_TBL_OFF +% 0xD0u16 +% d] = d_rd_base +% off;
+        FAST_MEM[WR_TBL_OFF +% 0xD0u16 +% d] = if lc_wr { d_wr_base +% off } else { dummy_wr };
         d = d +% 1u16;
     }
     let mut e: u16 = 0x10u16;
     while e < 0x30u16 {
         let off: u32 = (e as u32) << 8u32;
-        FAST_MEM[RD_TBL_OFF +% 0xD0u16 +% e] = if lc_rd { lc_hi +% off } else { rom +% off };
+        FAST_MEM[RD_TBL_OFF +% 0xD0u16 +% e] = e_rd_base +% off;
         FAST_MEM[WR_TBL_OFF +% 0xD0u16 +% e] = if lc_wr { lc_hi +% off } else { dummy_wr };
         e = e +% 1u16;
     }
@@ -166,6 +185,7 @@ pub fn sync_ctx(mmu: &Mmu) {
     }
 }
 
+#[export("__fn_cpu6502_m68k__bridge_recalc_pc")]
 pub fn bridge_recalc_pc(virt_pc: u16) -> u32 {
     let page: u16 = virt_pc >> 8u16;
     let lo: u32 = (virt_pc & 0x00FFu16) as u32;
@@ -179,6 +199,7 @@ pub fn bridge_recalc_pc(virt_pc: u16) -> u32 {
     phys
 }
 
+#[export("__fn_cpu6502_m68k__bridge_slow_read")]
 pub fn bridge_slow_read(addr: u16, now_cycle: u32) -> u8 {
     flush_fast_c0ec();
     if likely(addr == 0xC0ECu16) {
@@ -194,23 +215,32 @@ pub fn bridge_slow_read(addr: u16, now_cycle: u32) -> u8 {
     }
     super::MMU.set_disk_cycle(now_cycle);
     let v: u8 = super::MMU.read_u8(addr);
-    if (addr >= 0xC050u16 && addr <= 0xC057u16) || (addr >= 0xC080u16 && addr <= 0xC08Fu16) {
+    // Only resync CPU page tables on LC switches ($C080-$C08F) or PAGE2/HIRES ($C054-$C057) when 80STORE is active.
+    if (addr >= 0xC080u16 && addr <= 0xC08Fu16)
+        || (super::MMU.is_store80() && addr >= 0xC054u16 && addr <= 0xC057u16)
+    {
         sync_ctx(&super::MMU);
     }
     v
 }
 
+#[export("__fn_cpu6502_m68k__bridge_slow_write")]
 pub fn bridge_slow_write(addr: u16, val: u8, now_cycle: u32) {
     flush_fast_c0ec();
     super::MMU.set_disk_cycle(now_cycle);
     super::MMU.write_u8(addr, val);
-    if addr >= 0xC000u16 && addr <= 0xC08Fu16 {
+    // Skip expensive sync_ctx on keyboard strobe ($C010), speaker ($C030), and non-80STORE display flips.
+    if (addr >= 0xC000u16 && addr <= 0xC009u16)
+        || (addr >= 0xC080u16 && addr <= 0xC08Fu16)
+        || (super::MMU.is_store80() && addr >= 0xC054u16 && addr <= 0xC057u16)
+    {
         sync_ctx(&super::MMU);
     }
 }
 
+#[export("__fn_cpu6502_m68k__bridge_bcd_adc")]
 pub fn bridge_bcd_adc(a: u8, val: u8, p: u8) -> u16 {
-    let c: u16 = if (p & FLAG_C) != 0u8 { 1u16 } else { 0u16 };
+    let c: u16 = (p & FLAG_C) as u16;
     let bin_sum: u16 = (a as u16) +% (val as u16) +% c;
     let mut lo: u16 = ((a & 0x0Fu8) as u16) +% ((val & 0x0Fu8) as u16) +% c;
     if lo > 9u16 {
@@ -238,9 +268,10 @@ pub fn bridge_bcd_adc(a: u8, val: u8, p: u8) -> u16 {
     ((np as u16) << 8u16) | (na as u16)
 }
 
+#[export("__fn_cpu6502_m68k__bridge_bcd_sbc")]
 pub fn bridge_bcd_sbc(a: u8, val: u8, p: u8) -> u16 {
-    let c: u16 = if (p & FLAG_C) != 0u8 { 1u16 } else { 0u16 };
-    let borrow: i16 = if c != 0u16 { 0i16 } else { 1i16 };
+    let c: u16 = (p & FLAG_C) as u16;
+    let borrow: i16 = (c ^ 1u16) as i16;
     let inv: u8 = val ^ 0xFFu8;
     let bin_diff: u16 = (a as u16) +% (inv as u16) +% c;
     let bin_res: u8 = (bin_diff & 0x00FFu16) as u8;
@@ -270,29 +301,9 @@ pub fn bridge_bcd_sbc(a: u8, val: u8, p: u8) -> u16 {
     ((np as u16) << 8u16) | (na as u16)
 }
 
-static mut BRIDGE_KEEP: u32 = 0u32;
-
 pub fn init_fast_core(cpu: &mut Cpu6502, mmu: &Mmu) {
     FAST_MEM[CTX_CPU_PTR] = addr_of(*cpu) as u32;
     sync_ctx(mmu);
-    if unlikely(BRIDGE_KEEP == 0xDEADBEEFu32) {
-        let a16: u16 = BRIDGE_KEEP as u16;
-        let b8: u8 = BRIDGE_KEEP as u8;
-        let c8: u8 = (BRIDGE_KEEP >> 8u32) as u8;
-        let d8: u8 = (BRIDGE_KEEP >> 16u32) as u8;
-        BRIDGE_KEEP = bridge_recalc_pc(a16) +% (bridge_slow_read(a16, BRIDGE_KEEP) as u32);
-        bridge_slow_write(a16, b8, BRIDGE_KEEP);
-        BRIDGE_KEEP = BRIDGE_KEEP +% (bridge_bcd_adc(b8, c8, d8) as u32) +% (bridge_bcd_sbc(b8, c8, d8) as u32);
-    }
-    if unlikely(BRIDGE_KEEP == 0xCAFEBABEu32) {
-        let a16: u16 = (BRIDGE_KEEP +% 1u32) as u16;
-        let b8: u8 = (BRIDGE_KEEP +% 2u32) as u8;
-        let c8: u8 = (BRIDGE_KEEP >> 4u32) as u8;
-        let d8: u8 = (BRIDGE_KEEP >> 12u32) as u8;
-        BRIDGE_KEEP = bridge_recalc_pc(a16) +% (bridge_slow_read(a16, BRIDGE_KEEP) as u32);
-        bridge_slow_write(a16, b8, BRIDGE_KEEP);
-        BRIDGE_KEEP = BRIDGE_KEEP +% (bridge_bcd_adc(b8, c8, d8) as u32) +% (bridge_bcd_sbc(b8, c8, d8) as u32);
-    }
 }
 
 pub fn run_slice_fast(cpu: &mut Cpu6502, mmu: &mut Mmu, budget: i16) -> u16 {
