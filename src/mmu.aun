@@ -6,8 +6,12 @@ use super::video_dirty::{
     HiresDirty, TextDirty, decode_hires_offset, decode_text_offset,
 };
 
-// Soft-switch flags (II Plus + IIe)
+// Soft-switch flags (II Plus + IIe); 4-byte fields first for natural alignment.
+#[align(4)]
 pub struct SoftSwitches {
+    // Speaker toggle counter (placeholder for event log)
+    speaker_toggles: u32,
+
     // Video modes
     text: bool,
     mixed: bool,
@@ -35,9 +39,6 @@ pub struct SoftSwitches {
     // Keyboard latch ($C000 / $C010)
     key_latch: u8,
     key_down: bool,
-
-    // Speaker toggle counter (placeholder for event log)
-    speaker_toggles: u32,
 }
 
 impl SoftSwitches {
@@ -129,6 +130,7 @@ static mut DIRTY_HIRES1_MAIN: HiresDirty;
 static mut DIRTY_HIRES2_MAIN: HiresDirty;
 static mut DIRTY_HIRES1_AUX: HiresDirty;
 
+#[align(4)]
 pub struct Mmu {
     sw: SoftSwitches,
     disk_cycle: u32,
@@ -139,6 +141,9 @@ pub struct Mmu {
     slot6_rom_enabled: bool,
     any_aux_read: bool,
     any_aux_write: bool,
+    _pad0: u8,
+    _pad1: u8,
+    _pad2: u8,
 }
 
 impl Mmu {

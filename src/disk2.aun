@@ -469,6 +469,7 @@ pub fn detect_prodos_order(track0: &[u8; 4096]) -> bool {
     track0[s4] == 0u8 && track0[s4 +% 1u16] == 0u8 && (track0[s4 +% 4u16] & 0xF0u8) == 0xF0u8
 }
 
+#[align(4)]
 pub struct Disk2Ctrl {
     base_cycle: u32,
     last_read_nibble_tick: u32,
@@ -496,6 +497,7 @@ pub struct Disk2Ctrl {
     active_slot0: u8,
     active_slot1: u8,
     latch: u8,
+    _pad: u8,
 }
 
 fn clear_pool_cache(pool: u8) {
@@ -539,6 +541,7 @@ impl Disk2Ctrl {
             active_slot0: 0u8,
             active_slot1: 4u8,
             latch: 0u8,
+            _pad: 0u8,
         }
     }
 

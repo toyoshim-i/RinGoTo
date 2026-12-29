@@ -30,7 +30,9 @@ static mut PREV_VICON_R2: u16 = 0u16;
 //   HIRES_LUT: 2,048 entries x 8 words (32 KB), indexed by
 //     (col_odd << 10) | (right_bit << 9) | (cur_b << 1) | left_bit
 //   TEXT_LUT: 128 glyphs (0..63 normal, 64..127 inverse) x 8 lines x 8 words (16 KB)
+#[align(16)]
 static mut HIRES_LUT: [u16; 16384];
+#[align(16)]
 static mut TEXT_LUT: [u16; 8192];
 
 // GVRAM 16-color 512x512 base addresses (1 pixel = 1 word, 512 words/line = 1024 bytes/line)

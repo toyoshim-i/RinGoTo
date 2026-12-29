@@ -5,6 +5,7 @@
 pub const TEXT_ROWS: u16 = 24u16;
 pub const HIRES_ROWS: u16 = 192u16;
 
+#[align(4)]
 pub struct TextDirty {
     bitmap: u32,           // bits 0..23: dirty row flags
     min_col: [u8; 24],
@@ -59,6 +60,7 @@ impl TextDirty {
     }
 }
 
+#[align(4)]
 pub struct HiresDirty {
     bitmap: [u32; 6],      // 192 bits: 6 x 32-bit words
     min_col: [u8; 192],

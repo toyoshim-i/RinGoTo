@@ -82,15 +82,17 @@ pub machine SyncCtrl {
     }
 }
 
+#[align(4)]
 pub struct TimeKeeper {
     total_cycles: u32,
     debt_cycles: i32,
-    frac_acc: u16,
     ration_int: i32,
-    ration_frac: u16,
-    slice_limit: i16,
     emu_frames: u32,
     frame_rem: u32,
+    frac_acc: u16,
+    ration_frac: u16,
+    slice_limit: i16,
+    _pad: u16,
 }
 
 impl TimeKeeper {
@@ -98,12 +100,13 @@ impl TimeKeeper {
         Self {
             total_cycles: 0u32,
             debt_cycles: 0i32,
-            frac_acc: 0u16,
             ration_int: RATION_31KHZ_INT,
-            ration_frac: RATION_31KHZ_FRAC,
-            slice_limit: slice_limit,
             emu_frames: 0u32,
             frame_rem: 0u32,
+            frac_acc: 0u16,
+            ration_frac: RATION_31KHZ_FRAC,
+            slice_limit: slice_limit,
+            _pad: 0u16,
         }
     }
 
@@ -111,12 +114,13 @@ impl TimeKeeper {
         Self {
             total_cycles: 0u32,
             debt_cycles: 0i32,
-            frac_acc: 0u16,
             ration_int: RATION_384X256_INT,
-            ration_frac: RATION_384X256_FRAC,
-            slice_limit: slice_limit,
             emu_frames: 0u32,
             frame_rem: 0u32,
+            frac_acc: 0u16,
+            ration_frac: RATION_384X256_FRAC,
+            slice_limit: slice_limit,
+            _pad: 0u16,
         }
     }
 

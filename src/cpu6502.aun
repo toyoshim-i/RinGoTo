@@ -70,6 +70,7 @@ const NZ_TABLE: [u8; 256] = [
 ];
 
 // Even-aligned 16-byte power-of-2 struct for fast native m68k MOVE.W/MOVE.L access.
+#[align(4)]
 pub struct Cpu6502 {
     total_cycles: u32,  // offset 0 (4B, even)
     pc: u16,            // offset 4 (2B, even)
