@@ -14,6 +14,9 @@ pub const MENU_QUIT: u8 = 2u8;
 
 const MAX_ENTRIES: u16 = 96u16;
 const NAME_STRIDE: u32 = 24u32;
+const ENTRY_FILE: u8 = 0u8;
+const ENTRY_DIR: u8 = 1u8;
+const ENTRY_EJECT: u8 = 2u8;
 
 // Current mounted disk display names (for menu status)
 static mut DRIVE1_NAME: [u8; 24];
@@ -90,6 +93,9 @@ const S_BROWSE_D2: [u8; 36] = [
     b'(', b'E', b'S', b'C', b':', b'B', b'A', b'C', b'K', b')', b' ', 0u8,
 ];
 const S_TAG_DIR: [u8; 7] = [b'<', b'D', b'I', b'R', b'>', b' ', 0u8];
+const S_TAG_EJECT: [u8; 16] = [
+    b'<', b'E', b'J', b'E', b'C', b'T', b'>', b' ', b'(', b'E', b'M', b'P', b'T', b'Y', b')', 0u8,
+];
 const S_NO_FILES: [u8; 18] = [
     b'(', b'N', b'O', b' ', b'.', b'D', b'S', b'K', b' ', b'F', b'I', b'L',
     b'E', b'S', b' ', b' ', b')', 0u8,
@@ -171,7 +177,10 @@ fn is_disk_image_entry() -> bool {
 }
 
 fn scan_directory() {
-    ENTRY_COUNT = 0u16;
+    // Entry 0 is always <EJECT> (EMPTY) so the user can unmount a drive directly from the browser.
+    ENTRY_NAMES[0u32] = 0u8;
+    ENTRY_IS_DIR[0u32] = ENTRY_EJECT;
+    ENTRY_COUNT = 1u16;
     let fb_ptr: u32 = addr_of(FILBUF[0u16]) as u32;
     let pat_ptr: u32 = addr_of(S_WILDCARD[0u16]) as u32;
 
@@ -193,7 +202,7 @@ fn scan_directory() {
                 k = k +% 1u32;
             }
             ENTRY_NAMES[dst_base +% 23u32] = 0u8;
-            ENTRY_IS_DIR[ENTRY_COUNT as u32] = 1u8;
+            ENTRY_IS_DIR[ENTRY_COUNT as u32] = ENTRY_DIR;
             ENTRY_COUNT = ENTRY_COUNT +% 1u16;
         }
         r = dos::nfiles(fb_ptr);
@@ -215,7 +224,7 @@ fn scan_directory() {
                 k = k +% 1u32;
             }
             ENTRY_NAMES[dst_base +% 23u32] = 0u8;
-            ENTRY_IS_DIR[ENTRY_COUNT as u32] = 0u8;
+            ENTRY_IS_DIR[ENTRY_COUNT as u32] = ENTRY_FILE;
             ENTRY_COUNT = ENTRY_COUNT +% 1u16;
         }
         r = dos::nfiles(fb_ptr);
@@ -261,17 +270,21 @@ fn draw_browser_row(row: u16, idx: u16, is_sel: bool, clear_first: bool) {
     if clear_first {
         video_x68k::menu_clear_row(row);
     }
-    let is_dir: bool = ENTRY_IS_DIR[idx as u32] != 0u8;
+    let kind: u8 = ENTRY_IS_DIR[idx as u32];
     let color: u8 = if is_sel {
         3u8
-    } else if is_dir {
+    } else if kind != ENTRY_FILE {
         2u8
     } else {
         1u8
     };
     video_x68k::menu_draw_char(row, 1u16, if is_sel { b'>' } else { b' ' }, color);
+    if kind == ENTRY_EJECT {
+        video_x68k::menu_draw_str(row, 3u16, addr_of(S_TAG_EJECT[0u16]) as u32, color);
+        return;
+    }
     let name_ptr: u32 = addr_of(ENTRY_NAMES[0u16]) as u32 +% ((idx as u32) *% NAME_STRIDE);
-    if is_dir {
+    if kind == ENTRY_DIR {
         video_x68k::menu_draw_str(row, 3u16, addr_of(S_TAG_DIR[0u16]) as u32, color);
         video_x68k::menu_draw_str(row, 9u16, name_ptr, color);
     } else {
@@ -374,8 +387,18 @@ fn run_file_browser(mmu: &mut Mmu, drive: u8) {
             if ENTRY_COUNT == 0u16 {
                 continue;
             }
+            let kind: u8 = ENTRY_IS_DIR[sel as u32];
+            if kind == ENTRY_EJECT {
+                mmu.unmount_disk(drive);
+                if drive == 0u8 {
+                    DRIVE1_NAME[0u32] = 0u8;
+                } else {
+                    DRIVE2_NAME[0u32] = 0u8;
+                }
+                return;
+            }
             let name_ptr: u32 = addr_of(ENTRY_NAMES[0u16]) as u32 +% ((sel as u32) *% NAME_STRIDE);
-            if ENTRY_IS_DIR[sel as u32] != 0u8 {
+            if kind == ENTRY_DIR {
                 let _r: i32 = dos::chdir(name_ptr);
                 scan_directory();
                 sel = 0u16;

@@ -136,6 +136,7 @@ pub struct Mmu {
     flash_rows: u32,
     flat_mode: bool,
     disk2_rom_loaded: bool,
+    slot6_rom_enabled: bool,
     any_aux_read: bool,
     any_aux_write: bool,
 }
@@ -151,6 +152,7 @@ impl Mmu {
         self.flash_rows = 0u32;
         self.flat_mode = false;
         self.disk2_rom_loaded = false;
+        self.slot6_rom_enabled = false;
         self.any_aux_read = false;
         self.any_aux_write = false;
         DIRTY_TEXT_MAIN.clear();
@@ -180,6 +182,9 @@ __mmu_clr_ram_lp:
         }
         self.sw = SoftSwitches::new();
         disk2::slot6_soft_reset();
+        // Hide Slot 6 Boot ROM at Cold Reset if both drives are empty so ROM BASIC boots cleanly
+        self.slot6_rom_enabled = self.disk2_rom_loaded
+            && (disk2::slot6_is_inserted(0u8) || disk2::slot6_is_inserted(1u8));
         self.disk_cycle = 0u32;
         self.vbl_frame_base = 0u32;
         self.flash_rows = 0u32;
@@ -229,10 +234,16 @@ __mmu_clr_ram_lp:
 
     pub fn mount_disk_file(&mut self, drive: u8, handle: i32, is_po: bool, wp: bool) {
         disk2::slot6_mount_file(drive, handle, is_po, wp);
+        if handle >= 0i32 && self.disk2_rom_loaded {
+            self.slot6_rom_enabled = true;
+        }
     }
 
     pub fn set_disk_inserted(&mut self, drive: u8, inserted: bool) {
         disk2::slot6_set_inserted(drive, inserted);
+        if inserted && self.disk2_rom_loaded {
+            self.slot6_rom_enabled = true;
+        }
     }
 
     pub fn set_disk_write_protect(&mut self, drive: u8, wp: bool) {
@@ -331,11 +342,10 @@ __mmu_clr_ram_lp:
         self.sw.lc_bank2
     }
 
-    // Slot 6 Disk II Boot ROM ($C600-$C6FF) is only exposed when DISK2.ROM is loaded AND at
-    // least one disk is inserted, so launching with no disks boots straight into ROM BASIC
-    // while inserting a disk later via the ESC menu immediately enables PR#6 / Reset booting.
+    // Slot 6 Disk II Boot ROM ($C600-$C6FF) stays active across mid-game disk ejects and is
+    // hidden only on startup / Cold Reset when both drives are empty (booting straight to ROM BASIC).
     pub fn is_disk2_rom_loaded(&self) -> bool {
-        self.disk2_rom_loaded && (disk2::slot6_is_inserted(0u8) || disk2::slot6_is_inserted(1u8))
+        self.slot6_rom_enabled
     }
 
     pub fn key_latch_ptr(&self) -> u32 {
