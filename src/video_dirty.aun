@@ -126,16 +126,30 @@ impl HiresDirty {
 }
 
 // Decode Apple II TEXT/LORES offset (0x000..0x3FF) to (row, col).
-// Returns row = 255 for screen-hole addresses (col >= 40).
+// Returns 0xFFFF for screen-hole addresses (col >= 40).
+// Division-free (avoids 2x ~140-cycle m68k divu.w on every video RAM write).
 pub fn decode_text_offset(offset: u16) -> u16 {
     let off: u16 = offset & 0x03FFu16;
-    let group: u16 = (off & 0x007Fu16) / 40u16;
-    let col: u16 = (off & 0x007Fu16) % 40u16;
-    if group >= 3u16 {
+    let low: u16 = off & 0x007Fu16;
+    if low >= 120u16 {
         return 0xFFFFu16; // screen hole
     }
+    let group: u16 = if low >= 80u16 {
+        2u16
+    } else if low >= 40u16 {
+        1u16
+    } else {
+        0u16
+    };
+    let col: u16 = if group == 2u16 {
+        low -% 80u16
+    } else if group == 1u16 {
+        low -% 40u16
+    } else {
+        low
+    };
     let subrow: u16 = (off >> 7u16) & 0x0007u16;
-    let row: u16 = (group *% 8u16) +% subrow;
+    let row: u16 = (group << 3u16) +% subrow;
     (row << 8u16) | col
 }
 

@@ -316,8 +316,8 @@ fn draw_hires_byte(page: u8, y: u16, col: u16, prev_b: u8, cur_b: u8, next_b: u8
     let left_bit: u16 = ((prev_b >> 6u8) & 1u8) as u16;
     let mid_bits: u16 = (cur_b & 0x7Fu8) as u16;
     let right_bit: u16 = (next_b & 1u8) as u16;
-    // 9-bit window: bit 0 = left neighbor, bits 1..7 = cur_b[0..6], bit 8 = right neighbor
-    let win: u16 = left_bit | (mid_bits << 1u16) | (right_bit << 8u16);
+    // 9-bit sliding window: bit 0 = left neighbor, bit 1 = current pixel, bit 2 = right neighbor
+    let mut win: u16 = left_bit | (mid_bits << 1u16) | (right_bit << 8u16);
     let hi_pal: bool = (cur_b & 0x80u8) != 0u8;
     let even_c: u16 = if hi_pal { 6u16 } else { 3u16 };  // Blue / Purple
     let odd_c: u16 = if hi_pal { 9u16 } else { 12u16 };  // Orange / Green
@@ -326,28 +326,40 @@ fn draw_hires_byte(page: u8, y: u16, col: u16, prev_b: u8, cur_b: u8, next_b: u8
     let dst_base: u32 = (((ORIGIN_Y +% y) as u32) << 9u32) +% x0;
     let mut x_odd: bool = ((col *% 7u16) & 1u16) != 0u16;
 
+    // Hoist page branch outside the 7-pixel loop and shift window by 1 (eliminates 3x variable shifts/px)
     let mut k: u32 = 0u32;
-    while k < 7u32 {
-        let shift: u16 = (k as u16) +% 1u16;
-        let cur_on: bool = ((win >> shift) & 1u16) != 0u16;
-        let px: u16 = if !cur_on {
-            0u16
-        } else if (((win >> (shift -% 1u16)) & 1u16) != 0u16)
-            || (((win >> (shift +% 1u16)) & 1u16) != 0u16)
-        {
-            15u16 // Adjacent ON -> White
-        } else if x_odd {
-            odd_c
-        } else {
-            even_c
-        };
-        if page == 0u8 {
+    if page == 0u8 {
+        while k < 7u32 {
+            let px: u16 = if (win & 2u16) == 0u16 {
+                0u16
+            } else if (win & 5u16) != 0u16 {
+                15u16 // Adjacent ON (bit 0 or bit 2) -> White
+            } else if x_odd {
+                odd_c
+            } else {
+                even_c
+            };
             GVRAM_P0[dst_base +% k] = px;
-        } else {
-            GVRAM_P1[dst_base +% k] = px;
+            win = win >> 1u16;
+            x_odd = !x_odd;
+            k = k +% 1u32;
         }
-        x_odd = !x_odd;
-        k = k +% 1u32;
+    } else {
+        while k < 7u32 {
+            let px: u16 = if (win & 2u16) == 0u16 {
+                0u16
+            } else if (win & 5u16) != 0u16 {
+                15u16
+            } else if x_odd {
+                odd_c
+            } else {
+                even_c
+            };
+            GVRAM_P1[dst_base +% k] = px;
+            win = win >> 1u16;
+            x_odd = !x_odd;
+            k = k +% 1u32;
+        }
     }
 }
 
@@ -451,9 +463,14 @@ pub fn render_video_dirty(mmu: &mut Mmu, flash_on: bool) {
         mmu.clear_text_main_dirty();
     }
 
-    // 2. HIRES PAGE1 & PAGE2 dirty rows -> Page 0 / Page 1
-    render_hires_page(mmu, 0u8);
-    render_hires_page(mmu, 1u8);
+    // 2. Render only the currently visible HIRES page (hidden page retains dirty bits until shown)
+    if !text_mode && hires_mode {
+        if !page2_mode {
+            render_hires_page(mmu, 0u8);
+        } else {
+            render_hires_page(mmu, 1u8);
+        }
+    }
 
     // 3. Switch displayed GVRAM pages via VICON_R2 (zero redraw for HIRES/TEXT/PAGE2/MIXED switch)
     let want_r2: u16 = if text_mode || !hires_mode {
