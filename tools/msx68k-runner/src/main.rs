@@ -25,7 +25,9 @@ fn x68k_scancode(ch: u8) -> Option<(u8, bool)> {
         b'0' => Some((0x0B, false)),
         b'-' => Some((0x0C, false)),
         b'=' => Some((0x0C, true)),           // Shift + '-' -> '=' on X68000 JIS
-        b'.' => Some((0x33, false)),
+        b'.' => Some((0x32, false)),
+        b'/' => Some((0x33, false)),
+        b'_' => Some((0x34, true)),           // Shift + '\' (ro) -> '_' on X68000 JIS
         b':' => Some((0x28, false)),
         b'+' => Some((0x27, true)),           // Shift + ';' -> '+' on X68000 JIS
         b'A' | b'a' => Some((0x1E, false)),
@@ -249,6 +251,79 @@ fn make_bluescsi_hda(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--run-hda") {
+        let hda_path = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("build/HD5_1024.hda"));
+        let cmd = args.get(3).map(String::as_str).unwrap_or("RINGOTO WIZBOOT.DSK WIZUSER.DSK");
+        let out_ppm = PathBuf::from(args.get(4).map(String::as_str).unwrap_or("/tmp/hda_run.ppm"));
+        let rounds: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(18);
+        let ipl = std::fs::read("roms/IPLROM.DAT").expect("read IPLROM.DAT");
+        let cgrom = std::fs::read("roms/CGROM.DAT").expect("read CGROM.DAT");
+        let human = std::fs::read("disks/HUMAN302.XDF").expect("read HUMAN302.XDF");
+        let hda = std::fs::read(&hda_path).expect("read HDA");
+
+        let mut vm = X68kVm::new(
+            VmConfig::app_vm()
+                .with_speed_mode(CpuSpeedMode::Burst)
+                .with_ram_mb(4),
+        );
+        vm.bus.load_ipl_rom(&ipl);
+        vm.bus.load_cgrom(&cgrom);
+        assert!(vm.bus.insert_floppy(0, human, false));
+        assert!(vm.bus.insert_scsi_hdd(5, hda));
+        vm.bus.set_boot_from_scsi(false);
+        vm.reset().unwrap();
+
+        vm.run_steps(18_000_000);
+        type_text(&mut vm, "C:\r", 400_000);
+        vm.run_steps(2_000_000);
+        eprintln!("[run-hda] Typing: {cmd}");
+        type_text(&mut vm, &format!("{cmd}\r"), 400_000);
+
+        for r in 0..rounds {
+            vm.run_steps(20_000_000);
+            let px = dump_gvram_page2_ppm(&mut vm, &out_ppm);
+            // Inspect RINGOTO globals via a5/a4
+            let rd32 = |vm: &mut X68kVm, a: u32| -> u32 {
+                let b0 = vm.bus.read_u8(a, true).unwrap_or(0) as u32;
+                let b1 = vm.bus.read_u8(a + 1, true).unwrap_or(0) as u32;
+                let b2 = vm.bus.read_u8(a + 2, true).unwrap_or(0) as u32;
+                let b3 = vm.bus.read_u8(a + 3, true).unwrap_or(0) as u32;
+                (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+            };
+            let a4 = vm.cpu_state.a[4];
+            let a5 = vm.cpu_state.a[5];
+            let aun_a5 = if a5 == a4.wrapping_add(1024) { rd32(&mut vm, a4.wrapping_sub(64)) } else { a5 };
+            let bss_base = aun_a5.wrapping_sub(32768);
+            let data_base = bss_base.wrapping_sub(68);
+            let a_pc = ((vm.bus.read_u8(data_base + 4, true).unwrap_or(0) as u16) << 8)
+                | (vm.bus.read_u8(data_base + 5, true).unwrap_or(0) as u16);
+            let a_cyc = rd32(&mut vm, data_base);
+            let has_d1 = vm.bus.read_u8(aun_a5.wrapping_sub(32232), true).unwrap_or(0);
+            let has_d2 = vm.bus.read_u8(aun_a5.wrapping_sub(32231), true).unwrap_or(0);
+            let mut arg1 = Vec::new();
+            for k in 0..24u32 {
+                let c = vm.bus.read_u8(aun_a5.wrapping_sub(31922) + k, true).unwrap_or(0);
+                if c == 0 { break; }
+                arg1.push(c);
+            }
+            let mut trk0 = String::new();
+            for k in 0..8u32 {
+                let b = vm.bus.read_u8(aun_a5.wrapping_sub(24018) + k, true).unwrap_or(0);
+                trk0.push_str(&format!("{b:02X}"));
+            }
+            let h0 = rd32(&mut vm, data_base + 28 + 8) as i32;
+            let h1 = rd32(&mut vm, data_base + 28 + 12) as i32;
+            let ht0 = vm.bus.read_u8(data_base + 28 + 18, true).unwrap_or(0);
+            let mot = vm.bus.read_u8(data_base + 28 + 21, true).unwrap_or(0);
+            eprintln!(
+                "[run-hda] round {:2}/{}: m68k_PC=${:06X} 6502_PC=${:04X} cyc={} has=({},{}) arg1={:?} h=({},{}) ht0={} mot={} trk0={} px={}",
+                r + 1, rounds, vm.cpu_state.pc, a_pc, a_cyc, has_d1, has_d2,
+                String::from_utf8_lossy(&arg1), h0, h1, ht0, mot, trk0, px
+            );
+        }
+        return;
+    }
+
     if args.get(1).map(String::as_str) == Some("--verify-hda") {
         let hda_path = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("build/HD5_1024.hda"));
         let ipl = std::fs::read("roms/IPLROM.DAT").expect("read IPLROM.DAT");
