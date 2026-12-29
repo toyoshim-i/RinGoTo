@@ -39,6 +39,10 @@ const CTX_C0EC_PTR: u16      = 7u16;  // -36(a4)
 const CTX_C0EC_BASE_CYC: u16 = 8u16;  // -32(a4)
 const CTX_C0EC_BASE_POS: u16 = 9u16;  // -28(a4)
 const CTX_C0EC_HAS_READ: u16 = 10u16; // -24(a4)
+const CTX_DIRTY_TEXT: u16    = 11u16; // -20(a4)
+const CTX_DIRTY_H1: u16      = 12u16; // -16(a4)
+const CTX_DIRTY_H2: u16      = 13u16; // -12(a4)
+const CTX_FLASH_ROWS: u16    = 14u16; // -8(a4)
 
 const RD_TBL_OFF: u16 = 16u16;
 const WR_TBL_OFF: u16 = 272u16;
@@ -66,6 +70,10 @@ pub fn sync_ctx(mmu: &Mmu) {
     FAST_MEM[CTX_ZP_BASE] = zp_base;
     FAST_MEM[CTX_STACK_BASE] = zp_base +% 0x0100u32;
     FAST_MEM[CTX_KEY_LATCH] = mmu.key_latch_ptr();
+    FAST_MEM[CTX_DIRTY_TEXT] = mmu.dirty_text_main_ptr();
+    FAST_MEM[CTX_DIRTY_H1] = mmu.dirty_hires1_main_ptr();
+    FAST_MEM[CTX_DIRTY_H2] = mmu.dirty_hires2_main_ptr();
+    FAST_MEM[CTX_FLASH_ROWS] = mmu.flash_rows_ptr();
 
     FAST_MEM[RD_TBL_OFF] = zp_base;
     FAST_MEM[RD_TBL_OFF +% 1u16] = zp_base +% 0x0100u32;
@@ -78,6 +86,7 @@ pub fn sync_ctx(mmu: &Mmu) {
     let page2: bool = mmu.is_page2();
     let hires: bool = mmu.is_hires();
     let s80_base: u32 = if page2 { aux_ram } else { main_ram };
+    let aux_wr_active: bool = mmu.is_any_aux_write();
 
     let mut p: u16 = 2u16;
     while p < 0xC0u16 {
@@ -89,7 +98,11 @@ pub fn sync_ctx(mmu: &Mmu) {
         let wb: u32 = if store80 && (is_txt || (hires && is_h1)) { s80_base } else { wr_base };
         FAST_MEM[RD_TBL_OFF +% p] = rb +% off;
         let wptr: u32 = wb +% off;
-        FAST_MEM[WR_TBL_OFF +% p] = if is_txt || is_h1 || is_h2 { wptr | SLOW_BIT } else { wptr };
+        FAST_MEM[WR_TBL_OFF +% p] = if is_txt || is_h1 || is_h2 {
+            if aux_wr_active { SLOW_BIT } else { wptr | SLOW_BIT }
+        } else {
+            wptr
+        };
         p = p +% 1u16;
     }
 
@@ -3678,9 +3691,13 @@ __c65_wr_16_s:
             move.w  d0, -(sp)
             andi.w  #$00FF, d0
             cmp.b   (a1, d0.w), d1
+            beq.s   __c65_wr_16_same
+            move.b  d1, (a1, d0.w)
             move.w  (sp)+, d0
-            bne.s   __c65_wr_16_io
             addq.l  #4, sp
+            bra.s   __c65_mark_vid_dirty
+__c65_wr_16_same:
+            addq.l  #6, sp
             rts
 __c65_wr_16_io:
             move.l  (sp)+, d1
@@ -3709,6 +3726,98 @@ __c65_wr_slow:
             andi.l  #$000000FF, d1
             bsr     __c65_set_pc_hl
 __c65_wr_ret:
+            rts
+
+; Direct m68k video-dirty marking (~90c vs ~650c bridge_slow_write, ZERO movem/Aun call!).
+; Input: d0.w = Apple II Main RAM video addr ($0400-$07FF or $2000-$5FFF), d1.b = written byte.
+__c65_mark_vid_dirty:
+            movem.l d2-d3, -(sp)
+            move.w  d0, d2
+            andi.w  #$007F, d2
+            cmpi.w  #120, d2
+            bcc     __mvd_done
+            moveq   #0, d3
+            cmpi.w  #40, d2
+            bcs.s   __mvd_g0
+            subi.w  #40, d2
+            addq.w  #8, d3
+            cmpi.w  #40, d2
+            bcs.s   __mvd_g0
+            subi.w  #40, d2
+            addq.w  #8, d3
+__mvd_g0:
+            ; d2.w = col (0..39), d3.w = group*8 (0/8/16)
+            lsr.w   #7, d0
+            move.w  d0, -(sp)
+            andi.w  #$0007, d0
+            add.w   d0, d3            ; d3.w = text_row (0..23)
+            move.w  (sp)+, d0
+            lsr.w   #3, d0            ; d0 = addr >> 10 (1=TEXT, 8..15=HIRES1, 16..23=HIRES2)
+            cmpi.w  #8, d0
+            bcs.s   __mvd_text
+            ; --- HIRES ($2000-$5FFF) ---
+            movea.l -16(a4), a1       ; DIRTY_HIRES1_MAIN
+            cmpi.w  #16, d0
+            bcs.s   __mvd_h1
+            movea.l -12(a4), a1       ; DIRTY_HIRES2_MAIN
+__mvd_h1:
+            andi.w  #$0007, d0        ; scanline (0..7)
+            lsl.w   #3, d3
+            or.w    d0, d3            ; d3.w = y (0..191)
+            move.w  d3, d0
+            lsr.w   #5, d0            ; word = y >> 5 (0..5)
+            add.w   d0, d0
+            add.w   d0, d0            ; word * 4
+            move.l  (a1, d0.w), d1
+            btst    d3, d1
+            bne.s   __mvd_h_set
+            bset    d3, d1
+            move.l  d1, (a1, d0.w)
+            move.b  d2, 24(a1, d3.w)
+            lea     216(a1), a1
+            move.b  d2, (a1, d3.w)
+            movem.l (sp)+, d2-d3
+            rts
+__mvd_h_set:
+            cmp.b   24(a1, d3.w), d2
+            bcc.s   __mvd_h_max
+            move.b  d2, 24(a1, d3.w)
+__mvd_h_max:
+            lea     216(a1), a1
+            cmp.b   (a1, d3.w), d2
+            bls.s   __mvd_done
+            move.b  d2, (a1, d3.w)
+            movem.l (sp)+, d2-d3
+            rts
+__mvd_text:
+            andi.b  #$C0, d1
+            cmpi.b  #$40, d1
+            bne.s   __mvd_t_nf
+            movea.l -8(a4), a1        ; &MMU.flash_rows
+            move.l  (a1), d0
+            bset    d3, d0
+            move.l  d0, (a1)
+__mvd_t_nf:
+            movea.l -20(a4), a1       ; DIRTY_TEXT_MAIN
+            move.l  (a1), d0
+            btst    d3, d0
+            bne.s   __mvd_t_set
+            bset    d3, d0
+            move.l  d0, (a1)
+            move.b  d2, 4(a1, d3.w)
+            move.b  d2, 28(a1, d3.w)
+            movem.l (sp)+, d2-d3
+            rts
+__mvd_t_set:
+            cmp.b   4(a1, d3.w), d2
+            bcc.s   __mvd_t_max
+            move.b  d2, 4(a1, d3.w)
+__mvd_t_max:
+            cmp.b   28(a1, d3.w), d2
+            bls.s   __mvd_done
+            move.b  d2, 28(a1, d3.w)
+__mvd_done:
+            movem.l (sp)+, d2-d3
             rts
 
 ; Pack full 6502 P byte: d6 has bit7=D, bit2=I, bit1=V, bit0=C; d5 has lazy N,Z
@@ -3907,6 +4016,14 @@ __cold_sa:
             movea.l d1, a1
             cmp.b   (a1, d0.w), d2
             beq     __ret_sa
+            move.b  d2, (a1, d0.w)
+            moveq   #0, d1
+            move.b  -1(a0), d1
+            lsl.w   #8, d1
+            or.w    d1, d0
+            move.b  d2, d1
+            bsr     __c65_mark_vid_dirty
+            bra     __ret_sa
 __io_sa:
             moveq   #0, d1
             move.b  -1(a0), d1
@@ -3923,6 +4040,17 @@ __cold_sax:
             movea.l d1, a1
             cmp.b   (a1, d0.w), d2
             beq     __ret_sax
+            move.b  d2, (a1, d0.w)
+            moveq   #0, d0
+            move.b  -2(a0), d0
+            moveq   #0, d1
+            move.b  -1(a0), d1
+            lsl.w   #8, d1
+            or.w    d1, d0
+            add.w   d3, d0
+            move.b  d2, d1
+            bsr     __c65_mark_vid_dirty
+            bra     __ret_sax
 __io_sax:
             moveq   #0, d0
             move.b  -2(a0), d0
@@ -3942,6 +4070,17 @@ __cold_say:
             movea.l d1, a1
             cmp.b   (a1, d0.w), d2
             beq     __ret_say
+            move.b  d2, (a1, d0.w)
+            moveq   #0, d0
+            move.b  -2(a0), d0
+            moveq   #0, d1
+            move.b  -1(a0), d1
+            lsl.w   #8, d1
+            or.w    d1, d0
+            add.w   d4, d0
+            move.b  d2, d1
+            bsr     __c65_mark_vid_dirty
+            bra     __ret_say
 __io_say:
             moveq   #0, d0
             move.b  -2(a0), d0
@@ -3961,6 +4100,19 @@ __cold_sinx:
             movea.l d1, a1
             cmp.b   (a1, d0.w), d2
             beq     __ret_sinx
+            move.b  d2, (a1, d0.w)
+            moveq   #0, d1
+            move.b  -1(a0), d1
+            add.b   d3, d1
+            moveq   #0, d0
+            move.b  (a2, d1.w), d0
+            addq.b  #1, d1
+            move.b  (a2, d1.w), d1
+            lsl.w   #8, d1
+            or.w    d1, d0
+            move.b  d2, d1
+            bsr     __c65_mark_vid_dirty
+            bra     __ret_sinx
 __io_sinx:
             moveq   #0, d1
             move.b  -1(a0), d1
@@ -3982,6 +4134,19 @@ __cold_siny:
             movea.l d1, a1
             cmp.b   (a1, d0.w), d2
             beq     __ret_siny
+            move.b  d2, (a1, d0.w)
+            moveq   #0, d1
+            move.b  -1(a0), d1
+            moveq   #0, d0
+            move.b  (a2, d1.w), d0
+            addq.b  #1, d1
+            move.b  (a2, d1.w), d1
+            lsl.w   #8, d1
+            or.w    d1, d0
+            add.w   d4, d0
+            move.b  d2, d1
+            bsr     __c65_mark_vid_dirty
+            bra     __ret_siny
 __io_siny:
             moveq   #0, d1
             move.b  -1(a0), d1
@@ -4003,6 +4168,14 @@ __cold_sxa:
             movea.l d1, a1
             cmp.b   (a1, d0.w), d3
             beq     __ret_sxa
+            move.b  d3, (a1, d0.w)
+            moveq   #0, d1
+            move.b  -1(a0), d1
+            lsl.w   #8, d1
+            or.w    d1, d0
+            move.b  d3, d1
+            bsr     __c65_mark_vid_dirty
+            bra     __ret_sxa
 __io_sxa:
             moveq   #0, d1
             move.b  -1(a0), d1
@@ -4019,6 +4192,14 @@ __cold_sya:
             movea.l d1, a1
             cmp.b   (a1, d0.w), d4
             beq     __ret_sya
+            move.b  d4, (a1, d0.w)
+            moveq   #0, d1
+            move.b  -1(a0), d1
+            lsl.w   #8, d1
+            or.w    d1, d0
+            move.b  d4, d1
+            bsr     __c65_mark_vid_dirty
+            bra     __ret_sya
 __io_sya:
             moveq   #0, d1
             move.b  -1(a0), d1
