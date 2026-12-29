@@ -29,13 +29,9 @@ const DISK2_ROM_FILENAME: [u8; 10] = [
     b'D', b'I', b'S', b'K', b'2', b'.', b'R', b'O', b'M', 0u8,
 ];
 
-const DISK1_FILENAME: [u8; 10] = [
-    b'D', b'I', b'S', b'K', b'1', b'.', b'D', b'S', b'K', 0u8,
-];
-
-const DISK2_FILENAME: [u8; 10] = [
-    b'D', b'I', b'S', b'K', b'2', b'.', b'D', b'S', b'K', 0u8,
-];
+const CLI_OK: u8 = 0u8;
+const CLI_HELP: u8 = 1u8;
+const CLI_ERR: u8 = 2u8;
 
 static mut TRACK_TMP: [u8; 4096];
 static mut ARG_TMP: [u8; 64];
@@ -63,7 +59,58 @@ const MSG_NO_DISK: [u8; 20] = [
     b'o', b'p', b'e', b'n', b' ', 0u8,
 ];
 
+const MSG_BAD_OPT: [u8; 24] = [
+    b'E', b'r', b'r', b'o', b'r', b':', b' ', b'u', b'n', b'k', b'n', b'o', b'w', b'n',
+    b' ', b'o', b'p', b't', b'i', b'o', b'n', b':', b' ', 0u8,
+];
+
+const MSG_TOO_MANY: [u8; 28] = [
+    b'E', b'r', b'r', b'o', b'r', b':', b' ', b't', b'o', b'o', b' ', b'm', b'a', b'n',
+    b'y', b' ', b'a', b'r', b'g', b'u', b'm', b'e', b'n', b't', b's', 0x0Du8, 0x0Au8, 0u8,
+];
+
+const MSG_USAGE_1: [u8; 99] = [
+    b'R', b'i', b'n', b'G', b'o', b'T', b'o', b' ', b'-', b' ', b'A', b'p', b'p', b'l', b'e', b' ',
+    b'I', b'I', b' ', b'/', b' ', b'I', b'I', b'e', b' ', b'E', b'm', b'u', b'l', b'a', b't', b'o',
+    b'r', b' ', b'f', b'o', b'r', b' ', b'X', b'6', b'8', b'0', b'0', b'0', 0x0Du8, 0x0Au8,
+    b'U', b's', b'a', b'g', b'e', b':', b' ', b'R', b'I', b'N', b'G', b'O', b'T', b'O', b' ',
+    b'[', b'o', b'p', b't', b'i', b'o', b'n', b's', b']', b' ', b'[', b'd', b'r', b'i', b'v', b'e',
+    b'1', b'.', b'd', b's', b'k', b' ', b'[', b'd', b'r', b'i', b'v', b'e', b'2', b'.', b'd', b's',
+    b'k', b']', b']', 0x0Du8, 0x0Au8, 0u8,
+];
+
+const MSG_USAGE_2: [u8; 150] = [
+    b' ', b' ', b'-', b'h', b',', b' ', b'/', b'?', b' ', b' ', b' ', b' ', b' ', b' ', b' ',
+    b'S', b'h', b'o', b'w', b' ', b't', b'h', b'i', b's', b' ', b'h', b'e', b'l', b'p', 0x0Du8, 0x0Au8,
+    b' ', b' ', b'-', b'r', b'o', b',', b' ', b'/', b'r', b'o', b' ', b' ', b' ', b' ', b' ',
+    b'W', b'r', b'i', b't', b'e', b'-', b'p', b'r', b'o', b't', b'e', b'c', b't', b' ', b'b', b'o',
+    b't', b'h', b' ', b'd', b'r', b'i', b'v', b'e', b's', 0x0Du8, 0x0Au8,
+    b' ', b' ', b'-', b'r', b'o', b'1', b',', b' ', b'/', b'r', b'o', b'1', b' ', b' ', b' ',
+    b'W', b'r', b'i', b't', b'e', b'-', b'p', b'r', b'o', b't', b'e', b'c', b't', b' ', b'D', b'r',
+    b'i', b'v', b'e', b' ', b'1', 0x0Du8, 0x0Au8,
+    b' ', b' ', b'-', b'r', b'o', b'2', b',', b' ', b'/', b'r', b'o', b'2', b' ', b' ', b' ',
+    b'W', b'r', b'i', b't', b'e', b'-', b'p', b'r', b'o', b't', b'e', b'c', b't', b' ', b'D', b'r',
+    b'i', b'v', b'e', b' ', b'2', 0x0Du8, 0x0Au8, 0u8,
+];
+
+const MSG_USAGE_3: [u8; 109] = [
+    b'W', b'i', b't', b'h', b'o', b'u', b't', b' ', b'd', b'i', b's', b'k', b' ', b'a', b'r', b'g',
+    b's', b',', b' ', b'b', b'o', b'o', b't', b's', b' ', b'd', b'i', b'r', b'e', b'c', b't', b'l',
+    b'y', b' ', b'i', b'n', b't', b'o', b' ', b'R', b'O', b'M', b' ', b'B', b'A', b'S', b'I', b'C',
+    b'.', 0x0Du8, 0x0Au8,
+    b'P', b'r', b'e', b's', b's', b' ', b'E', b'S', b'C', b' ', b'i', b'n', b' ', b'e', b'm', b'u',
+    b'l', b'a', b't', b'o', b'r', b' ', b'f', b'o', b'r', b' ', b'm', b'e', b'n', b'u', b' ',
+    b'(', b'd', b'i', b's', b'k', b'/', b's', b'p', b'e', b'e', b'd', b'/', b'r', b'e', b's', b'e',
+    b't', b'/', b'q', b'u', b'i', b't', b')', b'.', 0x0Du8, 0x0Au8, 0u8,
+];
+
 const MSG_CRLF: [u8; 3] = [0x0Du8, 0x0Au8, 0u8];
+
+fn print_usage() {
+    dos::print(addr_of(MSG_USAGE_1[0u16]) as u32);
+    dos::print(addr_of(MSG_USAGE_2[0u16]) as u32);
+    dos::print(addr_of(MSG_USAGE_3[0u16]) as u32);
+}
 
 static mut CPU: Cpu6502 = Cpu6502 {
     total_cycles: 0u32,
@@ -124,7 +171,7 @@ fn cmdline_has_data(ptr: u32) -> bool {
     first != 0u8 && first != 0x0Du8 && first != 0x0Au8
 }
 
-fn parse_cli_args(entry_a2: u32) {
+fn parse_cli_args(entry_a2: u32) -> u8 {
     let mut cmd_ptr: u32 = 0u32;
     if cmdline_has_data(entry_a2) {
         cmd_ptr = entry_a2;
@@ -138,7 +185,7 @@ fn parse_cli_args(entry_a2: u32) {
         }
     }
     if cmd_ptr == 0u32 {
-        return;
+        return CLI_OK;
     }
     let mut total_len: u16 = dos::read_mem_u8(cmd_ptr) as u16;
     if total_len == 0u16 {
@@ -157,7 +204,9 @@ fn parse_cli_args(entry_a2: u32) {
             break;
         }
         let mut tlen: u16 = 0u16;
+        let mut was_quoted: bool = false;
         if ch == b'"' || ch == b'\'' {
+            was_quoted = true;
             let quote: u8 = ch;
             i = i +% 1u16;
             while i < total_len {
@@ -191,25 +240,58 @@ fn parse_cli_args(entry_a2: u32) {
         if tlen == 0u16 {
             continue;
         }
-        // Check -ro, -ro1, -ro2 (case-insensitive)
-        let is_dash: bool = ARG_TMP[0u16] == b'-' || ARG_TMP[0u16] == b'/';
-        if is_dash
-            && (tlen == 3u16 || tlen == 4u16)
-            && (ARG_TMP[1u16] == b'r' || ARG_TMP[1u16] == b'R')
-            && (ARG_TMP[2u16] == b'o' || ARG_TMP[2u16] == b'O')
-        {
-            if tlen == 3u16 {
-                WP_DRIVE1 = true;
-                WP_DRIVE2 = true;
-                continue;
+        // Check options: -h / -? / --help / /h / /? and -ro / -ro1 / -ro2 / /ro / /ro1 / /ro2
+        let is_dash: bool = !was_quoted && (ARG_TMP[0u16] == b'-' || ARG_TMP[0u16] == b'/');
+        if is_dash {
+            // Help flags: -h, -H, -?, /h, /H, /?, --help
+            if tlen == 2u16
+                && (ARG_TMP[1u16] == b'h' || ARG_TMP[1u16] == b'H' || ARG_TMP[1u16] == b'?')
+            {
+                return CLI_HELP;
             }
-            if ARG_TMP[3u16] == b'1' {
-                WP_DRIVE1 = true;
-                continue;
+            if tlen == 6u16
+                && ARG_TMP[0u16] == b'-'
+                && ARG_TMP[1u16] == b'-'
+                && (ARG_TMP[2u16] == b'h' || ARG_TMP[2u16] == b'H')
+                && (ARG_TMP[3u16] == b'e' || ARG_TMP[3u16] == b'E')
+                && (ARG_TMP[4u16] == b'l' || ARG_TMP[4u16] == b'L')
+                && (ARG_TMP[5u16] == b'p' || ARG_TMP[5u16] == b'P')
+            {
+                return CLI_HELP;
             }
-            if ARG_TMP[3u16] == b'2' {
-                WP_DRIVE2 = true;
-                continue;
+            if (tlen == 3u16 || tlen == 4u16)
+                && (ARG_TMP[1u16] == b'r' || ARG_TMP[1u16] == b'R')
+                && (ARG_TMP[2u16] == b'o' || ARG_TMP[2u16] == b'O')
+            {
+                if tlen == 3u16 {
+                    WP_DRIVE1 = true;
+                    WP_DRIVE2 = true;
+                    continue;
+                }
+                if ARG_TMP[3u16] == b'1' {
+                    WP_DRIVE1 = true;
+                    continue;
+                }
+                if ARG_TMP[3u16] == b'2' {
+                    WP_DRIVE2 = true;
+                    continue;
+                }
+            }
+            // Reject unknown '-' options (and short '/' switches without path separators/dots)
+            let mut has_path_char: bool = false;
+            let mut p: u16 = 1u16;
+            while p < tlen {
+                if ARG_TMP[p] == b'/' || ARG_TMP[p] == b'\\' || ARG_TMP[p] == b'.' {
+                    has_path_char = true;
+                    break;
+                }
+                p = p +% 1u16;
+            }
+            if ARG_TMP[0u16] == b'-' || !has_path_char {
+                dos::print(addr_of(MSG_BAD_OPT[0u16]) as u32);
+                dos::print(addr_of(ARG_TMP[0u16]) as u32);
+                dos::print(addr_of(MSG_CRLF[0u16]) as u32);
+                return CLI_ERR;
             }
         }
         // Positional disk filename
@@ -227,8 +309,12 @@ fn parse_cli_args(entry_a2: u32) {
                 k = k +% 1u16;
             }
             HAS_ARG_DISK2 = true;
+        } else {
+            dos::print(addr_of(MSG_TOO_MANY[0u16]) as u32);
+            return CLI_ERR;
         }
     }
+    CLI_OK
 }
 
 fn mount_disk_image(drive: u8, fname_ptr: u32, force_ro: bool) -> bool {
@@ -268,39 +354,43 @@ pub fn main() -> u16 {
     }
 
     MMU.reset();
-    parse_cli_args(entry_a2);
+    let cli_rc: u8 = parse_cli_args(entry_a2);
+    if cli_rc == CLI_HELP {
+        print_usage();
+        return 0u16;
+    }
+    if cli_rc == CLI_ERR {
+        print_usage();
+        return 1u16;
+    }
     if !load_rom() {
         return 1u16;
     }
-    if load_disk2_rom() {
-        let d1_ptr: u32 = if HAS_ARG_DISK1 {
-            addr_of(ARG_DISK1[0u16]) as u32
-        } else {
-            addr_of(DISK1_FILENAME[0u16]) as u32
-        };
-        let d2_ptr: u32 = if HAS_ARG_DISK2 {
-            addr_of(ARG_DISK2[0u16]) as u32
-        } else {
-            addr_of(DISK2_FILENAME[0u16]) as u32
-        };
-        let d1_ok: bool = mount_disk_image(0u8, d1_ptr, WP_DRIVE1);
-        if HAS_ARG_DISK1 && !d1_ok {
+    // Load DISK2.ROM if present so disks inserted via CLI or the ESC menu can boot.
+    // Without CLI disk arguments, leave both drives empty so Apple II boots straight to ROM BASIC.
+    let has_d2_rom: bool = load_disk2_rom();
+    if HAS_ARG_DISK1 {
+        if !has_d2_rom {
+            dos::print(addr_of(MSG_NO_DISK2_ROM[0u16]) as u32);
+            return 1u16;
+        }
+        let d1_ptr: u32 = addr_of(ARG_DISK1[0u16]) as u32;
+        if !mount_disk_image(0u8, d1_ptr, WP_DRIVE1) {
             dos::print(addr_of(MSG_NO_DISK[0u16]) as u32);
             dos::print(d1_ptr);
             dos::print(addr_of(MSG_CRLF[0u16]) as u32);
             return 1u16;
         }
-        let d2_ok: bool = mount_disk_image(1u8, d2_ptr, WP_DRIVE2);
-        if HAS_ARG_DISK2 && !d2_ok {
-            MMU.close_all_disks();
-            dos::print(addr_of(MSG_NO_DISK[0u16]) as u32);
-            dos::print(d2_ptr);
-            dos::print(addr_of(MSG_CRLF[0u16]) as u32);
-            return 1u16;
+        if HAS_ARG_DISK2 {
+            let d2_ptr: u32 = addr_of(ARG_DISK2[0u16]) as u32;
+            if !mount_disk_image(1u8, d2_ptr, WP_DRIVE2) {
+                MMU.close_all_disks();
+                dos::print(addr_of(MSG_NO_DISK[0u16]) as u32);
+                dos::print(d2_ptr);
+                dos::print(addr_of(MSG_CRLF[0u16]) as u32);
+                return 1u16;
+            }
         }
-    } else if HAS_ARG_DISK1 {
-        dos::print(addr_of(MSG_NO_DISK2_ROM[0u16]) as u32);
-        return 1u16;
     }
 
     // Save current screen mode and switch to 512x512 16-color (31kHz)
@@ -386,6 +476,9 @@ pub fn main() -> u16 {
                         video_x68k::show_text_page();
                         CPU.total_cycles = 0u32;
                         CPU.reset(&mut MMU);
+                        cpu6502_m68k::sync_ctx(&MMU);
+                    } else {
+                        // Refresh Slot 6 ROM visibility if user inserted a disk in the menu
                         cpu6502_m68k::sync_ctx(&MMU);
                     }
                     continue;

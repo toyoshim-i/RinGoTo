@@ -331,8 +331,11 @@ __mmu_clr_ram_lp:
         self.sw.lc_bank2
     }
 
+    // Slot 6 Disk II Boot ROM ($C600-$C6FF) is only exposed when DISK2.ROM is loaded AND at
+    // least one disk is inserted, so launching with no disks boots straight into ROM BASIC
+    // while inserting a disk later via the ESC menu immediately enables PR#6 / Reset booting.
     pub fn is_disk2_rom_loaded(&self) -> bool {
-        self.disk2_rom_loaded
+        self.disk2_rom_loaded && (disk2::slot6_is_inserted(0u8) || disk2::slot6_is_inserted(1u8))
     }
 
     pub fn key_latch_ptr(&self) -> u32 {
@@ -662,7 +665,7 @@ __mmu_clr_ram_lp:
             return self.read_io((addr & 0x00FFu16) as u8);
         }
         // Slot 6 Disk II Boot ROM ($C600-$C6FF)
-        if addr >= 0xC600u16 && addr < 0xC700u16 && self.disk2_rom_loaded {
+        if addr >= 0xC600u16 && addr < 0xC700u16 && self.is_disk2_rom_loaded() {
             return slab_read(OFF_DISK2_ROM +% ((addr -% 0xC600u16) as u32));
         }
         // $C100-$CFFF: Slot / internal CX ROM (placeholder: 0x00 until ROMs mounted)
