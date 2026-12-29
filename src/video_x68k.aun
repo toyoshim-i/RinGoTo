@@ -208,6 +208,12 @@ pub fn init_crtc_384x256() {
     CRTC_REGS[6u16] = 0x0028u16;  // R06: V-Disp Start
     CRTC_REGS[7u16] = 0x0228u16;  // R07: V-Disp End (512 lines / 2 = 256 dots)
     CRTC_REGS[8u16] = 0x001Bu16;  // R08: Ext H-Adj
+    // Reset text & all 4 GVRAM scroll registers (R10..R19) to 0 so console scroll never shifts display
+    let mut r: u16 = 10u16;
+    while r <= 19u16 {
+        CRTC_REGS[r] = 0u16;
+        r = r +% 1u16;
+    }
     CRTC_REGS[20u16] = 0x0011u16; // R20: 31.5kHz, 512-dot stride, 256-line double-scan, 16-color
 }
 
@@ -506,6 +512,9 @@ pub fn menu_clear() {
 }
 
 pub fn menu_open_overlay() {
+    // Ensure TVRAM scroll (CRTC R10/R11) is 0 so menu is always aligned at top-left
+    CRTC_REGS[10u16] = 0u16;
+    CRTC_REGS[11u16] = 0u16;
     // Text palette (GRB5551): 0=Black, 1=White, 2=Cyan, 3=Yellow
     TPAL[0u16] = 0x0000u16;
     TPAL[1u16] = 0xFFFEu16;
