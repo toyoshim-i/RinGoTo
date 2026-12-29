@@ -16,7 +16,16 @@ fn x68k_scancode(ch: u8) -> Option<(u8, bool)> {
         b'1' => Some((0x02, false)),
         b'2' => Some((0x03, false)),
         b'3' => Some((0x04, false)),
+        b'4' => Some((0x05, false)),
+        b'5' => Some((0x06, false)),
+        b'6' => Some((0x07, false)),
+        b'7' => Some((0x08, false)),
+        b'8' => Some((0x09, false)),
+        b'9' => Some((0x0A, false)),
         b'0' => Some((0x0B, false)),
+        b'-' => Some((0x0C, false)),
+        b'=' => Some((0x0C, true)),           // Shift + '-' -> '=' on X68000 JIS
+        b'.' => Some((0x33, false)),
         b':' => Some((0x28, false)),
         b'+' => Some((0x27, true)),           // Shift + ';' -> '+' on X68000 JIS
         b'A' | b'a' => Some((0x1E, false)),
@@ -357,7 +366,16 @@ fn main() {
         let mut idle_hits = 0usize;
         for r in 0..rounds {
             vm.run_steps(20_000_000);
-            let bss_base = vm.cpu_state.a[5].wrapping_sub(32768);
+            let bss_base = if vm.cpu_state.a[5] == vm.cpu_state.a[4].wrapping_add(1024) {
+                let a = vm.cpu_state.a[4].wrapping_sub(64);
+                let b0 = vm.bus.read_u8(a, true).unwrap_or(0) as u32;
+                let b1 = vm.bus.read_u8(a + 1, true).unwrap_or(0) as u32;
+                let b2 = vm.bus.read_u8(a + 2, true).unwrap_or(0) as u32;
+                let b3 = vm.bus.read_u8(a + 3, true).unwrap_or(0) as u32;
+                ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3).wrapping_sub(32768)
+            } else {
+                vm.cpu_state.a[5].wrapping_sub(32768)
+            };
             let data_base = bss_base.wrapping_sub(68); // CPU(16B) + CACHE_TRACK/CLOCK(12B) + SLOT6_DISK2(40B)
             let rd_u32 = |vm: &mut X68kVm, a: u32| -> u32 {
                 let b0 = vm.bus.read_u8(a, true).unwrap_or(0) as u32;
@@ -435,31 +453,47 @@ fn main() {
         vm.bus.install_host_remote_drives(vec![share_dir]);
         vm.reset().unwrap();
 
-        // Boot Human68k and launch RINGOTO.X in Burst mode
+        // Boot Human68k and launch RINGOTO.X
         vm.run_steps(18_000_000);
         type_text(&mut vm, "C:\r", 400_000);
         vm.run_steps(2_000_000);
         type_text(&mut vm, "RINGOTO\r", 400_000);
         vm.run_steps(35_000_000);
 
-        // Locate CPU struct at __aun_data_base = (__aun_bss_base - 68), where a5 = __aun_bss_base + 32768
-        // Cpu6502 layout (16B even-aligned): total_cycles(0..4), pc(4..6), cycles_left(6..8), a..p(8..13)
-        let bss_base = vm.cpu_state.a[5].wrapping_sub(32768);
-        let cpu_base = bss_base.wrapping_sub(68);
-        let read_apple_cyc = |vm: &mut X68kVm| -> u32 {
-            let b0 = vm.bus.read_u8(cpu_base, true).unwrap_or(0) as u32;
-            let b1 = vm.bus.read_u8(cpu_base + 1, true).unwrap_or(0) as u32;
-            let b2 = vm.bus.read_u8(cpu_base + 2, true).unwrap_or(0) as u32;
-            let b3 = vm.bus.read_u8(cpu_base + 3, true).unwrap_or(0) as u32;
+        // Locate CPU struct at __aun_data_base = (__aun_bss_base - 68).
+        // Inside run_slice_fast, a5 = a4 + 1024 (WR_PAGE_TBL) and Aun's a5 is saved at -64(a4).
+        let rd_u32 = |vm: &mut X68kVm, a: u32| -> u32 {
+            let b0 = vm.bus.read_u8(a, true).unwrap_or(0) as u32;
+            let b1 = vm.bus.read_u8(a + 1, true).unwrap_or(0) as u32;
+            let b2 = vm.bus.read_u8(a + 2, true).unwrap_or(0) as u32;
+            let b3 = vm.bus.read_u8(a + 3, true).unwrap_or(0) as u32;
             (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
         };
+        let a4 = vm.cpu_state.a[4];
+        let a5 = vm.cpu_state.a[5];
+        let aun_a5 = if a5 == a4.wrapping_add(1024) {
+            rd_u32(&mut vm, a4.wrapping_sub(64))
+        } else {
+            a5
+        };
+        let bss_base = aun_a5.wrapping_sub(32768);
+        let cpu_base = bss_base.wrapping_sub(68);
+        let read_apple_cyc = |vm: &mut X68kVm| -> u32 { rd_u32(vm, cpu_base) };
+        let read_apple_pc = |vm: &mut X68kVm| -> u16 {
+            let hi = vm.bus.read_u8(cpu_base + 4, true).unwrap_or(0) as u16;
+            let lo = vm.bus.read_u8(cpu_base + 5, true).unwrap_or(0) as u16;
+            (hi << 8) | lo
+        };
         let c0 = read_apple_cyc(&mut vm);
-        vm.run_steps(50_000);
+        vm.run_steps(200_000);
         let c1 = read_apple_cyc(&mut vm);
-        eprintln!("[bench] CPU base=${cpu_base:06X}, sanity total_cycles: {c0} -> {c1} (+{})", c1.wrapping_sub(c0));
+        eprintln!("[bench] CPU base=${cpu_base:06X}, PC=${:04X}, sanity total_cycles: {c0} -> {c1} (+{})", read_apple_pc(&mut vm), c1.wrapping_sub(c0));
 
-        // Start an Applesoft BASIC tight loop so CPU is doing real mixed 6502 work
-        type_text(&mut vm, "FOR I=1 TO 9999:NEXT\r", 600_000);
+        // Start an infinite Applesoft BASIC loop so CPU never finishes into the $C000 key-wait loop
+        type_text(&mut vm, "10 FOR I=1 TO 9999:NEXT:GOTO 10\r", 400_000);
+        type_text(&mut vm, "RUN\r", 400_000);
+        vm.run_steps(500_000);
+        eprintln!("[bench] After RUN: PC=${:04X}", read_apple_pc(&mut vm));
 
         const APPLE_HZ: f64 = 1_020_484.0;
         for (label, mode, host_hz) in [
@@ -470,8 +504,8 @@ fn main() {
             vm.set_speed_mode(mode);
             let a_start = read_apple_cyc(&mut vm);
             let m_start = vm.cpu_state.total_cycles;
-            // Measure 0.5 seconds of emulated host time
-            let target_host_cyc = host_hz / 2;
+            // Measure 1.0 second of emulated host time to minimize 4096-cycle slice quantization
+            let target_host_cyc = host_hz;
             vm.run_cycles(target_host_cyc);
             let a_end = read_apple_cyc(&mut vm);
             let m_end = vm.cpu_state.total_cycles;
