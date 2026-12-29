@@ -29,15 +29,6 @@ pub fn b_keysns() -> u32 {
     ret
 }
 
-// X68000 IOCS work area keyboard buffer counts ($0812 = ring buf count, $0BCA = FKEY macro count).
-volatile static mut IOCS_KEYBUF_CNT: u16 @ 0x00000812;
-volatile static mut IOCS_FKEY_CNT: u16 @ 0x00000BCA;
-
-// Fast supervisor-mode check for pending keyboard input without TRAP #15 / ROM bus stalls.
-pub fn has_key_fast() -> bool {
-    (IOCS_KEYBUF_CNT | IOCS_FKEY_CNT) != 0u16
-}
-
 // _BITSNS ($04): read key matrix group `group` (0..14).
 pub fn bitsns(group: u8) -> u8 {
     let g: u32 = group as u32;

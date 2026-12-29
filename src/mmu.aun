@@ -5,7 +5,6 @@ use super::disk2;
 use super::video_dirty::{
     HiresDirty, TextDirty, decode_hires_offset, decode_text_offset,
 };
-use super::x68k::dos;
 
 // Soft-switch flags (II Plus + IIe)
 pub struct SoftSwitches {
@@ -97,7 +96,7 @@ impl SoftSwitches {
 
 // Contiguous runtime-256B-aligned Apple II / IIe physical memory slab (143,616 B + 256 B align pad).
 // Every bank offset is an exact multiple of 256 bytes so (phys_pc & 0xFF) == (virt_pc & 0xFF),
-// eliminating pc_virt_delta reads in m68k branch page-cross checks and enabling High-Memory migration.
+// eliminating pc_virt_delta reads in m68k branch page-cross checks.
 pub const OFF_MAIN_RAM: u32   = 0u32;       // $0000-$BFFF (48KB)
 pub const OFF_MAIN_LC_HI: u32 = 49152u32;   // Bank2 $D000-$DFFF + $E000-$FFFF (12KB)
 pub const OFF_MAIN_LC_B1: u32 = 61440u32;   // Bank1 $D000-$DFFF (4KB)
@@ -110,28 +109,16 @@ pub const APPLE_SLAB_BYTES: u32 = 143616u32;
 
 static mut APPLE_SLAB: [u8; 143872];
 static mut SLAB_ALIGN_OFF: u32 = 0u32;
-static mut HIMEM_RAW_PTR: u32 = 0u32;
-static mut HIMEM_BASE: u32 = 0u32;
 
 fn slab_read(off: u32) -> u8 {
-    if unlikely(HIMEM_BASE != 0u32) {
-        return dos::read_mem_u8(HIMEM_BASE +% off);
-    }
     APPLE_SLAB[SLAB_ALIGN_OFF +% off]
 }
 
 fn slab_write(off: u32, val: u8) {
-    if unlikely(HIMEM_BASE != 0u32) {
-        dos::write_mem_u8(HIMEM_BASE +% off, val);
-        return;
-    }
     APPLE_SLAB[SLAB_ALIGN_OFF +% off] = val;
 }
 
 fn slab_base_ptr() -> u32 {
-    if HIMEM_BASE != 0u32 {
-        return HIMEM_BASE;
-    }
     (addr_of(APPLE_SLAB[0u16]) as u32) +% SLAB_ALIGN_OFF
 }
 
@@ -169,40 +156,6 @@ impl Mmu {
         DIRTY_HIRES1_MAIN.clear();
         DIRTY_HIRES2_MAIN.clear();
         DIRTY_HIRES1_AUX.clear();
-    }
-
-    // Attempt to allocate 256B-aligned Apple 144KB memory in X68000 High Memory ($01000000+).
-    // Falls back silently to the 256B-aligned .bss slab on standard 10MHz/16MHz machines.
-    pub fn try_enable_himem(&mut self) -> bool {
-        if HIMEM_BASE != 0u32 {
-            return true;
-        }
-        let raw: u32 = dos::malloc2(2u16, APPLE_SLAB_BYTES +% 256u32) as u32;
-        // Accept only valid High Memory ($01000000..$7FFFFFFF, bit 31 == 0)
-        if (raw & 0x80000000u32) == 0u32 && raw >= 0x01000000u32 {
-            let aligned: u32 = (raw +% 255u32) & 0xFFFFFF00u32;
-            // Zero-initialize High Memory slab
-            let mut i: u32 = 0u32;
-            while i < APPLE_SLAB_BYTES {
-                dos::write_mem_u8(aligned +% i, 0u8);
-                i = i +% 1u32;
-            }
-            HIMEM_RAW_PTR = raw;
-            HIMEM_BASE = aligned;
-            return true;
-        }
-        if (raw & 0x80000000u32) == 0u32 {
-            let _f: i32 = dos::mfree(raw);
-        }
-        false
-    }
-
-    pub fn free_himem(&mut self) {
-        if HIMEM_RAW_PTR != 0u32 {
-            let _f: i32 = dos::mfree(HIMEM_RAW_PTR);
-            HIMEM_RAW_PTR = 0u32;
-            HIMEM_BASE = 0u32;
-        }
     }
 
     pub fn dirty_text_main_ptr(&self) -> u32 {

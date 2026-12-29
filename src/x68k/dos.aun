@@ -43,19 +43,6 @@ pub fn read_mem_u8(addr: u32) -> u8 {
     val as u8
 }
 
-// Write an 8-bit value to an arbitrary memory address.
-pub fn write_mem_u8(addr: u32, val: u8) {
-    let v: u32 = val as u32;
-    unsafe {
-        asm!(
-            "move.l d1, a0\nmove.b d2, (a0)",
-            in("d1") addr,
-            in("d2") v,
-            clobbers(a0)
-        );
-    }
-}
-
 // _EXIT ($FF00)
 pub fn exit() {
     unsafe {
@@ -270,49 +257,6 @@ pub fn nfiles(filbuf_ptr: u32) -> i32 {
         asm!(
             "move.l d1, -(sp)\n.word $FF4F\naddq.l #4, sp",
             in("d1") filbuf_ptr,
-            out("d0") ret,
-            clobbers(d1)
-        );
-    }
-    ret
-}
-
-// _MALLOC ($FF48): allocate `size` bytes from main memory.
-pub fn malloc(size: u32) -> i32 {
-    let mut ret: i32 = 0i32;
-    unsafe {
-        asm!(
-            "move.l d1, -(sp)\n.word $FF48\naddq.l #4, sp",
-            in("d1") size,
-            out("d0") ret,
-            clobbers(d1)
-        );
-    }
-    ret
-}
-
-// _MALLOC2 ($FF88): allocate with mode (0=low, 1=min, 2=high; 0x80+ for high memory if available).
-pub fn malloc2(mode: u16, size: u32) -> i32 {
-    let mut ret: i32 = 0i32;
-    unsafe {
-        asm!(
-            "move.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF88\naddq.l #6, sp",
-            in("d1") mode,
-            in("d2") size,
-            out("d0") ret,
-            clobbers(d1, d2)
-        );
-    }
-    ret
-}
-
-// _MFREE ($FF49): free memory block allocated by _MALLOC / _MALLOC2.
-pub fn mfree(ptr: u32) -> i32 {
-    let mut ret: i32 = 0i32;
-    unsafe {
-        asm!(
-            "move.l d1, -(sp)\n.word $FF49\naddq.l #4, sp",
-            in("d1") ptr,
             out("d0") ret,
             clobbers(d1)
         );

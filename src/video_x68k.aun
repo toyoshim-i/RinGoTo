@@ -32,9 +32,6 @@ static mut PREV_VICON_R2: u16 = 0u16;
 //   TEXT_LUT: 128 glyphs (0..63 normal, 64..127 inverse) x 8 lines x 8 words (16 KB)
 static mut HIRES_LUT: [u16; 16384];
 static mut TEXT_LUT: [u16; 8192];
-static mut HIRES_LUT_PTR: u32 = 0u32;
-static mut TEXT_LUT_PTR: u32 = 0u32;
-static mut LUT_HIMEM_PTR: u32 = 0u32;
 
 // GVRAM 16-color 512x512 base addresses (1 pixel = 1 word, 512 words/line = 1024 bytes/line)
 pub const GVRAM_PAGE0: u32 = 0x00C00000u32; // HIRES PAGE1
@@ -302,48 +299,6 @@ pub fn init_video_luts() {
         }
         inv = inv +% 1u16;
     }
-
-    // Default to .bss LUT pointers; promote to X68000 High Memory ($01000000+) if available.
-    let bss_h: u32 = addr_of(HIRES_LUT[0u16]) as u32;
-    let bss_t: u32 = addr_of(TEXT_LUT[0u16]) as u32;
-    HIRES_LUT_PTR = bss_h;
-    TEXT_LUT_PTR = bss_t;
-    let hm: u32 = super::x68k::dos::malloc2(2u16, 49152u32) as u32;
-    if (hm & 0x80000000u32) == 0u32 && hm >= 0x01000000u32 {
-        copy_longs(bss_h, hm, 8192u32);
-        copy_longs(bss_t, hm +% 32768u32, 4096u32);
-        LUT_HIMEM_PTR = hm;
-        HIRES_LUT_PTR = hm;
-        TEXT_LUT_PTR = hm +% 32768u32;
-    } else if (hm & 0x80000000u32) == 0u32 {
-        let _f: i32 = super::x68k::dos::mfree(hm);
-    }
-}
-
-fn copy_longs(src: u32, dst: u32, count: u32) {
-    let n: u32 = count -% 1u32;
-    unsafe {
-        asm!(
-            "
-            movea.l d0, a0
-            movea.l d1, a1
-__cl_lp:
-            move.l  (a0)+, (a1)+
-            dbra    d2, __cl_lp
-            ",
-            in("d0") src,
-            in("d1") dst,
-            in("d2") n,
-            clobbers(d2, a0, a1)
-        );
-    }
-}
-
-pub fn free_video_luts() {
-    if LUT_HIMEM_PTR != 0u32 {
-        let _f: i32 = super::x68k::dos::mfree(LUT_HIMEM_PTR);
-        LUT_HIMEM_PTR = 0u32;
-    }
 }
 
 // Fast 32-bit GVRAM text cell blit: 8 scanlines x (move.l x3 + move.w x1).
@@ -488,7 +443,7 @@ fn draw_text_cell(row: u16, col: u16, ch: u8, flash_on: bool) {
     let ascii: u8 = if raw < 0x20u8 { raw +% 0x40u8 } else { raw };
     let g_idx: u16 = ((ascii -% 0x20u8) as u16) | (if inverse { 64u16 } else { 0u16 });
 
-    let src_ptr: u32 = TEXT_LUT_PTR +% ((g_idx as u32) << 7u32);
+    let src_ptr: u32 = (addr_of(TEXT_LUT[0u16]) as u32) +% ((g_idx as u32) << 7u32);
     let x0: u32 = (ORIGIN_X +% (col *% 7u16)) as u32;
     let y0: u32 = (ORIGIN_Y +% (row << 3u16)) as u32;
     let dst_ptr: u32 = GVRAM_PAGE2 +% (y0 << 10u32) +% (x0 << 1u32);
@@ -552,7 +507,7 @@ fn render_hires_page(mmu: &mut Mmu, page: u8) {
     let ram_base: u16 = if page == 0u8 { 0x2000u16 } else { 0x4000u16 };
     let main_ram_ptr: u32 = mmu.main_ram_ptr();
     let gvram_page: u32 = if page == 0u8 { GVRAM_PAGE0 } else { GVRAM_PAGE1 };
-    let lut_ptr: u32 = HIRES_LUT_PTR;
+    let lut_ptr: u32 = addr_of(HIRES_LUT[0u16]) as u32;
 
     let mut w: u16 = 0u16;
     while w < 6u16 {

@@ -51,6 +51,19 @@ const MSG_NO_ROM: [u8; 32] = [
     b'M', 0x0Du8, 0x0Au8, 0u8,
 ];
 
+const MSG_NO_DISK2_ROM: [u8; 31] = [
+    b'E', b'r', b'r', b'o', b'r', b':', b' ', b'c', b'a', b'n', b'n', b'o', b't', b' ',
+    b'o', b'p', b'e', b'n', b' ', b'D', b'I', b'S', b'K', b'2', b'.', b'R', b'O', b'M',
+    0x0Du8, 0x0Au8, 0u8,
+];
+
+const MSG_NO_DISK: [u8; 20] = [
+    b'E', b'r', b'r', b'o', b'r', b':', b' ', b'c', b'a', b'n', b'n', b'o', b't', b' ',
+    b'o', b'p', b'e', b'n', b' ', 0u8,
+];
+
+const MSG_CRLF: [u8; 3] = [0x0Du8, 0x0Au8, 0u8];
+
 static mut CPU: Cpu6502 = Cpu6502 {
     total_cycles: 0u32,
     pc: 0u16,
@@ -96,39 +109,80 @@ fn load_disk2_rom() -> bool {
     false
 }
 
-fn parse_cli_args() {
-    let pdb: u32 = dos::get_pdb();
-    if pdb == 0u32 {
-        return;
+fn cmdline_has_data(ptr: u32) -> bool {
+    if ptr == 0u32 {
+        return false;
     }
-    let cmd_ptr: u32 = dos::read_mem_u32(pdb +% 0x10u32);
+    let len_b: u8 = dos::read_mem_u8(ptr);
+    if len_b != 0u8 {
+        return true;
+    }
+    let first: u8 = dos::read_mem_u8(ptr +% 1u32);
+    first != 0u8 && first != 0x0Du8 && first != 0x0Au8
+}
+
+fn parse_cli_args(entry_a2: u32) {
+    let mut cmd_ptr: u32 = 0u32;
+    if cmdline_has_data(entry_a2) {
+        cmd_ptr = entry_a2;
+    } else {
+        let pdb: u32 = dos::get_pdb();
+        if pdb != 0u32 {
+            let pdb_cmd: u32 = dos::read_mem_u32(pdb +% 0x10u32);
+            if cmdline_has_data(pdb_cmd) {
+                cmd_ptr = pdb_cmd;
+            }
+        }
+    }
     if cmd_ptr == 0u32 {
         return;
     }
-    let total_len: u16 = dos::read_mem_u8(cmd_ptr) as u16;
+    let mut total_len: u16 = dos::read_mem_u8(cmd_ptr) as u16;
+    if total_len == 0u16 {
+        total_len = 255u16;
+    }
     let mut i: u16 = 0u16;
     while i < total_len {
         let mut ch: u8 = dos::read_mem_u8(cmd_ptr +% 1u32 +% (i as u32));
-        while i < total_len && ch <= 0x20u8 && ch != 0u8 {
+        while i < total_len && ch <= 0x20u8 && ch != 0u8 && ch != 0x0Du8 && ch != 0x0Au8 {
             i = i +% 1u16;
             if i < total_len {
                 ch = dos::read_mem_u8(cmd_ptr +% 1u32 +% (i as u32));
             }
         }
-        if i >= total_len || ch == 0u8 {
+        if i >= total_len || ch == 0u8 || ch == 0x0Du8 || ch == 0x0Au8 {
             break;
         }
         let mut tlen: u16 = 0u16;
-        while i < total_len {
-            let c: u8 = dos::read_mem_u8(cmd_ptr +% 1u32 +% (i as u32));
-            if c <= 0x20u8 {
-                break;
-            }
-            if tlen < 63u16 {
-                ARG_TMP[tlen] = c;
-                tlen = tlen +% 1u16;
-            }
+        if ch == b'"' || ch == b'\'' {
+            let quote: u8 = ch;
             i = i +% 1u16;
+            while i < total_len {
+                let c: u8 = dos::read_mem_u8(cmd_ptr +% 1u32 +% (i as u32));
+                if c == 0u8 || c == 0x0Du8 || c == 0x0Au8 {
+                    break;
+                }
+                i = i +% 1u16;
+                if c == quote {
+                    break;
+                }
+                if tlen < 63u16 {
+                    ARG_TMP[tlen] = c;
+                    tlen = tlen +% 1u16;
+                }
+            }
+        } else {
+            while i < total_len {
+                let c: u8 = dos::read_mem_u8(cmd_ptr +% 1u32 +% (i as u32));
+                if c <= 0x20u8 {
+                    break;
+                }
+                if tlen < 63u16 {
+                    ARG_TMP[tlen] = c;
+                    tlen = tlen +% 1u16;
+                }
+                i = i +% 1u16;
+            }
         }
         ARG_TMP[tlen] = 0u8;
         if tlen == 0u16 {
@@ -200,9 +254,18 @@ fn mount_disk_image(drive: u8, fname_ptr: u32, force_ro: bool) -> bool {
 }
 
 pub fn main() -> u16 {
+    // Capture Human68k startup command-line register a2 before any function call clobbers it.
+    let mut entry_a2: u32 = 0u32;
+    unsafe {
+        asm!(
+            "move.l a2, d0",
+            out("d0") entry_a2,
+            clobbers()
+        );
+    }
+
     MMU.reset();
-    let _hm: bool = MMU.try_enable_himem();
-    parse_cli_args();
+    parse_cli_args(entry_a2);
     if !load_rom() {
         return 1u16;
     }
@@ -217,8 +280,24 @@ pub fn main() -> u16 {
         } else {
             addr_of(DISK2_FILENAME[0u16]) as u32
         };
-        let _d1: bool = mount_disk_image(0u8, d1_ptr, WP_DRIVE1);
-        let _d2: bool = mount_disk_image(1u8, d2_ptr, WP_DRIVE2);
+        let d1_ok: bool = mount_disk_image(0u8, d1_ptr, WP_DRIVE1);
+        if HAS_ARG_DISK1 && !d1_ok {
+            dos::print(addr_of(MSG_NO_DISK[0u16]) as u32);
+            dos::print(d1_ptr);
+            dos::print(addr_of(MSG_CRLF[0u16]) as u32);
+            return 1u16;
+        }
+        let d2_ok: bool = mount_disk_image(1u8, d2_ptr, WP_DRIVE2);
+        if HAS_ARG_DISK2 && !d2_ok {
+            MMU.close_all_disks();
+            dos::print(addr_of(MSG_NO_DISK[0u16]) as u32);
+            dos::print(d2_ptr);
+            dos::print(addr_of(MSG_CRLF[0u16]) as u32);
+            return 1u16;
+        }
+    } else if HAS_ARG_DISK1 {
+        dos::print(addr_of(MSG_NO_DISK2_ROM[0u16]) as u32);
+        return 1u16;
     }
 
     // Save current screen mode and switch to 512x512 16-color (31kHz)
@@ -238,9 +317,8 @@ pub fn main() -> u16 {
     CPU.reset(&mut MMU);
     cpu6502_m68k::init_fast_core(&mut CPU, &MMU);
 
-    // Main loop: run 8,192-cycle 6502 slices (~2x lower entry/exit overhead),
-    // coalesce video flush to every 2 slices (16,384 cycles = ~1 Apple II frame),
-    // blink FLASH cursor every 32 slices (~0.25s), and poll keyboard via direct IOCS work ($0812).
+    // Main loop: run 8,192-cycle 6502 slices, flush video and poll IOCS keyboard every
+    // 2 slices (16,384 cycles = ~1 Apple II frame), and blink FLASH cursor every 32 slices.
     let mut flash_on: bool = true;
     let mut slice_tick: u16 = 0u16;
     loop {
@@ -249,62 +327,59 @@ pub fn main() -> u16 {
 
         if unlikely((slice_tick & 1u16) == 0u16) {
             video_x68k::render_video_dirty(&mut MMU, flash_on);
-        }
 
-        if unlikely((slice_tick & 31u16) == 0u16) {
-            flash_on = !flash_on;
-            video_x68k::render_text_flash(&mut MMU, flash_on);
-        }
-
-        // Direct supervisor check of IOCS key buffer ($0812/$0BCA) avoids TRAP #15 ROM stalls
-        if unlikely(iocs::has_key_fast()) {
-            let k: u16 = iocs::b_keyinp();
-            let scan: u8 = (k >> 8u16) as u8;
-            let mut ch: u8 = (k & 0x00FFu16) as u8;
-            if ch == 0x1Bu8 {
-                // ESC opens TVRAM overlay menu (disk browser, swap, WP, reset, quit)
-                cpu6502_m68k::flush_fast_c0ec();
-                let act: u8 = menu_x68k::run_menu(&mut MMU);
-                if act == menu_x68k::MENU_QUIT {
-                    break;
-                } else if act == menu_x68k::MENU_RESET {
-                    CPU.reset(&mut MMU);
-                    cpu6502_m68k::sync_ctx(&MMU);
-                }
-                continue;
+            if unlikely((slice_tick & 31u16) == 0u16) {
+                flash_on = !flash_on;
+                video_x68k::render_text_flash(&mut MMU, flash_on);
             }
-            if ch == 0u8 {
-                if scan == 0x63u8 {
-                    // F1: swap Drive 1 and Drive 2 disks in-place
+
+            if unlikely(iocs::b_keysns() != 0u32) {
+                let k: u16 = iocs::b_keyinp();
+                let scan: u8 = (k >> 8u16) as u8;
+                let mut ch: u8 = (k & 0x00FFu16) as u8;
+                if ch == 0x1Bu8 {
+                    // ESC opens TVRAM overlay menu (disk browser, swap, WP, reset, quit)
                     cpu6502_m68k::flush_fast_c0ec();
-                    MMU.swap_disks();
-                    menu_x68k::swap_drive_names();
-                } else if scan == 0x3Bu8 {
-                    // Left arrow -> Apple II BS ($08)
-                    ch = 0x08u8;
-                } else if scan == 0x3Du8 {
-                    // Right arrow -> Apple II NAK ($15)
-                    ch = 0x15u8;
+                    let act: u8 = menu_x68k::run_menu(&mut MMU);
+                    if act == menu_x68k::MENU_QUIT {
+                        break;
+                    } else if act == menu_x68k::MENU_RESET {
+                        CPU.reset(&mut MMU);
+                        cpu6502_m68k::sync_ctx(&MMU);
+                    }
+                    continue;
                 }
-            }
-            if ch != 0u8 {
-                // Apple II Plus expects uppercase ASCII
-                if ch >= b'a' && ch <= b'z' {
-                    ch = ch -% 32u8;
+                if ch == 0u8 {
+                    if scan == 0x63u8 {
+                        // F1: swap Drive 1 and Drive 2 disks in-place
+                        cpu6502_m68k::flush_fast_c0ec();
+                        MMU.swap_disks();
+                        menu_x68k::swap_drive_names();
+                    } else if scan == 0x3Bu8 {
+                        // Left arrow -> Apple II BS ($08)
+                        ch = 0x08u8;
+                    } else if scan == 0x3Du8 {
+                        // Right arrow -> Apple II NAK ($15)
+                        ch = 0x15u8;
+                    }
                 }
-                MMU.press_key(ch);
+                if ch != 0u8 {
+                    // Apple II Plus expects uppercase ASCII
+                    if ch >= b'a' && ch <= b'z' {
+                        ch = ch -% 32u8;
+                    }
+                    MMU.press_key(ch);
+                }
             }
         }
     }
 
-    // Restore HRL, supervisor mode, flush/close disk files, free High Memory, and restore CRT mode
+    // Restore HRL, supervisor mode, flush/close disk files, and restore CRT mode
     video_x68k::restore_crtc_hrl();
     if old_ssp >= 0i32 {
         let _r: i32 = dos::super_mode(old_ssp as u32);
     }
     MMU.close_all_disks();
-    video_x68k::free_video_luts();
-    MMU.free_himem();
     let _rm: i32 = iocs::crtmod(old_mode);
     iocs::b_curon();
     0u16
