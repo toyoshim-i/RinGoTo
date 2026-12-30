@@ -2,7 +2,7 @@
 // Triggered by ESC during emulation; leaves Apple II GVRAM untouched.
 
 use super::disk2;
-use super::mmu::Mmu;
+use super::mmu::{Mmu, VBL_MODE_CYCLE, VBL_MODE_HOST_1, VBL_MODE_HOST_2};
 use super::video_x68k;
 use super::x68k::dos;
 use super::x68k::iocs;
@@ -32,6 +32,7 @@ static mut ENTRY_NAMES: [u8; 2304]; // 96 * 24 bytes
 static mut ENTRY_IS_DIR: [u8; 96];
 static mut ENTRY_COUNT: u16 = 0u16;
 static mut TURBO_MODE: bool = false;
+static mut RENDER_DIV: u8 = 1u8;
 
 // Shift-add avoids 32-bit runtime mul32 (`idx * 24`) on MC68000 (TODO(aun#1023)).
 fn entry_name_off(idx: u16) -> u32 {
@@ -41,6 +42,10 @@ fn entry_name_off(idx: u16) -> u32 {
 
 pub fn is_turbo_requested() -> bool {
     TURBO_MODE
+}
+
+pub fn render_div_requested() -> u8 {
+    RENDER_DIV
 }
 
 // Static menu strings (NUL-terminated)
@@ -70,11 +75,26 @@ const S_WP2: [u8; 26] = [
     b'[', b'P', b']', b' ', b'T', b'O', b'G', b'G', b'L', b'E', b' ', b'D',
     b'R', b'I', b'V', b'E', b' ', b'2', b' ', b'R', b'O', b'/', b'R', b'W', b' ', 0u8,
 ];
-const S_SPEED_PFX: [u8; 12] = [
-    b'[', b'T', b']', b' ', b'S', b'P', b'E', b'E', b'D', b':', b' ', 0u8,
+const S_SPEED_PFX: [u8; 18] = [
+    b'[', b'T', b']', b' ', b'S', b'P', b'E', b'E', b'D', b':', b' ',
+    b' ', b' ', b' ', b' ', b' ', b' ', 0u8,
 ];
 const S_SPEED_SYNC: [u8; 6] = [b'S', b'Y', b'N', b'C', b' ', 0u8];
 const S_SPEED_TURBO: [u8; 6] = [b'T', b'U', b'R', b'B', b'O', 0u8];
+const S_VBL_PFX: [u8; 18] = [
+    b'[', b'V', b']', b' ', b'V', b'B', b'L', b' ', b'(', b'$', b'C',
+    b'0', b'1', b'9', b')', b':', b' ', 0u8,
+];
+const S_VBL_CYCLE: [u8; 9] = [b'C', b'Y', b'C', b'L', b'E', b' ', b' ', b' ', 0u8];
+const S_VBL_HOST1: [u8; 9] = [b'H', b'O', b'S', b'T', b' ', b'1', b'/', b'1', 0u8];
+const S_VBL_HOST2: [u8; 9] = [b'H', b'O', b'S', b'T', b' ', b'1', b'/', b'2', 0u8];
+const S_SKIP_PFX: [u8; 18] = [
+    b'[', b'F', b']', b' ', b'V', b'I', b'D', b'E', b'O', b' ', b'S',
+    b'K', b'I', b'P', b':', b' ', b' ', 0u8,
+];
+const S_SKIP_1: [u8; 11] = [b'1', b'/', b'1', b' ', b'(', b'5', b'5', b'H', b'Z', b')', 0u8];
+const S_SKIP_2: [u8; 11] = [b'1', b'/', b'2', b' ', b'(', b'2', b'8', b'H', b'Z', b')', 0u8];
+const S_SKIP_3: [u8; 11] = [b'1', b'/', b'3', b' ', b'(', b'1', b'8', b'H', b'Z', b')', 0u8];
 const S_RESET: [u8; 19] = [
     b'[', b'R', b']', b' ', b'R', b'E', b'S', b'E', b'T', b' ', b'A', b'P',
     b'P', b'L', b'E', b' ', b'I', b'I', 0u8,
@@ -420,7 +440,7 @@ fn run_file_browser(mmu: &mut Mmu, drive: u8) {
 }
 
 fn draw_drive_wp_badge(mmu: &Mmu, drive: u8) {
-    let row: u16 = if drive == 0u8 { 5u16 } else { 7u16 };
+    let row: u16 = if drive == 0u8 { 5u16 } else { 6u16 };
     if mmu.is_disk_inserted(drive) {
         let wp_ptr: u32 = if mmu.is_disk_wp(drive) {
             addr_of(S_RO[0u16]) as u32
@@ -433,6 +453,7 @@ fn draw_drive_wp_badge(mmu: &Mmu, drive: u8) {
 
 fn draw_main_item(mmu: &Mmu, idx: u8, is_sel: bool, clear_first: bool) {
     let color: u8 = if is_sel { 3u8 } else { 1u8 };
+    let val_color: u8 = if is_sel { 3u8 } else { 2u8 };
     let cursor_ch: u8 = if is_sel { b'>' } else { b' ' };
     if idx == 0u8 {
         if clear_first { video_x68k::menu_clear_row(5u16); }
@@ -445,39 +466,62 @@ fn draw_main_item(mmu: &Mmu, idx: u8, is_sel: bool, clear_first: bool) {
             video_x68k::menu_draw_str(5u16, 16u16, addr_of(S_EMPTY[0u16]) as u32, color);
         }
     } else if idx == 1u8 {
-        if clear_first { video_x68k::menu_clear_row(7u16); }
-        video_x68k::menu_draw_char(7u16, 1u16, cursor_ch, color);
-        video_x68k::menu_draw_str(7u16, 3u16, addr_of(S_D2_PFX[0u16]) as u32, color);
+        if clear_first { video_x68k::menu_clear_row(6u16); }
+        video_x68k::menu_draw_char(6u16, 1u16, cursor_ch, color);
+        video_x68k::menu_draw_str(6u16, 3u16, addr_of(S_D2_PFX[0u16]) as u32, color);
         if mmu.is_disk_inserted(1u8) {
-            video_x68k::menu_draw_str(7u16, 16u16, addr_of(DRIVE2_NAME[0u16]) as u32, color);
+            video_x68k::menu_draw_str(6u16, 16u16, addr_of(DRIVE2_NAME[0u16]) as u32, color);
             draw_drive_wp_badge(mmu, 1u8);
         } else {
-            video_x68k::menu_draw_str(7u16, 16u16, addr_of(S_EMPTY[0u16]) as u32, color);
+            video_x68k::menu_draw_str(6u16, 16u16, addr_of(S_EMPTY[0u16]) as u32, color);
         }
     } else if idx == 2u8 {
-        video_x68k::menu_draw_char(10u16, 1u16, cursor_ch, color);
-        video_x68k::menu_draw_str(10u16, 3u16, addr_of(S_SWAP[0u16]) as u32, color);
+        video_x68k::menu_draw_char(8u16, 1u16, cursor_ch, color);
+        video_x68k::menu_draw_str(8u16, 3u16, addr_of(S_SWAP[0u16]) as u32, color);
     } else if idx == 3u8 {
-        video_x68k::menu_draw_char(12u16, 1u16, cursor_ch, color);
-        video_x68k::menu_draw_str(12u16, 3u16, addr_of(S_WP1[0u16]) as u32, color);
+        video_x68k::menu_draw_char(9u16, 1u16, cursor_ch, color);
+        video_x68k::menu_draw_str(9u16, 3u16, addr_of(S_WP1[0u16]) as u32, color);
     } else if idx == 4u8 {
-        video_x68k::menu_draw_char(14u16, 1u16, cursor_ch, color);
-        video_x68k::menu_draw_str(14u16, 3u16, addr_of(S_WP2[0u16]) as u32, color);
+        video_x68k::menu_draw_char(10u16, 1u16, cursor_ch, color);
+        video_x68k::menu_draw_str(10u16, 3u16, addr_of(S_WP2[0u16]) as u32, color);
     } else if idx == 5u8 {
-        video_x68k::menu_draw_char(16u16, 1u16, cursor_ch, color);
-        video_x68k::menu_draw_str(16u16, 3u16, addr_of(S_SPEED_PFX[0u16]) as u32, color);
+        video_x68k::menu_draw_char(12u16, 1u16, cursor_ch, color);
+        video_x68k::menu_draw_str(12u16, 3u16, addr_of(S_SPEED_PFX[0u16]) as u32, color);
         let spd_ptr: u32 = if TURBO_MODE {
             addr_of(S_SPEED_TURBO[0u16]) as u32
         } else {
             addr_of(S_SPEED_SYNC[0u16]) as u32
         };
-        video_x68k::menu_draw_str(16u16, 14u16, spd_ptr, if is_sel { 3u8 } else { 2u8 });
+        video_x68k::menu_draw_str(12u16, 20u16, spd_ptr, val_color);
     } else if idx == 6u8 {
-        video_x68k::menu_draw_char(18u16, 1u16, cursor_ch, color);
-        video_x68k::menu_draw_str(18u16, 3u16, addr_of(S_RESET[0u16]) as u32, color);
+        video_x68k::menu_draw_char(13u16, 1u16, cursor_ch, color);
+        video_x68k::menu_draw_str(13u16, 3u16, addr_of(S_VBL_PFX[0u16]) as u32, color);
+        let vmode: u8 = mmu.vbl_mode();
+        let vbl_ptr: u32 = if vmode == VBL_MODE_HOST_1 {
+            addr_of(S_VBL_HOST1[0u16]) as u32
+        } else if vmode == VBL_MODE_HOST_2 {
+            addr_of(S_VBL_HOST2[0u16]) as u32
+        } else {
+            addr_of(S_VBL_CYCLE[0u16]) as u32
+        };
+        video_x68k::menu_draw_str(13u16, 20u16, vbl_ptr, val_color);
     } else if idx == 7u8 {
-        video_x68k::menu_draw_char(20u16, 1u16, cursor_ch, color);
-        video_x68k::menu_draw_str(20u16, 3u16, addr_of(S_QUIT[0u16]) as u32, color);
+        video_x68k::menu_draw_char(14u16, 1u16, cursor_ch, color);
+        video_x68k::menu_draw_str(14u16, 3u16, addr_of(S_SKIP_PFX[0u16]) as u32, color);
+        let skip_ptr: u32 = if RENDER_DIV == 2u8 {
+            addr_of(S_SKIP_2[0u16]) as u32
+        } else if RENDER_DIV == 3u8 {
+            addr_of(S_SKIP_3[0u16]) as u32
+        } else {
+            addr_of(S_SKIP_1[0u16]) as u32
+        };
+        video_x68k::menu_draw_str(14u16, 20u16, skip_ptr, val_color);
+    } else if idx == 8u8 {
+        video_x68k::menu_draw_char(16u16, 1u16, cursor_ch, color);
+        video_x68k::menu_draw_str(16u16, 3u16, addr_of(S_RESET[0u16]) as u32, color);
+    } else if idx == 9u8 {
+        video_x68k::menu_draw_char(17u16, 1u16, cursor_ch, color);
+        video_x68k::menu_draw_str(17u16, 3u16, addr_of(S_QUIT[0u16]) as u32, color);
     }
 }
 
@@ -487,7 +531,7 @@ fn draw_main_menu(mmu: &Mmu, sel: u8) {
     draw_curdir_line(3u16);
 
     let mut i: u8 = 0u8;
-    while i < 8u8 {
+    while i < 10u8 {
         draw_main_item(mmu, i, sel == i, false);
         i = i +% 1u8;
     }
@@ -495,8 +539,9 @@ fn draw_main_menu(mmu: &Mmu, sel: u8) {
     video_x68k::menu_draw_str(22u16, 1u16, addr_of(S_HELP_MAIN[0u16]) as u32, 2u8);
 }
 
-pub fn run_menu(mmu: &mut Mmu, is_turbo: bool) -> u8 {
+pub fn run_menu(mmu: &mut Mmu, is_turbo: bool, render_div: u8) -> u8 {
     TURBO_MODE = is_turbo;
+    RENDER_DIV = if render_div >= 1u8 && render_div <= 3u8 { render_div } else { 1u8 };
     video_x68k::menu_open_overlay();
     let mut sel: u8 = 0u8;
     draw_main_menu(mmu, sel);
@@ -513,14 +558,14 @@ pub fn run_menu(mmu: &mut Mmu, is_turbo: bool) -> u8 {
         }
         if scan == 0x3Cu8 || ch == b'K' {
             let old_sel: u8 = sel;
-            if sel > 0u8 { sel = sel -% 1u8; } else { sel = 7u8; }
+            if sel > 0u8 { sel = sel -% 1u8; } else { sel = 9u8; }
             draw_main_item(mmu, old_sel, false, false);
             draw_main_item(mmu, sel, true, false);
             continue;
         }
         if scan == 0x3Eu8 || ch == b'J' {
             let old_sel: u8 = sel;
-            if sel < 7u8 { sel = sel +% 1u8; } else { sel = 0u8; }
+            if sel < 9u8 { sel = sel +% 1u8; } else { sel = 0u8; }
             draw_main_item(mmu, old_sel, false, false);
             draw_main_item(mmu, sel, true, false);
             continue;
@@ -541,10 +586,14 @@ pub fn run_menu(mmu: &mut Mmu, is_turbo: bool) -> u8 {
             act = 4u8;
         } else if ch == b'T' {
             act = 5u8;
-        } else if ch == b'R' {
+        } else if ch == b'V' {
             act = 6u8;
-        } else if ch == b'Q' {
+        } else if ch == b'F' {
             act = 7u8;
+        } else if ch == b'R' {
+            act = 8u8;
+        } else if ch == b'Q' {
+            act = 9u8;
         }
 
         if act == 0u8 {
@@ -570,9 +619,29 @@ pub fn run_menu(mmu: &mut Mmu, is_turbo: bool) -> u8 {
             TURBO_MODE = !TURBO_MODE;
             draw_main_item(mmu, 5u8, sel == 5u8, false);
         } else if act == 6u8 {
+            let cur_vbl: u8 = mmu.vbl_mode();
+            let next_vbl: u8 = if cur_vbl == VBL_MODE_CYCLE {
+                VBL_MODE_HOST_1
+            } else if cur_vbl == VBL_MODE_HOST_1 {
+                VBL_MODE_HOST_2
+            } else {
+                VBL_MODE_CYCLE
+            };
+            mmu.set_vbl_mode(next_vbl);
+            draw_main_item(mmu, 6u8, sel == 6u8, false);
+        } else if act == 7u8 {
+            if RENDER_DIV == 1u8 {
+                RENDER_DIV = 2u8;
+            } else if RENDER_DIV == 2u8 {
+                RENDER_DIV = 3u8;
+            } else {
+                RENDER_DIV = 1u8;
+            }
+            draw_main_item(mmu, 7u8, sel == 7u8, false);
+        } else if act == 8u8 {
             result = MENU_RESET;
             break;
-        } else if act == 7u8 {
+        } else if act == 9u8 {
             result = MENU_QUIT;
             break;
         }

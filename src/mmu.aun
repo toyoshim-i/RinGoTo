@@ -5,6 +5,12 @@ use super::disk2;
 use super::video_dirty::{
     HiresDirty, TextDirty, decode_hires_offset, decode_text_offset,
 };
+use super::x68k::iocs;
+
+// Apple IIe $C019 (RDVBLBAR) VBL exposure modes.
+pub const VBL_MODE_CYCLE: u8 = 0u8;  // Exact emulated 17,030-cyc Apple IIe VBL
+pub const VBL_MODE_HOST_1: u8 = 1u8; // Raw host X68000 VBLANK passthrough (1/1 VSYNC)
+pub const VBL_MODE_HOST_2: u8 = 2u8; // Raw host X68000 VBLANK passthrough (1/2 VSYNC)
 
 // Soft-switch flags (II Plus + IIe); 4-byte fields first for natural alignment.
 #[align(4)]
@@ -137,12 +143,13 @@ pub struct Mmu {
     disk_cycle: u32,
     vbl_frame_base: u32,
     flash_rows: u32,
+    host_vsync_count: u32,
     flat_mode: bool,
     disk2_rom_loaded: bool,
     slot6_rom_enabled: bool,
     any_aux_read: bool,
     any_aux_write: bool,
-    _pad0: u8,
+    vbl_mode: u8,
     _pad1: u8,
     _pad2: u8,
 }
@@ -158,11 +165,13 @@ impl Mmu {
         self.disk_cycle = 0u32;
         self.vbl_frame_base = 0u32;
         self.flash_rows = 0u32;
+        self.host_vsync_count = 0u32;
         self.flat_mode = false;
         self.disk2_rom_loaded = false;
         self.slot6_rom_enabled = false;
         self.any_aux_read = false;
         self.any_aux_write = false;
+        self.vbl_mode = VBL_MODE_CYCLE;
         DIRTY_TEXT_MAIN.clear();
         DIRTY_TEXT_AUX.clear();
         DIRTY_HIRES1_MAIN.clear();
@@ -296,6 +305,18 @@ __mmu_clr_ram_lp:
 
     pub fn set_disk_cycle(&mut self, cyc: u32) {
         self.disk_cycle = cyc;
+    }
+
+    pub fn set_vbl_mode(&mut self, mode: u8) {
+        self.vbl_mode = if mode <= VBL_MODE_HOST_2 { mode } else { VBL_MODE_CYCLE };
+    }
+
+    pub fn vbl_mode(&self) -> u8 {
+        self.vbl_mode
+    }
+
+    pub fn set_host_vsync_count(&mut self, count: u32) {
+        self.host_vsync_count = count;
     }
 
     pub fn main_ram_ptr(&self) -> u32 {
@@ -539,17 +560,37 @@ __mmu_clr_ram_lp:
                 0x17u8 => if self.sw.slotc3rom { 0x80u8 } else { 0u8 },
                 0x18u8 => if self.sw.store80 { 0x80u8 } else { 0u8 },
                 0x19u8 => {
-                    // Apple IIe RDVBLBAR: bit 7 = 1 during active display (0..12479), 0 during VBL (12480..17029).
-                    let mut diff: u32 = self.disk_cycle -% self.vbl_frame_base;
-                    while diff >= 1703000u32 {
-                        self.vbl_frame_base = self.vbl_frame_base +% 1703000u32;
-                        diff = diff -% 1703000u32;
+                    // Apple IIe RDVBLBAR: active-low (bit 7 = 0 during VBL, 1 during active display).
+                    if likely(self.vbl_mode == VBL_MODE_CYCLE) {
+                        // Exact emulated Apple IIe cadence: 17,030 cyc/frame, VBL during 12,480..17,029.
+                        let mut diff: u32 = self.disk_cycle -% self.vbl_frame_base;
+                        while diff >= 1703000u32 {
+                            self.vbl_frame_base = self.vbl_frame_base +% 1703000u32;
+                            diff = diff -% 1703000u32;
+                        }
+                        while diff >= 17030u32 {
+                            self.vbl_frame_base = self.vbl_frame_base +% 17030u32;
+                            diff = diff -% 17030u32;
+                        }
+                        if diff >= 12480u32 { 0x00u8 } else { 0x80u8 }
+                    } else if self.vbl_mode == VBL_MODE_HOST_1 {
+                        // Raw host X68000 VBLANK passthrough on every host VSYNC (~55.5 Hz).
+                        if iocs::mfp_vdisp_active() { 0x80u8 } else { 0x00u8 }
+                    } else {
+                        // VBL_MODE_HOST_2: expose host VBLANK on every 2nd host VSYNC (~27.8 Hz).
+                        // _VDISPST mode 0 increments VSYNC_TICKS at VBLANK start, so (phase & 1)
+                        // stays constant across the entire VBLANK window without mid-VBLANK glitches.
+                        let phase: u32 = if iocs::is_vsync_irq_active() {
+                            iocs::vsync_ticks()
+                        } else {
+                            self.host_vsync_count
+                        };
+                        if (phase & 1u32) == 0u32 && !iocs::mfp_vdisp_active() {
+                            0x00u8
+                        } else {
+                            0x80u8
+                        }
                     }
-                    while diff >= 17030u32 {
-                        self.vbl_frame_base = self.vbl_frame_base +% 17030u32;
-                        diff = diff -% 17030u32;
-                    }
-                    if diff >= 12480u32 { 0x00u8 } else { 0x80u8 }
                 }
                 0x1Au8 => if self.sw.text { 0x80u8 } else { 0u8 },
                 0x1Bu8 => if self.sw.mixed { 0x80u8 } else { 0u8 },
@@ -875,4 +916,14 @@ fn mmu_language_card_two_read_and_iie_80store() {
     // Large jump (300 frames + 13000 cyc -> in VBL)
     TEST_MMU.set_disk_cycle(300u32 *% 17030u32 +% 13000u32);
     assert!(TEST_MMU.read_u8(0xC019u16) == 0x00u8);
+
+    // VBL mode selection & clamping
+    assert!(TEST_MMU.vbl_mode() == VBL_MODE_CYCLE);
+    TEST_MMU.set_vbl_mode(VBL_MODE_HOST_1);
+    assert!(TEST_MMU.vbl_mode() == VBL_MODE_HOST_1);
+    TEST_MMU.set_vbl_mode(VBL_MODE_HOST_2);
+    assert!(TEST_MMU.vbl_mode() == VBL_MODE_HOST_2);
+    TEST_MMU.set_host_vsync_count(42u32);
+    TEST_MMU.set_vbl_mode(99u8);
+    assert!(TEST_MMU.vbl_mode() == VBL_MODE_CYCLE);
 }

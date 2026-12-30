@@ -198,6 +198,10 @@ pub fn vsync_stop() {
     }
 }
 
+pub fn is_vsync_irq_active() -> bool {
+    VSYNC_IRQ_ACTIVE
+}
+
 // Volatile read of VSYNC_TICKS so the compiler never hoists it across idle-wait loops.
 pub fn vsync_ticks() -> u32 {
     let ptr: u32 = addr_of(VSYNC_TICKS) as u32;
