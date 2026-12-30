@@ -157,48 +157,51 @@ pub fn close(handle: u16) -> i32 {
 }
 
 // _READ ($FF3F): read up to `len` bytes into `buf_ptr`.
+// TODO(aun#1028): use caller-saved a1 instead of callee-saved d3 (aun-m68k omits InlineAsm d3 saves).
 pub fn read(handle: u16, buf_ptr: u32, len: u32) -> i32 {
     let mut ret: i32 = 0i32;
     unsafe {
         asm!(
-            "move.l d3, -(sp)\nmove.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF3F\nlea 10(sp), sp",
+            "move.l a1, -(sp)\nmove.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF3F\nlea 10(sp), sp",
             in("d1") handle,
             in("d2") buf_ptr,
-            in("d3") len,
+            in("a1") len,
             out("d0") ret,
-            clobbers(d1, d2, d3)
+            clobbers(d1, d2, a1)
         );
     }
     ret
 }
 
 // _WRITE ($FF40): write `len` bytes from `buf_ptr`.
+// TODO(aun#1028): use caller-saved a1 instead of callee-saved d3.
 pub fn write(handle: u16, buf_ptr: u32, len: u32) -> i32 {
     let mut ret: i32 = 0i32;
     unsafe {
         asm!(
-            "move.l d3, -(sp)\nmove.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF40\nlea 10(sp), sp",
+            "move.l a1, -(sp)\nmove.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF40\nlea 10(sp), sp",
             in("d1") handle,
             in("d2") buf_ptr,
-            in("d3") len,
+            in("a1") len,
             out("d0") ret,
-            clobbers(d1, d2, d3)
+            clobbers(d1, d2, a1)
         );
     }
     ret
 }
 
 // _SEEK ($FF42): seek file handle (mode: 0=SET, 1=CUR, 2=END). Returns new offset or negative error.
+// TODO(aun#1028): use caller-saved a1 instead of callee-saved d3.
 pub fn seek(handle: u16, offset: i32, mode: u16) -> i32 {
     let mut ret: i32 = 0i32;
     unsafe {
         asm!(
-            "move.w d3, -(sp)\nmove.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF42\nlea 8(sp), sp",
+            "move.w a1, -(sp)\nmove.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF42\nlea 8(sp), sp",
             in("d1") handle,
             in("d2") offset,
-            in("d3") mode,
+            in("a1") mode,
             out("d0") ret,
-            clobbers(d1, d2, d3)
+            clobbers(d1, d2, a1)
         );
     }
     ret
@@ -235,16 +238,17 @@ pub fn curdir(drive: u16, buf_ptr: u32) -> i32 {
 
 // _FILES ($FF4E): find first matching file/dir entry into 53-byte `filbuf_ptr`.
 // Returns 0 on match, negative on no match / error.
+// TODO(aun#1028): use caller-saved a1 instead of callee-saved d3.
 pub fn files(filbuf_ptr: u32, pattern_ptr: u32, attr: u16) -> i32 {
     let mut ret: i32 = 0i32;
     unsafe {
         asm!(
-            "move.w d3, -(sp)\nmove.l d2, -(sp)\nmove.l d1, -(sp)\n.word $FF4E\nlea 10(sp), sp",
+            "move.w a1, -(sp)\nmove.l d2, -(sp)\nmove.l d1, -(sp)\n.word $FF4E\nlea 10(sp), sp",
             in("d1") filbuf_ptr,
             in("d2") pattern_ptr,
-            in("d3") attr,
+            in("a1") attr,
             out("d0") ret,
-            clobbers(d1, d2, d3)
+            clobbers(d1, d2, a1)
         );
     }
     ret

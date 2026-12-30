@@ -360,15 +360,15 @@ __btc_end:
 // Fast 32-bit GVRAM HIRES span blit using 32KB HIRES_LUT (lsl.w #4 + move.l x3 + move.w x1).
 // count_flags = (count_minus_1) | (start_is_0 << 8) | (end_is_39 << 9) | (start_odd << 10)
 // TODO(aun#1018): remove #[inline(never)] once InlineAsm internal labels are uniquified on clone.
+// TODO(aun#1028): pass all 4 inputs in caller-saved regs (a0/a1/a2/d0) and save d3-d6 manually;
+// aun-m68k does not save callee-saved regs referenced by InlineAsm in()/clobbers().
 #[inline(never)]
 fn blit_hires_span_32(ram_ptr: u32, gvram_ptr: u32, lut_ptr: u32, count_flags: u32) {
     unsafe {
         asm!(
             "
-            movem.l d4-d6/a2-a3, -(sp)
-            movea.l d0, a0          ; ram_ptr (&MAIN_RAM[row_addr + start_col])
-            movea.l d1, a1          ; gvram_ptr
-            movea.l d2, a2          ; &HIRES_LUT[0]
+            movem.l d3-d6, -(sp)
+            move.l  d0, d3          ; count_flags (d3 saved above; a0=ram, a1=gvram, a2=lut)
             move.w  d3, d4
             andi.w  #$00FF, d4      ; d4 = dbra counter (count - 1)
             ; prev_b -> d5.b (bit 0 = left_bit = (prev_b >> 6) & 1)
@@ -421,13 +421,13 @@ __bhs_nr:
             move.w  d2, d1
             eori.w  #$0400, d6
             dbra    d4, __bhs_lp
-            movem.l (sp)+, d4-d6/a2-a3
+            movem.l (sp)+, d3-d6
             ",
-            in("d0") ram_ptr,
-            in("d1") gvram_ptr,
-            in("d2") lut_ptr,
-            in("d3") count_flags,
-            clobbers(d0, d1, d2, d3, a0, a1)
+            in("a0") ram_ptr,
+            in("a1") gvram_ptr,
+            in("a2") lut_ptr,
+            in("d0") count_flags,
+            clobbers(d0, d1, d2, a0, a1, a3)
         );
     }
 }
