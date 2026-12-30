@@ -43,6 +43,7 @@ const CTX_DIRTY_TEXT: u16    = 11u16; // -20(a4)
 const CTX_DIRTY_H1: u16      = 12u16; // -16(a4)
 const CTX_DIRTY_H2: u16      = 13u16; // -12(a4)
 const CTX_FLASH_ROWS: u16    = 14u16; // -8(a4)
+const CTX_WAIT_PHYS_PC: u16  = 15u16; // -4(a4): physical addr of ROM $FCA8 WAIT, or 0
 
 const RD_TBL_OFF: u16 = 16u16;
 const WR_TBL_OFF: u16 = 272u16;
@@ -182,6 +183,15 @@ pub fn sync_ctx(mmu: &Mmu) {
             0u32
         };
         k = k +% 1u16;
+    }
+
+    // Route jumps/calls into page $FC through the cold handler when standard Apple II Monitor ROM
+    // WAIT ($FCA8..$FCB3) is mapped, giving 0-cycle overhead on all other 255 pages.
+    if !lc_rd && mmu.has_standard_wait_rom() {
+        FAST_MEM[PC_TBL_OFF +% 0xFCu16] = 0u32;
+        FAST_MEM[CTX_WAIT_PHYS_PC] = rom +% 0x2CA8u32;
+    } else {
+        FAST_MEM[CTX_WAIT_PHYS_PC] = 0u32;
     }
 }
 
@@ -346,6 +356,13 @@ pub fn run_slice_fast(cpu: &mut Cpu6502, mmu: &mut Mmu, budget: i16) -> u16 {
             bsr     __c65_set_pc_hl
             tst.w   d7
             ble     __c65_exit
+            move.l  -4(a4), d0
+            beq.s   __c65_next
+            cmpa.l  d0, a0
+            beq     __cold_rom_wait_fca8
+            addq.l  #1, d0
+            cmpa.l  d0, a0
+            beq     __cold_rom_wait_fca9
 
 __c65_next:
             moveq   #0, d0
@@ -4781,17 +4798,106 @@ __cold_decab:
 __cold_jmp_abs:
             lsr.w   #2, d1
             bsr     __c65_set_pc_hl
-            bra     __ret_jmp_abs
+            subq.w  #3, d7
+            ble     __c65_exit
+            cmpa.l  -4(a4), a0
+            beq.s   __cold_rom_wait_fca8
+            bra     __c65_next
 
 __cold_jsr:
             lsr.w   #2, d1
             bsr     __c65_set_pc_hl
-            bra     __ret_jsr
+            subq.w  #6, d7
+            ble     __c65_exit
+            cmpa.l  -4(a4), a0
+            beq.s   __cold_rom_wait_fca8
+            bra     __c65_next
 
 __cold_rts:
             lsr.w   #2, d1
             bsr     __c65_set_pc_hl
-            bra     __ret_rts
+            subq.w  #6, d7
+            ble     __c65_exit
+            cmpa.l  -4(a4), a0
+            beq.s   __cold_rom_wait_fca8
+            bra     __c65_next
+
+; Cycle-exact, slice-bounded acceleration for standard Apple II Monitor ROM WAIT ($FCA8..$FCB3):
+;   $FCA8: SEC; $FCA9: PHA; SBC #$01; BNE -4; PLA; SBC #$01; BNE -10; $FCB3: RTS
+; Only entered when System ROM is mapped, $FCA8..$FCB3 verified at ROM load, and D=0 (binary mode).
+__cold_rom_wait_fca8:
+            tst.b   d6
+            bmi     __cold_wait_normal
+            ori.b   #$01, d6
+            addq.l  #1, a0
+            subq.w  #2, d7
+            ble     __c65_exit
+__cold_rom_wait_fca9:
+            tst.b   d6
+            bmi     __cold_wait_normal
+            btst    #0, d6
+            beq.s   __cold_wait_c0
+            tst.b   d2
+            beq.s   __cold_wait_a0
+__cold_wait_lp:
+            cmpi.w  #1, d2
+            beq.s   __cold_wait_last
+            move.w  d2, d0
+            lsl.w   #2, d0
+            add.w   d2, d0
+            addi.w  #11, d0
+            subq.w  #1, d2
+            sub.w   d0, d7
+            bgt.s   __cold_wait_lp
+            andi.b  #$FD, d6
+            cmpi.b  #$7F, d2
+            bne.s   __cold_wait_nv
+            ori.b   #$02, d6
+__cold_wait_nv:
+            move.b  d2, d5
+            ext.w   d5
+            move.b  d2, d0
+            addq.b  #1, d0
+            swap    d6
+            move.b  d0, (a3, d6.w)
+            swap    d6
+            bra     __c65_exit
+__cold_wait_c0:
+            cmpi.w  #$00FF, d2
+            bne     __cold_wait_normal
+__cold_wait_ff_c0:
+            move.l  #$000000FE, d2
+            ori.b   #$01, d6
+            andi.b  #$FD, d6
+            move.w  #$FFFE, d5
+            swap    d6
+            move.b  #$FF, (a3, d6.w)
+            swap    d6
+            subi.w  #1281, d7
+            ble     __c65_exit
+            bra.s   __cold_wait_lp
+__cold_wait_a0:
+            move.l  #$000000FF, d2
+            andi.b  #$FC, d6
+            move.w  #$FFFF, d5
+            swap    d6
+            clr.b   (a3, d6.w)
+            swap    d6
+            subi.w  #1286, d7
+            ble     __c65_exit
+            bra.s   __cold_wait_ff_c0
+__cold_wait_last:
+            moveq   #0, d2
+            moveq   #0, d5
+            andi.b  #$FD, d6
+            swap    d6
+            move.b  #1, (a3, d6.w)
+            swap    d6
+            lea     10(a0), a0
+            subi.w  #15, d7
+            ble     __c65_exit
+__cold_wait_normal:
+            bra     __c65_next
 
 
 __c65_ret:

@@ -287,10 +287,118 @@ impl Cpu6502 {
         let _used: u16 = self.run_slice(mmu, 1i16);
     }
 
+    // Cycle-exact slice-bounded acceleration for standard Apple II Monitor ROM WAIT ($FCA8..$FCB3):
+    //   $FCA8: SEC; PHA; (SBC #$01; BNE -4); PLA; SBC #$01; BNE -10; RTS
+    // Advances exact 6502 cycles (and disk_cycle when motor is on) without altering timing or flags.
+    #[cold]
+    fn try_fast_rom_wait(&mut self, mmu: &mut Mmu) -> bool {
+        if mmu.is_flat_mode() || mmu.is_lc_read_ram() || !mmu.has_standard_wait_rom() {
+            return false;
+        }
+        if (self.p & FLAG_D) != 0u8 {
+            return false;
+        }
+        let mut consumed: u32 = 0u32;
+        if self.pc == 0xFCA8u16 {
+            self.p = self.p | FLAG_C;
+            self.pc = 0xFCA9u16;
+            self.cycles_left = self.cycles_left -% 2i16;
+            consumed = consumed +% 2u32;
+            if self.cycles_left <= 0i16 {
+                if unlikely(mmu.is_disk_motor_on()) {
+                    mmu.add_disk_cycles(consumed);
+                }
+                return true;
+            }
+        }
+        if (self.p & FLAG_C) == 0u8 {
+            if self.a != 0xFFu8 {
+                if consumed != 0u32 && unlikely(mmu.is_disk_motor_on()) {
+                    mmu.add_disk_cycles(consumed);
+                }
+                return false;
+            }
+            mmu.write_stack(self.sp, 0xFFu8);
+            self.a = 0xFEu8;
+            self.p = (self.p & !FLAG_V) | FLAG_C;
+            self.set_nz(0xFEu8);
+            self.cycles_left = self.cycles_left -% 1281i16;
+            consumed = consumed +% 1281u32;
+            if self.cycles_left <= 0i16 {
+                if unlikely(mmu.is_disk_motor_on()) {
+                    mmu.add_disk_cycles(consumed);
+                }
+                return true;
+            }
+        } else if self.a == 0u8 {
+            mmu.write_stack(self.sp, 0u8);
+            self.a = 0xFFu8;
+            self.p = self.p & !(FLAG_C | FLAG_V);
+            self.set_nz(0xFFu8);
+            self.cycles_left = self.cycles_left -% 1286i16;
+            consumed = consumed +% 1286u32;
+            if self.cycles_left <= 0i16 {
+                if unlikely(mmu.is_disk_motor_on()) {
+                    mmu.add_disk_cycles(consumed);
+                }
+                return true;
+            }
+            mmu.write_stack(self.sp, 0xFFu8);
+            self.a = 0xFEu8;
+            self.p = (self.p & !FLAG_V) | FLAG_C;
+            self.set_nz(0xFEu8);
+            self.cycles_left = self.cycles_left -% 1281i16;
+            consumed = consumed +% 1281u32;
+            if self.cycles_left <= 0i16 {
+                if unlikely(mmu.is_disk_motor_on()) {
+                    mmu.add_disk_cycles(consumed);
+                }
+                return true;
+            }
+        }
+        while self.cycles_left > 0i16 {
+            let k: u8 = self.a;
+            if k == 1u8 {
+                mmu.write_stack(self.sp, 1u8);
+                self.a = 0u8;
+                self.p = self.p & !FLAG_V;
+                self.set_nz(0u8);
+                self.pc = 0xFCB3u16;
+                self.cycles_left = self.cycles_left -% 15i16;
+                consumed = consumed +% 15u32;
+                break;
+            }
+            let cost: i16 = ((k as i16) *% 5i16) +% 11i16;
+            let next_a: u8 = k -% 1u8;
+            self.a = next_a;
+            self.cycles_left = self.cycles_left -% cost;
+            consumed = consumed +% (cost as u32);
+            if self.cycles_left <= 0i16 {
+                mmu.write_stack(self.sp, k);
+                if next_a == 0x7Fu8 {
+                    self.p = self.p | FLAG_V;
+                } else {
+                    self.p = self.p & !FLAG_V;
+                }
+                self.set_nz(next_a);
+                break;
+            }
+        }
+        if unlikely(mmu.is_disk_motor_on()) {
+            mmu.add_disk_cycles(consumed);
+        }
+        true
+    }
+
     #[hot]
     pub fn run_slice(&mut self, mmu: &mut Mmu, budget: i16) -> u16 {
         self.cycles_left = budget;
         while self.cycles_left > 0i16 {
+            if unlikely((self.pc & 0xFFFEu16) == 0xFCA8u16) {
+                if self.try_fast_rom_wait(mmu) {
+                    continue;
+                }
+            }
             let op: u8 = mmu.read_u8(self.pc);
             self.pc = self.pc +% 1u16;
             let base_cyc: u8 = BASE_CYCLES[op];
@@ -620,4 +728,152 @@ fn cpu6502_bcd_stack_branch_and_jmp_wrap() {
     assert!(cyc2 == 30u16);
     assert!(cpu.x == 0u8);
     assert!(cpu.pc == 0x0506u16);
+
+    // Test 4: Cycle-exact Monitor ROM $FCA8 WAIT acceleration vs opcode-by-opcode execution
+    // Load standard $FCA8..$FCB3 WAIT bytes into System ROM ($D000 + $2CA8)
+    let wait_rom: [u8; 12] = [
+        0x38u8, 0x48u8, 0xE9u8, 0x01u8, 0xD0u8, 0xFCu8,
+        0x68u8, 0xE9u8, 0x01u8, 0xD0u8, 0xF6u8, 0x60u8,
+    ];
+    let mut wi: u16 = 0u16;
+    while wi < 12u16 {
+        CPU_TEST_MMU.set_rom_byte(0x2CA8u16 +% wi, wait_rom[wi]);
+        wi = wi +% 1u16;
+    }
+    // Caller at $0600: JSR $FCA8; $0603: JMP $0603 (clean halt trap)
+    CPU_TEST_MMU.write_u8(0x0600u16, 0x20u8);
+    CPU_TEST_MMU.write_u8(0x0601u16, 0xA8u8);
+    CPU_TEST_MMU.write_u8(0x0602u16, 0xFCu8);
+    CPU_TEST_MMU.write_u8(0x0603u16, 0x4Cu8);
+    CPU_TEST_MMU.write_u8(0x0604u16, 0x03u8);
+    CPU_TEST_MMU.write_u8(0x0605u16, 0x06u8);
+
+    // 4a. Direct opcode-by-opcode reference comparison for small A values
+    let ref_cases: [u8; 4] = [1u8, 2u8, 5u8, 10u8];
+    let mut ri: u16 = 0u16;
+    while ri < 4u16 {
+        let a_init: u8 = ref_cases[ri];
+        let a32: u32 = a_init as u32;
+        let exact_cyc: u32 = (5u32 *% a32 *% a32 +% 27u32 *% a32 +% 26u32) >> 1u32;
+
+        // Reference: slow opcode-by-opcode (has_std_wait_rom == false)
+        CPU_TEST_MMU.set_rom_byte(0x2CA8u16, 0x00u8);
+        CPU_TEST_MMU.refresh_rom_features();
+        assert!(!CPU_TEST_MMU.has_standard_wait_rom());
+        CPU_TEST_MMU.set_rom_byte(0x2CA8u16, 0x38u8);
+        let mut ref_cpu: Cpu6502 = Cpu6502::new();
+        ref_cpu.pc = 0x0600u16;
+        ref_cpu.a = a_init;
+        ref_cpu.x = 0x42u8;
+        ref_cpu.y = 0x99u8;
+        ref_cpu.sp = 0xF0u8;
+        ref_cpu.p = FLAG_U | FLAG_I;
+        CPU_TEST_MMU.write_stack(0xF0u8, 0xAAu8);
+        let _ru: u16 = ref_cpu.run_slice(&mut CPU_TEST_MMU, exact_cyc as i16);
+        let ref_stk: u8 = CPU_TEST_MMU.read_stack(0xEEu8);
+        assert!(ref_cpu.pc == 0x0603u16);
+        assert!(ref_cpu.total_cycles == exact_cyc);
+
+        // Accelerated: slice-bounded $FCA8 fast-forward
+        CPU_TEST_MMU.refresh_rom_features();
+        assert!(CPU_TEST_MMU.has_standard_wait_rom());
+        let mut fast_cpu: Cpu6502 = Cpu6502::new();
+        fast_cpu.pc = 0x0600u16;
+        fast_cpu.a = a_init;
+        fast_cpu.x = 0x42u8;
+        fast_cpu.y = 0x99u8;
+        fast_cpu.sp = 0xF0u8;
+        fast_cpu.p = FLAG_U | FLAG_I;
+        CPU_TEST_MMU.write_stack(0xEEu8, 0xAAu8);
+        let mut rem: u32 = exact_cyc;
+        while rem > 0u32 {
+            let chunk: i16 = if rem > 200u32 { 200i16 } else { rem as i16 };
+            let used: u16 = fast_cpu.run_slice(&mut CPU_TEST_MMU, chunk);
+            if (used as u32) >= rem {
+                rem = 0u32;
+            } else {
+                rem = rem -% (used as u32);
+            }
+        }
+        let fast_stk: u8 = CPU_TEST_MMU.read_stack(0xEEu8);
+
+        assert!(fast_cpu.pc == 0x0603u16);
+        assert!(fast_cpu.total_cycles == ref_cpu.total_cycles);
+        assert!(fast_cpu.a == ref_cpu.a);
+        assert!(fast_cpu.x == ref_cpu.x);
+        assert!(fast_cpu.y == ref_cpu.y);
+        assert!(fast_cpu.sp == ref_cpu.sp);
+        assert!(fast_cpu.p == ref_cpu.p);
+        assert!(fast_stk == ref_stk);
+        ri = ri +% 1u16;
+    }
+
+    // 4b. Multi-slice exact cycle & register verification for large A ($7F, $80, $81, $FF, 0)
+    CPU_TEST_MMU.refresh_rom_features();
+    assert!(CPU_TEST_MMU.has_standard_wait_rom());
+    let big_cases: [u8; 5] = [0x7Fu8, 0x80u8, 0x81u8, 0xFFu8, 0u8];
+    let mut bi: u16 = 0u16;
+    while bi < 5u16 {
+        let a_init: u8 = big_cases[bi];
+        let exact_cyc: u32 = if a_init == 0u8 {
+            167299u32
+        } else {
+            let a32: u32 = a_init as u32;
+            (5u32 *% a32 *% a32 +% 27u32 *% a32 +% 26u32) >> 1u32
+        };
+        let mut fast_cpu: Cpu6502 = Cpu6502::new();
+        fast_cpu.pc = 0x0600u16;
+        fast_cpu.a = a_init;
+        fast_cpu.x = 0x42u8;
+        fast_cpu.y = 0x99u8;
+        fast_cpu.sp = 0xF0u8;
+        fast_cpu.p = FLAG_U | FLAG_I;
+        CPU_TEST_MMU.write_stack(0xEEu8, 0xAAu8);
+        let mut rem: u32 = exact_cyc;
+        while rem > 0u32 {
+            let chunk: i16 = if rem > 2048u32 { 2048i16 } else { rem as i16 };
+            let used: u16 = fast_cpu.run_slice(&mut CPU_TEST_MMU, chunk);
+            if (used as u32) >= rem {
+                rem = 0u32;
+            } else {
+                rem = rem -% (used as u32);
+            }
+        }
+        assert!(fast_cpu.pc == 0x0603u16);
+        assert!(fast_cpu.total_cycles == exact_cyc);
+        assert!(fast_cpu.a == 0u8);
+        assert!(fast_cpu.x == 0x42u8);
+        assert!(fast_cpu.y == 0x99u8);
+        assert!(fast_cpu.sp == 0xF0u8);
+        assert!(fast_cpu.p == (FLAG_U | FLAG_I | FLAG_C | FLAG_Z));
+        assert!(CPU_TEST_MMU.read_stack(0xEEu8) == 1u8);
+        bi = bi +% 1u16;
+    }
+
+    // Verify exact mid-slice V flag at A=$80 -> $7F boundary (single 650-cycle slice from $FCA9)
+    let mut v_cpu: Cpu6502 = Cpu6502::new();
+    v_cpu.pc = 0xFCA9u16;
+    v_cpu.a = 0x80u8;
+    v_cpu.sp = 0xF0u8;
+    v_cpu.p = FLAG_U | FLAG_I | FLAG_C;
+    let u_v: u16 = v_cpu.run_slice(&mut CPU_TEST_MMU, 650i16);
+    assert!(u_v == 651u16); // 5*128 + 11 = 651 cycles
+    assert!(v_cpu.pc == 0xFCA9u16);
+    assert!(v_cpu.a == 0x7Fu8);
+    assert!((v_cpu.p & FLAG_V) != 0u8);
+    assert!((v_cpu.p & FLAG_C) != 0u8);
+    assert!((v_cpu.p & (FLAG_N | FLAG_Z)) == 0u8);
+    assert!(CPU_TEST_MMU.read_stack(0xF0u8) == 0x80u8);
+
+    // Verify Decimal mode (D=1) falls back cleanly to normal opcode-by-opcode execution
+    let mut d_cpu: Cpu6502 = Cpu6502::new();
+    d_cpu.pc = 0x0600u16;
+    d_cpu.a = 0x10u8;
+    d_cpu.sp = 0xF0u8;
+    d_cpu.p = FLAG_U | FLAG_I | FLAG_D;
+    while d_cpu.pc != 0x0603u16 {
+        let _u: u16 = d_cpu.run_slice(&mut CPU_TEST_MMU, 200i16);
+    }
+    assert!(d_cpu.a == 0u8);
+    assert!((d_cpu.p & FLAG_D) != 0u8);
 }

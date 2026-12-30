@@ -150,7 +150,7 @@ pub struct Mmu {
     any_aux_read: bool,
     any_aux_write: bool,
     vbl_mode: u8,
-    _pad1: u8,
+    has_std_wait_rom: bool,
     _pad2: u8,
 }
 
@@ -172,6 +172,7 @@ impl Mmu {
         self.any_aux_read = false;
         self.any_aux_write = false;
         self.vbl_mode = VBL_MODE_CYCLE;
+        self.has_std_wait_rom = false;
         DIRTY_TEXT_MAIN.clear();
         DIRTY_TEXT_AUX.clear();
         DIRTY_HIRES1_MAIN.clear();
@@ -391,6 +392,33 @@ __mmu_clr_ram_lp:
 
     pub fn set_flat_mode(&mut self, enable: bool) {
         self.flat_mode = enable;
+    }
+
+    pub fn is_flat_mode(&self) -> bool {
+        self.flat_mode
+    }
+
+    // Verify whether the loaded System ROM matches standard Apple II Monitor ROM WAIT ($FCA8..$FCB3):
+    //   38 48 E9 01 D0 FC 68 E9 01 D0 F6 60
+    #[cold]
+    pub fn refresh_rom_features(&mut self) {
+        let base: u32 = OFF_SYS_ROM +% 0x2CA8u32;
+        self.has_std_wait_rom = slab_read(base) == 0x38u8
+            && slab_read(base +% 1u32) == 0x48u8
+            && slab_read(base +% 2u32) == 0xE9u8
+            && slab_read(base +% 3u32) == 0x01u8
+            && slab_read(base +% 4u32) == 0xD0u8
+            && slab_read(base +% 5u32) == 0xFCu8
+            && slab_read(base +% 6u32) == 0x68u8
+            && slab_read(base +% 7u32) == 0xE9u8
+            && slab_read(base +% 8u32) == 0x01u8
+            && slab_read(base +% 9u32) == 0xD0u8
+            && slab_read(base +% 10u32) == 0xF6u8
+            && slab_read(base +% 11u32) == 0x60u8;
+    }
+
+    pub fn has_standard_wait_rom(&self) -> bool {
+        self.has_std_wait_rom
     }
 
     pub fn is_text_main_clean(&self) -> bool {

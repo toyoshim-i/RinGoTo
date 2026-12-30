@@ -142,7 +142,11 @@ fn load_rom() -> bool {
     let h: u16 = handle as u16;
     let n: i32 = dos::read(h, MMU.rom_ptr(), 12288u32);
     let _c: i32 = dos::close(h);
-    n == 12288i32
+    if n == 12288i32 {
+        MMU.refresh_rom_features();
+        return true;
+    }
+    false
 }
 
 fn load_disk2_rom() -> bool {
