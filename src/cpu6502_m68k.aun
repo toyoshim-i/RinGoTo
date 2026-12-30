@@ -3066,6 +3066,8 @@ __op_D0_bne:
             tst.b   d5
             beq.s   __br_bne_nt
             move.b  (a0)+, d0
+            cmpi.b  #$FC, d0
+            bcc.s   __br_bne_s_tramp
             ext.w   d0
             move.w  a0, d1
             adda.w  d0, a0
@@ -3090,6 +3092,8 @@ __br_bne_nt:
             add.w   d0, d0
             move.w  (a6, d0.w), d0
             jmp     (a6, d0.w)
+__br_bne_s_tramp:
+            bra     __cold_bne_short
 
 __op_F0_beq:
             tst.b   d5
@@ -4897,6 +4901,366 @@ __cold_wait_last:
             subi.w  #15, d7
             ble     __c65_exit
 __cold_wait_normal:
+            bra     __c65_next
+
+; Cycle-exact, slice-bounded macro-fusion for short same-page backward BNE delay loops:
+;   disp=-3: DEX/DEY/INX/INY; BNE -3 (5 cyc/iter)
+;   disp=-4: SBC #$01; BNE -4 (C=1, D=0, 5 cyc/iter, exact V at $80->$7F)
+;            NOP; DEX/DEY; BNE -4 & DEX/DEY; NOP; BNE -4 (7 cyc/iter)
+__cold_bne_short:
+            ext.w   d0
+            move.w  a0, d1
+            adda.w  d0, a0
+            move.w  a0, d0
+            eor.w   d1, d0
+            andi.w  #$FF00, d0
+            bne.s   __cold_bne_cross
+            subq.w  #3, d7
+            ble     __c65_exit
+            sub.w   a0, d1
+            cmpi.w  #3, d1
+            beq.s   __cold_bne_3
+            cmpi.w  #4, d1
+            beq.s   __cold_bne_4
+            bra     __c65_next
+__cold_bne_cross:
+            bsr     __c65_br_page_cross
+            subq.w  #3, d7
+            ble     __c65_exit
+            bra     __c65_next
+
+__cold_bne_3:
+            move.b  (a0), d0
+            cmpi.b  #$CA, d0
+            beq     __fuse_dex3
+            cmpi.b  #$88, d0
+            beq     __fuse_dey3
+            cmpi.b  #$E8, d0
+            beq     __fuse_inx3
+            cmpi.b  #$C8, d0
+            beq     __fuse_iny3
+            bra     __c65_next
+
+__cold_bne_4:
+            move.b  (a0), d0
+            move.b  1(a0), d1
+            cmpi.b  #$E9, d0
+            bne.s   __cb4_nop
+            cmpi.b  #$01, d1
+            beq     __fuse_sbc4
+            bra     __c65_next
+__cb4_nop:
+            cmpi.b  #$EA, d0
+            bne.s   __cb4_op_nop
+            cmpi.b  #$CA, d1
+            beq     __fuse_nop_dex4
+            cmpi.b  #$88, d1
+            beq     __fuse_nop_dey4
+            bra     __c65_next
+__cb4_op_nop:
+            cmpi.b  #$EA, d1
+            bne     __c65_next
+            cmpi.b  #$CA, d0
+            beq     __fuse_nop_dex4
+            cmpi.b  #$88, d0
+            beq     __fuse_nop_dey4
+            bra     __c65_next
+
+__fuse_dex3:
+            tst.w   d3
+            beq     __c65_next
+            move.w  d3, d0
+            lsl.w   #2, d0
+            add.w   d3, d0
+            subq.w  #1, d0
+            cmp.w   d7, d0
+            blt.s   __fuse_dex3_all
+            moveq   #0, d1
+            move.w  d7, d1
+            addq.l  #4, d1
+            divu.w  #5, d1
+            cmp.w   d3, d1
+            bcc.s   __fuse_dex3_all_chk
+            sub.w   d1, d3
+            move.b  d3, d5
+            ext.w   d5
+            move.w  d1, d0
+            lsl.w   #2, d0
+            add.w   d1, d0
+            sub.w   d0, d7
+            bra     __c65_exit
+__fuse_dex3_all:
+            moveq   #0, d3
+            moveq   #0, d5
+            sub.w   d0, d7
+            addq.l  #3, a0
+            bra     __c65_next
+__fuse_dex3_all_chk:
+            moveq   #0, d3
+            moveq   #0, d5
+            sub.w   d0, d7
+            addq.l  #3, a0
+            tst.w   d7
+            ble     __c65_exit
+            bra     __c65_next
+
+__fuse_dey3:
+            tst.w   d4
+            beq     __c65_next
+            move.w  d4, d0
+            lsl.w   #2, d0
+            add.w   d4, d0
+            subq.w  #1, d0
+            cmp.w   d7, d0
+            blt.s   __fuse_dey3_all
+            moveq   #0, d1
+            move.w  d7, d1
+            addq.l  #4, d1
+            divu.w  #5, d1
+            cmp.w   d4, d1
+            bcc.s   __fuse_dey3_all_chk
+            sub.w   d1, d4
+            move.b  d4, d5
+            ext.w   d5
+            move.w  d1, d0
+            lsl.w   #2, d0
+            add.w   d1, d0
+            sub.w   d0, d7
+            bra     __c65_exit
+__fuse_dey3_all:
+            moveq   #0, d4
+            moveq   #0, d5
+            sub.w   d0, d7
+            addq.l  #3, a0
+            bra     __c65_next
+__fuse_dey3_all_chk:
+            moveq   #0, d4
+            moveq   #0, d5
+            sub.w   d0, d7
+            addq.l  #3, a0
+            tst.w   d7
+            ble     __c65_exit
+            bra     __c65_next
+
+__fuse_inx3:
+            tst.w   d3
+            beq     __c65_next
+            move.w  #$0100, d1
+            sub.w   d3, d1
+            move.w  d1, d0
+            lsl.w   #2, d0
+            add.w   d1, d0
+            subq.w  #1, d0
+            cmp.w   d7, d0
+            blt.s   __fuse_inx3_all
+            moveq   #0, d1
+            move.w  d7, d1
+            addq.l  #4, d1
+            divu.w  #5, d1
+            move.w  d3, d0
+            add.w   d1, d0
+            cmpi.w  #$0100, d0
+            bcc.s   __fuse_inx3_all_chk
+            move.w  d0, d3
+            move.b  d3, d5
+            ext.w   d5
+            move.w  d1, d0
+            lsl.w   #2, d0
+            add.w   d1, d0
+            sub.w   d0, d7
+            bra     __c65_exit
+__fuse_inx3_all:
+            moveq   #0, d3
+            moveq   #0, d5
+            sub.w   d0, d7
+            addq.l  #3, a0
+            bra     __c65_next
+__fuse_inx3_all_chk:
+            move.w  #$0100, d0
+            sub.w   d3, d0
+            move.w  d0, d1
+            lsl.w   #2, d0
+            add.w   d1, d0
+            subq.w  #1, d0
+            moveq   #0, d3
+            moveq   #0, d5
+            sub.w   d0, d7
+            addq.l  #3, a0
+            tst.w   d7
+            ble     __c65_exit
+            bra     __c65_next
+
+__fuse_iny3:
+            tst.w   d4
+            beq     __c65_next
+            move.w  #$0100, d1
+            sub.w   d4, d1
+            move.w  d1, d0
+            lsl.w   #2, d0
+            add.w   d1, d0
+            subq.w  #1, d0
+            cmp.w   d7, d0
+            blt.s   __fuse_iny3_all
+            moveq   #0, d1
+            move.w  d7, d1
+            addq.l  #4, d1
+            divu.w  #5, d1
+            move.w  d4, d0
+            add.w   d1, d0
+            cmpi.w  #$0100, d0
+            bcc.s   __fuse_iny3_all_chk
+            move.w  d0, d4
+            move.b  d4, d5
+            ext.w   d5
+            move.w  d1, d0
+            lsl.w   #2, d0
+            add.w   d1, d0
+            sub.w   d0, d7
+            bra     __c65_exit
+__fuse_iny3_all:
+            moveq   #0, d4
+            moveq   #0, d5
+            sub.w   d0, d7
+            addq.l  #3, a0
+            bra     __c65_next
+__fuse_iny3_all_chk:
+            move.w  #$0100, d0
+            sub.w   d4, d0
+            move.w  d0, d1
+            lsl.w   #2, d0
+            add.w   d1, d0
+            subq.w  #1, d0
+            moveq   #0, d4
+            moveq   #0, d5
+            sub.w   d0, d7
+            addq.l  #3, a0
+            tst.w   d7
+            ble     __c65_exit
+            bra     __c65_next
+
+__fuse_sbc4:
+            move.b  d6, d0
+            andi.b  #$81, d0
+            cmpi.b  #$01, d0
+            bne     __c65_next
+            tst.w   d2
+            beq     __c65_next
+            move.w  d2, d0
+            lsl.w   #2, d0
+            add.w   d2, d0
+            subq.w  #1, d0
+            cmp.w   d7, d0
+            blt.s   __fuse_sbc4_all
+            moveq   #0, d1
+            move.w  d7, d1
+            addq.l  #4, d1
+            divu.w  #5, d1
+            cmp.w   d2, d1
+            bcc.s   __fuse_sbc4_all_chk
+            sub.w   d1, d2
+            andi.b  #$FD, d6
+            cmpi.b  #$7F, d2
+            bne.s   __fuse_sbc4_nv
+            ori.b   #$02, d6
+__fuse_sbc4_nv:
+            move.b  d2, d5
+            ext.w   d5
+            move.w  d1, d0
+            lsl.w   #2, d0
+            add.w   d1, d0
+            sub.w   d0, d7
+            bra     __c65_exit
+__fuse_sbc4_all:
+            moveq   #0, d2
+            moveq   #0, d5
+            andi.b  #$FD, d6
+            sub.w   d0, d7
+            addq.l  #4, a0
+            bra     __c65_next
+__fuse_sbc4_all_chk:
+            moveq   #0, d2
+            moveq   #0, d5
+            andi.b  #$FD, d6
+            sub.w   d0, d7
+            addq.l  #4, a0
+            tst.w   d7
+            ble     __c65_exit
+            bra     __c65_next
+
+__fuse_nop_dex4:
+            tst.w   d3
+            beq     __c65_next
+            move.w  d3, d0
+            lsl.w   #3, d0
+            sub.w   d3, d0
+            subq.w  #1, d0
+            cmp.w   d7, d0
+            blt.s   __fuse_ndex4_all
+            moveq   #0, d1
+            move.w  d7, d1
+            addq.l  #6, d1
+            divu.w  #7, d1
+            cmp.w   d3, d1
+            bcc.s   __fuse_ndex4_all_chk
+            sub.w   d1, d3
+            move.b  d3, d5
+            ext.w   d5
+            move.w  d1, d0
+            lsl.w   #3, d0
+            sub.w   d1, d0
+            sub.w   d0, d7
+            bra     __c65_exit
+__fuse_ndex4_all:
+            moveq   #0, d3
+            moveq   #0, d5
+            sub.w   d0, d7
+            addq.l  #4, a0
+            bra     __c65_next
+__fuse_ndex4_all_chk:
+            moveq   #0, d3
+            moveq   #0, d5
+            sub.w   d0, d7
+            addq.l  #4, a0
+            tst.w   d7
+            ble     __c65_exit
+            bra     __c65_next
+
+__fuse_nop_dey4:
+            tst.w   d4
+            beq     __c65_next
+            move.w  d4, d0
+            lsl.w   #3, d0
+            sub.w   d4, d0
+            subq.w  #1, d0
+            cmp.w   d7, d0
+            blt.s   __fuse_ndey4_all
+            moveq   #0, d1
+            move.w  d7, d1
+            addq.l  #6, d1
+            divu.w  #7, d1
+            cmp.w   d4, d1
+            bcc.s   __fuse_ndey4_all_chk
+            sub.w   d1, d4
+            move.b  d4, d5
+            ext.w   d5
+            move.w  d1, d0
+            lsl.w   #3, d0
+            sub.w   d1, d0
+            sub.w   d0, d7
+            bra     __c65_exit
+__fuse_ndey4_all:
+            moveq   #0, d4
+            moveq   #0, d5
+            sub.w   d0, d7
+            addq.l  #4, a0
+            bra     __c65_next
+__fuse_ndey4_all_chk:
+            moveq   #0, d4
+            moveq   #0, d5
+            sub.w   d0, d7
+            addq.l  #4, a0
+            tst.w   d7
+            ble     __c65_exit
             bra     __c65_next
 
 

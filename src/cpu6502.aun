@@ -283,6 +283,173 @@ impl Cpu6502 {
         }
     }
 
+    // Cycle-exact, slice-bounded macro-fusion for short same-page backward BNE delay loops.
+    #[cold]
+    fn fuse_bne_short(&mut self, mmu: &mut Mmu, dst_pc: u16, rel: i8) {
+        // Never touch $C000-$C0FF I/O space (could trigger hardware soft switches).
+        if dst_pc >= 0xC000u16 && dst_pc < 0xC100u16 {
+            return;
+        }
+        let op0: u8 = mmu.read_u8(dst_pc);
+        let mut consumed: u32 = 0u32;
+        if rel == -3i8 {
+            if op0 == 0xCAu8 || op0 == 0x88u8 {
+                // DEX / DEY ; BNE -3 (5 cyc/iter, final exit 4 cyc)
+                let cur: u8 = if op0 == 0xCAu8 { self.x } else { self.y };
+                if cur == 0u8 {
+                    return;
+                }
+                let cost: i16 = ((cur as i16) *% 5i16) -% 1i16;
+                if cost < self.cycles_left {
+                    if op0 == 0xCAu8 { self.x = 0u8; } else { self.y = 0u8; }
+                    self.set_nz(0u8);
+                    self.cycles_left = self.cycles_left -% cost;
+                    self.pc = dst_pc +% 3u16;
+                    consumed = cost as u32;
+                } else {
+                    let n: u32 = ((self.cycles_left as u32) +% 4u32) / 5u32;
+                    if n >= (cur as u32) {
+                        if op0 == 0xCAu8 { self.x = 0u8; } else { self.y = 0u8; }
+                        self.set_nz(0u8);
+                        self.cycles_left = self.cycles_left -% cost;
+                        self.pc = dst_pc +% 3u16;
+                        consumed = cost as u32;
+                    } else {
+                        let next_v: u8 = cur -% (n as u8);
+                        if op0 == 0xCAu8 { self.x = next_v; } else { self.y = next_v; }
+                        self.set_nz(next_v);
+                        let pcost: i16 = (n as i16) *% 5i16;
+                        self.cycles_left = self.cycles_left -% pcost;
+                        consumed = pcost as u32;
+                    }
+                }
+            } else if op0 == 0xE8u8 || op0 == 0xC8u8 {
+                // INX / INY ; BNE -3 (5 cyc/iter, final exit 4 cyc)
+                let cur: u8 = if op0 == 0xE8u8 { self.x } else { self.y };
+                if cur == 0u8 {
+                    return;
+                }
+                let iters: u32 = 256u32 -% (cur as u32);
+                let cost: i16 = ((iters as i16) *% 5i16) -% 1i16;
+                if cost < self.cycles_left {
+                    if op0 == 0xE8u8 { self.x = 0u8; } else { self.y = 0u8; }
+                    self.set_nz(0u8);
+                    self.cycles_left = self.cycles_left -% cost;
+                    self.pc = dst_pc +% 3u16;
+                    consumed = cost as u32;
+                } else {
+                    let n: u32 = ((self.cycles_left as u32) +% 4u32) / 5u32;
+                    if n >= iters {
+                        if op0 == 0xE8u8 { self.x = 0u8; } else { self.y = 0u8; }
+                        self.set_nz(0u8);
+                        self.cycles_left = self.cycles_left -% cost;
+                        self.pc = dst_pc +% 3u16;
+                        consumed = cost as u32;
+                    } else {
+                        let next_v: u8 = cur +% (n as u8);
+                        if op0 == 0xE8u8 { self.x = next_v; } else { self.y = next_v; }
+                        self.set_nz(next_v);
+                        let pcost: i16 = (n as i16) *% 5i16;
+                        self.cycles_left = self.cycles_left -% pcost;
+                        consumed = pcost as u32;
+                    }
+                }
+            }
+        } else {
+            // rel == -4
+            let op1: u8 = mmu.read_u8(dst_pc +% 1u16);
+            if op0 == 0xE9u8 && op1 == 0x01u8 {
+                // SBC #$01 ; BNE -4 (only when D=0, C=1, A!=0)
+                if (self.p & (FLAG_D | FLAG_C)) != FLAG_C || self.a == 0u8 {
+                    return;
+                }
+                let cur: u8 = self.a;
+                let cost: i16 = ((cur as i16) *% 5i16) -% 1i16;
+                if cost < self.cycles_left {
+                    self.a = 0u8;
+                    self.p = self.p & !FLAG_V;
+                    self.set_nz(0u8);
+                    self.cycles_left = self.cycles_left -% cost;
+                    self.pc = dst_pc +% 4u16;
+                    consumed = cost as u32;
+                } else {
+                    let n: u32 = ((self.cycles_left as u32) +% 4u32) / 5u32;
+                    if n >= (cur as u32) {
+                        self.a = 0u8;
+                        self.p = self.p & !FLAG_V;
+                        self.set_nz(0u8);
+                        self.cycles_left = self.cycles_left -% cost;
+                        self.pc = dst_pc +% 4u16;
+                        consumed = cost as u32;
+                    } else {
+                        let next_a: u8 = cur -% (n as u8);
+                        self.a = next_a;
+                        if next_a == 0x7Fu8 {
+                            self.p = self.p | FLAG_V;
+                        } else {
+                            self.p = self.p & !FLAG_V;
+                        }
+                        self.set_nz(next_a);
+                        let pcost: i16 = (n as i16) *% 5i16;
+                        self.cycles_left = self.cycles_left -% pcost;
+                        consumed = pcost as u32;
+                    }
+                }
+            } else {
+                let is_ndex: bool = (op0 == 0xEAu8 && op1 == 0xCAu8) || (op0 == 0xCAu8 && op1 == 0xEAu8);
+                let is_ndey: bool = (op0 == 0xEAu8 && op1 == 0x88u8) || (op0 == 0x88u8 && op1 == 0xEAu8);
+                if is_ndex || is_ndey {
+                    let cur: u8 = if is_ndex { self.x } else { self.y };
+                    if cur == 0u8 {
+                        return;
+                    }
+                    let cost: i16 = ((cur as i16) *% 7i16) -% 1i16;
+                    if cost < self.cycles_left {
+                        if is_ndex { self.x = 0u8; } else { self.y = 0u8; }
+                        self.set_nz(0u8);
+                        self.cycles_left = self.cycles_left -% cost;
+                        self.pc = dst_pc +% 4u16;
+                        consumed = cost as u32;
+                    } else {
+                        let n: u32 = ((self.cycles_left as u32) +% 6u32) / 7u32;
+                        if n >= (cur as u32) {
+                            if is_ndex { self.x = 0u8; } else { self.y = 0u8; }
+                            self.set_nz(0u8);
+                            self.cycles_left = self.cycles_left -% cost;
+                            self.pc = dst_pc +% 4u16;
+                            consumed = cost as u32;
+                        } else {
+                            let next_v: u8 = cur -% (n as u8);
+                            if is_ndex { self.x = next_v; } else { self.y = next_v; }
+                            self.set_nz(next_v);
+                            let pcost: i16 = (n as i16) *% 7i16;
+                            self.cycles_left = self.cycles_left -% pcost;
+                            consumed = pcost as u32;
+                        }
+                    }
+                }
+            }
+        }
+        if consumed != 0u32 && unlikely(mmu.is_disk_motor_on()) {
+            mmu.add_disk_cycles(consumed);
+        }
+    }
+
+    fn do_bne(&mut self, mmu: &mut Mmu) {
+        let rel: i8 = self.fetch_u8(mmu) as i8;
+        if (self.p & FLAG_Z) == 0u8 {
+            let old_pc: u16 = self.pc;
+            let new_pc: u16 = old_pc +% (rel as i16 as u16);
+            self.pc = new_pc;
+            let page_cross: bool = (old_pc & 0xFF00u16) != (new_pc & 0xFF00u16);
+            let extra: u8 = if page_cross { 2u8 } else { 1u8 };
+            self.cycles_left = self.cycles_left -% (extra as i16);
+            if unlikely((rel == -3i8 || rel == -4i8) && !page_cross && self.cycles_left > 0i16) {
+                self.fuse_bne_short(mmu, new_pc, rel);
+            }
+        }
+    }
+
     pub fn step(&mut self, mmu: &mut Mmu) {
         let _used: u16 = self.run_slice(mmu, 1i16);
     }
@@ -623,7 +790,7 @@ impl Cpu6502 {
             0xB0u8 => { self.do_branch(mmu, (self.p & FLAG_C) != 0u8); }
             0xF0u8 => { self.do_branch(mmu, (self.p & FLAG_Z) != 0u8); }
             0x30u8 => { self.do_branch(mmu, (self.p & FLAG_N) != 0u8); }
-            0xD0u8 => { self.do_branch(mmu, (self.p & FLAG_Z) == 0u8); }
+            0xD0u8 => { self.do_bne(mmu); }
             0x10u8 => { self.do_branch(mmu, (self.p & FLAG_N) == 0u8); }
             0x50u8 => { self.do_branch(mmu, (self.p & FLAG_V) == 0u8); }
             0x70u8 => { self.do_branch(mmu, (self.p & FLAG_V) != 0u8); }
@@ -871,9 +1038,138 @@ fn cpu6502_bcd_stack_branch_and_jmp_wrap() {
     d_cpu.a = 0x10u8;
     d_cpu.sp = 0xF0u8;
     d_cpu.p = FLAG_U | FLAG_I | FLAG_D;
+    let mut d_guard: u16 = 0u16;
     while d_cpu.pc != 0x0603u16 {
+        d_guard = d_guard +% 1u16;
+        assert!(d_guard < 100u16);
         let _u: u16 = d_cpu.run_slice(&mut CPU_TEST_MMU, 200i16);
     }
     assert!(d_cpu.a == 0u8);
     assert!((d_cpu.p & FLAG_D) != 0u8);
+
+    // Test 5: Cycle-exact short backward BNE macro-fusion vs single-step (budget=1) reference
+    // Helper snippets placed at $0700.. (all ending with JMP $0710 halt trap):
+    //   5a: DEX; BNE -3 (X=25 -> 5*25-1 = 124 cyc; X=0 wrap -> 5*256-1 = 1279 cyc)
+    //   5b: DEY; BNE -3 (Y=19 -> 94 cyc)
+    //   5c: INX; BNE -3 (X=$E0 -> 32 iters -> 159 cyc)
+    //   5d: INY; BNE -3 (Y=$F0 -> 16 iters -> 79 cyc)
+    //   5e: SEC; SBC #$01; BNE -4 (A=17 -> 2 + 5*17 - 1 = 86 cyc; mid-slice $80->$7F V=1 check)
+    //   5f: NOP; DEX; BNE -4 & DEY; NOP; BNE -4 (7*k - 1 cyc)
+    //   5g: RAM copy of Apple II WAIT (38 48 E9 01 D0 FC 68 E9 01 D0 F6 60) at $0740 (A=10 -> 405 cyc)
+    CPU_TEST_MMU.write_u8(0x0710u16, 0x4Cu8);
+    CPU_TEST_MMU.write_u8(0x0711u16, 0x10u8);
+    CPU_TEST_MMU.write_u8(0x0712u16, 0x07u8);
+
+    // 5a: $0700: DEX; BNE -3; JMP $0710
+    CPU_TEST_MMU.write_u8(0x0700u16, 0xCAu8);
+    CPU_TEST_MMU.write_u8(0x0701u16, 0xD0u8);
+    CPU_TEST_MMU.write_u8(0x0702u16, 0xFDu8);
+    CPU_TEST_MMU.write_u8(0x0703u16, 0x4Cu8);
+    CPU_TEST_MMU.write_u8(0x0704u16, 0x10u8);
+    CPU_TEST_MMU.write_u8(0x0705u16, 0x07u8);
+    let mut r5a: Cpu6502 = Cpu6502::new();
+    r5a.pc = 0x0700u16; r5a.x = 25u8;
+    let mut g: u16 = 0u16;
+    while r5a.pc != 0x0710u16 { g = g +% 1u16; assert!(g < 200u16); r5a.step(&mut CPU_TEST_MMU); }
+    let mut f5a: Cpu6502 = Cpu6502::new();
+    f5a.pc = 0x0700u16; f5a.x = 25u8;
+    g = 0u16;
+    while f5a.pc != 0x0710u16 {
+        g = g +% 1u16; assert!(g < 50u16);
+        let rem: u32 = r5a.total_cycles -% f5a.total_cycles;
+        let ch: i16 = if rem > 37u32 { 37i16 } else { rem as i16 }; // forces partial collapse!
+        let _u: u16 = f5a.run_slice(&mut CPU_TEST_MMU, ch);
+    }
+    assert!(f5a.total_cycles == r5a.total_cycles && f5a.total_cycles == 127u32); // 124 + JMP(3)
+    assert!(f5a.x == 0u8 && f5a.p == r5a.p);
+
+    // 5a wrap: X=0 on DEX; BNE -3 (1279 + 3 = 1282 cyc)
+    let mut f5w: Cpu6502 = Cpu6502::new();
+    f5w.pc = 0x0700u16; f5w.x = 0u8;
+    let u5w: u16 = f5w.run_slice(&mut CPU_TEST_MMU, 1282i16);
+    assert!(u5w == 1282u16 && f5w.pc == 0x0710u16 && f5w.x == 0u8);
+
+    // 5b: DEY; BNE -3
+    CPU_TEST_MMU.write_u8(0x0700u16, 0x88u8);
+    let mut r5b: Cpu6502 = Cpu6502::new(); r5b.pc = 0x0700u16; r5b.y = 19u8;
+    g = 0u16;
+    while r5b.pc != 0x0710u16 { g = g +% 1u16; assert!(g < 200u16); r5b.step(&mut CPU_TEST_MMU); }
+    let mut f5b: Cpu6502 = Cpu6502::new(); f5b.pc = 0x0700u16; f5b.y = 19u8;
+    let u5b: u16 = f5b.run_slice(&mut CPU_TEST_MMU, r5b.total_cycles as i16);
+    assert!(u5b as u32 == r5b.total_cycles && f5b.pc == 0x0710u16 && f5b.y == 0u8 && f5b.p == r5b.p);
+
+    // 5c: INX; BNE -3 (X=$E0 -> 32 iters -> 159 + 3 = 162 cyc) with partial slice 41
+    CPU_TEST_MMU.write_u8(0x0700u16, 0xE8u8);
+    let mut r5c: Cpu6502 = Cpu6502::new(); r5c.pc = 0x0700u16; r5c.x = 0xE0u8;
+    g = 0u16;
+    while r5c.pc != 0x0710u16 { g = g +% 1u16; assert!(g < 200u16); r5c.step(&mut CPU_TEST_MMU); }
+    let mut f5c: Cpu6502 = Cpu6502::new(); f5c.pc = 0x0700u16; f5c.x = 0xE0u8;
+    g = 0u16;
+    while f5c.pc != 0x0710u16 {
+        g = g +% 1u16; assert!(g < 50u16);
+        let rem: u32 = r5c.total_cycles -% f5c.total_cycles;
+        let ch: i16 = if rem > 41u32 { 41i16 } else { rem as i16 };
+        let _u: u16 = f5c.run_slice(&mut CPU_TEST_MMU, ch);
+    }
+    assert!(f5c.total_cycles == r5c.total_cycles && f5c.x == 0u8 && f5c.p == r5c.p);
+
+    // 5d: INY; BNE -3 (Y=$F0 -> 16 iters -> 79 + 3 = 82 cyc)
+    CPU_TEST_MMU.write_u8(0x0700u16, 0xC8u8);
+    let mut f5d: Cpu6502 = Cpu6502::new(); f5d.pc = 0x0700u16; f5d.y = 0xF0u8;
+    let u5d: u16 = f5d.run_slice(&mut CPU_TEST_MMU, 82i16);
+    assert!(u5d == 82u16 && f5d.pc == 0x0710u16 && f5d.y == 0u8);
+
+    // 5e: SBC #$01; BNE -4 at $0720 (plus mid-slice V=1 at $80->$7F!)
+    CPU_TEST_MMU.write_u8(0x0720u16, 0xE9u8);
+    CPU_TEST_MMU.write_u8(0x0721u16, 0x01u8);
+    CPU_TEST_MMU.write_u8(0x0722u16, 0xD0u8);
+    CPU_TEST_MMU.write_u8(0x0723u16, 0xFCu8);
+    CPU_TEST_MMU.write_u8(0x0724u16, 0x4Cu8);
+    CPU_TEST_MMU.write_u8(0x0725u16, 0x10u8);
+    CPU_TEST_MMU.write_u8(0x0726u16, 0x07u8);
+    let mut f5e: Cpu6502 = Cpu6502::new();
+    f5e.pc = 0x0720u16; f5e.a = 0x82u8; f5e.p = FLAG_U | FLAG_I | FLAG_C;
+    // 1st step ($82->$81: 5c) + fused 2 steps ($81->$80->$7F: 10c) = 15 cyc -> stops at $0720 with A=$7F, V=1!
+    let u5e: u16 = f5e.run_slice(&mut CPU_TEST_MMU, 15i16);
+    assert!(u5e == 15u16 && f5e.pc == 0x0720u16 && f5e.a == 0x7Fu8);
+    assert!((f5e.p & FLAG_V) != 0u8 && (f5e.p & FLAG_C) != 0u8);
+    // Finish remaining 127 iters (5*127-1 = 634 cyc) + JMP(3) = 637 cyc
+    let u5e2: u16 = f5e.run_slice(&mut CPU_TEST_MMU, 637i16);
+    assert!(u5e2 == 637u16 && f5e.pc == 0x0710u16 && f5e.a == 0u8);
+    assert!((f5e.p & FLAG_V) == 0u8 && (f5e.p & FLAG_Z) != 0u8 && (f5e.p & FLAG_C) != 0u8);
+
+    // 5f: NOP; DEX; BNE -4 & DEY; NOP; BNE -4 (7*k - 1 cyc)
+    CPU_TEST_MMU.write_u8(0x0720u16, 0xEAu8);
+    CPU_TEST_MMU.write_u8(0x0721u16, 0xCAu8);
+    let mut f5f: Cpu6502 = Cpu6502::new(); f5f.pc = 0x0720u16; f5f.x = 12u8;
+    // 7*12 - 1 = 83 + JMP(3) = 86 cyc; split 30 + 56 to test partial + complete
+    let u5f1: u16 = f5f.run_slice(&mut CPU_TEST_MMU, 30i16);
+    let u5f2: u16 = f5f.run_slice(&mut CPU_TEST_MMU, (86u16 -% u5f1) as i16);
+    assert!((u5f1 +% u5f2) == 86u16 && f5f.pc == 0x0710u16 && f5f.x == 0u8);
+
+    CPU_TEST_MMU.write_u8(0x0720u16, 0x88u8);
+    CPU_TEST_MMU.write_u8(0x0721u16, 0xEAu8);
+    let mut f5f2: Cpu6502 = Cpu6502::new(); f5f2.pc = 0x0720u16; f5f2.y = 9u8;
+    let u5f3: u16 = f5f2.run_slice(&mut CPU_TEST_MMU, 65i16); // 7*9 - 1 + 3 = 65
+    assert!(u5f3 == 65u16 && f5f2.pc == 0x0710u16 && f5f2.y == 0u8);
+
+    // 5g: Wizardry-style RAM copy of WAIT at $0740 (exercises SBC #$01; BNE -4 inside RAM WAIT!)
+    let mut wri: u16 = 0u16;
+    while wri < 12u16 {
+        CPU_TEST_MMU.write_u8(0x0740u16 +% wri, wait_rom[wri]);
+        wri = wri +% 1u16;
+    }
+    // $0730: JSR $0740; JMP $0710
+    CPU_TEST_MMU.write_u8(0x0730u16, 0x20u8);
+    CPU_TEST_MMU.write_u8(0x0731u16, 0x40u8);
+    CPU_TEST_MMU.write_u8(0x0732u16, 0x07u8);
+    CPU_TEST_MMU.write_u8(0x0733u16, 0x4Cu8);
+    CPU_TEST_MMU.write_u8(0x0734u16, 0x10u8);
+    CPU_TEST_MMU.write_u8(0x0735u16, 0x07u8);
+    let mut f5g: Cpu6502 = Cpu6502::new();
+    f5g.pc = 0x0730u16; f5g.a = 10u8; f5g.sp = 0xF0u8;
+    // Exact WAIT(10) including JSR = (5*100 + 270 + 26)/2 = 398, plus JMP(3) = 401 cyc
+    let u5g: u16 = f5g.run_slice(&mut CPU_TEST_MMU, 401i16);
+    assert!(u5g == 401u16 && f5g.pc == 0x0710u16 && f5g.a == 0u8);
+    assert!(f5g.p == (FLAG_U | FLAG_I | FLAG_C | FLAG_Z));
 }
