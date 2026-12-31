@@ -169,8 +169,8 @@ pub fn decode_text_offset(offset: u16) -> u16 {
         low
     };
     let subrow: u16 = (off >> 7u16) & 0x0007u16;
-    let row: u16 = (group << 3u16) +% subrow;
-    (row << 8u16) | col
+    let row: u8 = ((group << 3u16) +% subrow) as u8;
+    {row, col as u8}
 }
 
 // Decode Apple II HIRES offset (0x0000..0x1FFF) to (row, col).
@@ -181,11 +181,10 @@ pub fn decode_hires_offset(offset: u16) -> u16 {
     if text_rc == 0xFFFFu16 {
         return 0xFFFFu16;
     }
-    let text_row: u16 = text_rc >> 8u16;
-    let col: u16 = text_rc & 0x00FFu16;
-    let fine: u16 = (off >> 10u16) & 0x0007u16;
-    let y: u16 = (text_row << 3u16) | fine;
-    (y << 8u16) | col
+    let {text_row: u8, col: u8} = text_rc;
+    let fine: u8 = ((off >> 10u16) & 0x0007u16) as u8;
+    let y: u8 = (text_row << 3u8) | fine;
+    {y, col}
 }
 
 #[test]
