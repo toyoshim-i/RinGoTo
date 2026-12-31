@@ -291,7 +291,11 @@ fn mount_selected_file(mmu: &mut Mmu, drive: u8, name_ptr: u32) -> bool {
     true
 }
 
-fn draw_browser_row(row: u16, idx: u16, is_sel: bool, clear_first: bool) {
+// TODO(aun#1058): pack is_sel (bit 0) and clear_first (bit 1) into a single `flags: u8`
+// so scalar args stay <= 3 (d0..d2) and avoid the 4-arg prologue d2 clobber bug.
+fn draw_browser_row(row: u16, idx: u16, flags: u8) {
+    let is_sel: bool = (flags & 1u8) != 0u8;
+    let clear_first: bool = (flags & 2u8) != 0u8;
     if clear_first {
         video_x68k::menu_clear_row(row);
     }
@@ -324,7 +328,7 @@ fn draw_browser_list(sel: u16, top: u16) {
         let row: u16 = 4u16 +% i;
         let idx: u16 = top +% i;
         if idx < ENTRY_COUNT {
-            draw_browser_row(row, idx, idx == sel, true);
+            draw_browser_row(row, idx, if idx == sel { 3u8 } else { 2u8 });
         } else {
             video_x68k::menu_clear_row(row);
         }
@@ -354,7 +358,7 @@ fn draw_browser(drive: u8, sel: u16, top: u16) {
         if idx >= ENTRY_COUNT {
             break;
         }
-        draw_browser_row(4u16 +% i, idx, idx == sel, false);
+        draw_browser_row(4u16 +% i, idx, if idx == sel { 1u8 } else { 0u8 });
         i = i +% 1u16;
     }
 }
@@ -387,8 +391,8 @@ fn run_file_browser(mmu: &mut Mmu, drive: u8) {
                 if top != old_top {
                     draw_browser_list(sel, top);
                 } else {
-                    draw_browser_row(4u16 +% (old_sel -% top), old_sel, false, false);
-                    draw_browser_row(4u16 +% (sel -% top), sel, true, false);
+                    draw_browser_row(4u16 +% (old_sel -% top), old_sel, 0u8);
+                    draw_browser_row(4u16 +% (sel -% top), sel, 1u8);
                 }
             }
         } else if scan == 0x3Eu8 || ch == b'j' || ch == b'J' {
@@ -403,8 +407,8 @@ fn run_file_browser(mmu: &mut Mmu, drive: u8) {
                 if top != old_top {
                     draw_browser_list(sel, top);
                 } else {
-                    draw_browser_row(4u16 +% (old_sel -% top), old_sel, false, false);
-                    draw_browser_row(4u16 +% (sel -% top), sel, true, false);
+                    draw_browser_row(4u16 +% (old_sel -% top), old_sel, 0u8);
+                    draw_browser_row(4u16 +% (sel -% top), sel, 1u8);
                 }
             }
         } else if ch == 0x0Du8 || ch == 0x20u8 {
