@@ -5,7 +5,7 @@ use super::disk2;
 use super::video_dirty::{
     HiresDirty, TextDirty, decode_hires_offset, decode_text_offset,
 };
-use super::x68k::iocs;
+use super::vsync_x68k;
 
 // Apple IIe $C019 (RDVBLBAR) VBL exposure modes.
 pub const VBL_MODE_CYCLE: u8 = 0u8;  // Exact emulated 17,030-cyc Apple IIe VBL
@@ -601,17 +601,17 @@ __mmu_clr_ram_lp:
                         if diff >= 12480u32 { 0x00u8 } else { 0x80u8 }
                     } else if self.vbl_mode == VBL_MODE_HOST_1 {
                         // Raw host X68000 VBLANK passthrough on every host VSYNC (~55.5 Hz).
-                        if iocs::mfp_vdisp_active() { 0x80u8 } else { 0x00u8 }
+                        if vsync_x68k::mfp_vdisp_active() { 0x80u8 } else { 0x00u8 }
                     } else {
                         // VBL_MODE_HOST_2: expose host VBLANK on every 2nd host VSYNC (~27.8 Hz).
                         // _VDISPST mode 0 increments VSYNC_TICKS at VBLANK start, so (phase & 1)
                         // stays constant across the entire VBLANK window without mid-VBLANK glitches.
-                        let phase: u32 = if iocs::is_vsync_irq_active() {
-                            iocs::vsync_ticks()
+                        let phase: u32 = if vsync_x68k::is_vsync_irq_active() {
+                            vsync_x68k::vsync_ticks()
                         } else {
                             self.host_vsync_count
                         };
-                        if (phase & 1u32) == 0u32 && !iocs::mfp_vdisp_active() {
+                        if (phase & 1u32) == 0u32 && !vsync_x68k::mfp_vdisp_active() {
                             0x00u8
                         } else {
                             0x80u8

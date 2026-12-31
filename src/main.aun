@@ -4,6 +4,9 @@ target x68000 : m68k {
     space Ram @ 0x000000..0x1FEFFF;
 }
 
+mod m68k {
+    include!("../third_party/aun/lib/m68k/mod.aun");
+}
 mod cpu6502;
 mod cpu6502_m68k;
 mod disk2;
@@ -13,13 +16,14 @@ mod sst_6502_test;
 mod timing;
 mod video_dirty;
 mod video_x68k;
-mod x68k;
+mod vsync_x68k;
 
 use cpu6502::Cpu6502;
+use m68k::mem;
+use m68k::x68k::dos;
+use m68k::x68k::iocs;
 use mmu::Mmu;
 use timing::{SyncCtrl, SyncMode, TimeKeeper};
-use x68k::dos;
-use x68k::iocs;
 
 const ROM_FILENAME: [u8; 11] = [
     b'A', b'P', b'P', b'L', b'E', b'2', b'.', b'R', b'O', b'M', 0u8,
@@ -167,11 +171,11 @@ fn cmdline_has_data(ptr: u32) -> bool {
     if ptr == 0u32 {
         return false;
     }
-    let len_b: u8 = dos::read_mem_u8(ptr);
+    let len_b: u8 = mem::read_u8(ptr);
     if len_b != 0u8 {
         return true;
     }
-    let first: u8 = dos::read_mem_u8(ptr +% 1u32);
+    let first: u8 = mem::read_u8(ptr +% 1u32);
     first != 0u8 && first != 0x0Du8 && first != 0x0Au8
 }
 
@@ -182,7 +186,7 @@ fn parse_cli_args(entry_a2: u32) -> u8 {
     } else {
         let pdb: u32 = dos::get_pdb();
         if pdb != 0u32 {
-            let pdb_cmd: u32 = dos::read_mem_u32(pdb +% 0x10u32);
+            let pdb_cmd: u32 = mem::read_u32(pdb +% 0x10u32);
             if cmdline_has_data(pdb_cmd) {
                 cmd_ptr = pdb_cmd;
             }
@@ -191,17 +195,17 @@ fn parse_cli_args(entry_a2: u32) -> u8 {
     if cmd_ptr == 0u32 {
         return CLI_OK;
     }
-    let mut total_len: u16 = dos::read_mem_u8(cmd_ptr) as u16;
+    let mut total_len: u16 = mem::read_u8(cmd_ptr) as u16;
     if total_len == 0u16 {
         total_len = 255u16;
     }
     let mut i: u16 = 0u16;
     while i < total_len {
-        let mut ch: u8 = dos::read_mem_u8(cmd_ptr +% 1u32 +% (i as u32));
+        let mut ch: u8 = mem::read_u8(cmd_ptr +% 1u32 +% (i as u32));
         while i < total_len && ch <= 0x20u8 && ch != 0u8 && ch != 0x0Du8 && ch != 0x0Au8 {
             i = i +% 1u16;
             if i < total_len {
-                ch = dos::read_mem_u8(cmd_ptr +% 1u32 +% (i as u32));
+                ch = mem::read_u8(cmd_ptr +% 1u32 +% (i as u32));
             }
         }
         if i >= total_len || ch == 0u8 || ch == 0x0Du8 || ch == 0x0Au8 {
@@ -214,7 +218,7 @@ fn parse_cli_args(entry_a2: u32) -> u8 {
             let quote: u8 = ch;
             i = i +% 1u16;
             while i < total_len {
-                let c: u8 = dos::read_mem_u8(cmd_ptr +% 1u32 +% (i as u32));
+                let c: u8 = mem::read_u8(cmd_ptr +% 1u32 +% (i as u32));
                 if c == 0u8 || c == 0x0Du8 || c == 0x0Au8 {
                     break;
                 }
@@ -229,7 +233,7 @@ fn parse_cli_args(entry_a2: u32) -> u8 {
             }
         } else {
             while i < total_len {
-                let c: u8 = dos::read_mem_u8(cmd_ptr +% 1u32 +% (i as u32));
+                let c: u8 = mem::read_u8(cmd_ptr +% 1u32 +% (i as u32));
                 if c <= 0x20u8 {
                     break;
                 }
@@ -411,7 +415,7 @@ pub fn main() -> u16 {
     video_x68k::init_video_luts();
     video_x68k::show_text_page();
 
-    let use_vsync_irq: bool = iocs::vsync_start();
+    let use_vsync_irq: bool = vsync_x68k::vsync_start();
 
     CPU.reset(&mut MMU);
     cpu6502_m68k::init_fast_core(&mut CPU, &MMU);
@@ -426,12 +430,12 @@ pub fn main() -> u16 {
     let mut render_div: u8 = 1u8;
     let mut render_skip_cnt: u8 = 0u8;
     let mut host_vsync_cnt: u32 = 0u32;
-    let mut last_vsync: u32 = iocs::vsync_ticks();
-    let mut prev_vdisp: bool = iocs::mfp_vdisp_active();
+    let mut last_vsync: u32 = vsync_x68k::vsync_ticks();
+    let mut prev_vdisp: bool = vsync_x68k::mfp_vdisp_active();
 
     loop {
         if likely(use_vsync_irq) {
-            let cur_vsync: u32 = iocs::vsync_ticks();
+            let cur_vsync: u32 = vsync_x68k::vsync_ticks();
             if likely(cur_vsync == last_vsync) {
                 let budget: i16 = tk.next_slice_budget(sync_mode);
                 if budget > 0i16 {
@@ -451,7 +455,7 @@ pub fn main() -> u16 {
                 d = d +% 1u32;
             }
         } else {
-            let cur_vdisp: bool = iocs::mfp_vdisp_active();
+            let cur_vdisp: bool = vsync_x68k::mfp_vdisp_active();
             let fired: bool = prev_vdisp && !cur_vdisp;
             prev_vdisp = cur_vdisp;
             if !fired {
@@ -489,8 +493,8 @@ pub fn main() -> u16 {
                 // ESC opens TVRAM overlay menu (disk browser, swap, WP, speed, VBL, video skip, reset, quit)
                 cpu6502_m68k::flush_fast_c0ec();
                 let act: u8 = menu_x68k::run_menu(&mut MMU, sync_mode == SyncMode::Turbo, render_div);
-                last_vsync = iocs::vsync_ticks();
-                prev_vdisp = iocs::mfp_vdisp_active();
+                last_vsync = vsync_x68k::vsync_ticks();
+                prev_vdisp = vsync_x68k::mfp_vdisp_active();
                 tk.reset_debt();
                 SYNC_CTRL.set_turbo(menu_x68k::is_turbo_requested());
                 sync_mode = SYNC_CTRL.mode();
@@ -547,7 +551,7 @@ pub fn main() -> u16 {
     }
 
     // Unregister VSYNC ISR, restore HRL, return to user mode, flush/close disks, restore CRT mode
-    iocs::vsync_stop();
+    vsync_x68k::vsync_stop();
     video_x68k::restore_crtc_hrl();
     if old_ssp >= 0i32 {
         let _r: i32 = dos::super_mode(old_ssp as u32);

@@ -2,7 +2,7 @@
 // rotation with 32-cycle latch window, 4-track-per-drive LRU passthrough cache
 // backed by Human68k DOS file handles, and 6-and-2 nibblizer / denibblizer.
 
-use super::x68k::dos;
+use super::m68k::x68k::dos;
 
 pub const NIBBLES_PER_TRACK: u16 = 6656u16;
 pub const NUM_TRACKS: u16 = 35u16;

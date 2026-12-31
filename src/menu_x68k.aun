@@ -2,10 +2,11 @@
 // Triggered by ESC during emulation; leaves Apple II GVRAM untouched.
 
 use super::disk2;
+use super::m68k::mem;
+use super::m68k::x68k::dos;
+use super::m68k::x68k::iocs;
 use super::mmu::{Mmu, VBL_MODE_CYCLE, VBL_MODE_HOST_1, VBL_MODE_HOST_2};
 use super::video_x68k;
-use super::x68k::dos;
-use super::x68k::iocs;
 
 // Return codes from run_menu()
 pub const MENU_RESUME: u8 = 0u8;
@@ -129,7 +130,7 @@ const S_WILDCARD: [u8; 4] = [b'*', b'.', b'*', 0u8];
 pub fn set_drive_name_from_ptr(drive: u8, src_ptr: u32) {
     let mut i: u32 = 0u32;
     while i < 23u32 {
-        let c: u8 = dos::read_mem_u8(src_ptr +% i);
+        let c: u8 = mem::read_u8(src_ptr +% i);
         if drive == 0u8 {
             DRIVE1_NAME[i] = c;
         } else {

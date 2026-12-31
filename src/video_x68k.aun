@@ -782,7 +782,7 @@ pub fn menu_draw_str(row: u16, col: u16, ptr: u32, color: u8) {
     let mut i: u32 = 0u32;
     let mut c: u16 = col;
     while c < 48u16 {
-        let ch: u8 = super::x68k::dos::read_mem_u8(ptr +% i);
+        let ch: u8 = super::m68k::mem::read_u8(ptr +% i);
         if ch == 0u8 {
             break;
         }

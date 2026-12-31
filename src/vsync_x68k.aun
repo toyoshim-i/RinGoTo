@@ -1,0 +1,77 @@
+// Sharp X68000 host VSYNC timing helpers (MFP GPIP polling + _VDISPST ISR counter).
+// Built on top of Aun's `lib/m68k/x68k/iocs.aun` thin wrapper.
+
+use super::m68k::x68k::iocs;
+
+// MFP GPIP ($E88001): bit 4 = V-DISP (1 = active display, 0 = V-Blank). Fallback if _VDISPST is busy.
+volatile static mut MFP_GPIP: u8 @ 0x00E88001;
+
+pub fn mfp_vdisp_active() -> bool {
+    (MFP_GPIP & 0x10u8) != 0u8
+}
+
+// Host VSYNC tick counter incremented by our minimal _VDISPST ISR (in .bss; never writes to .text).
+static mut VSYNC_TICKS: u32 = 0u32;
+static mut VSYNC_IRQ_ACTIVE: bool = false;
+
+// Register a zero-clobber _VDISPST ISR firing once per VBLANK start (mode=0, count=1).
+// Returns true if hardware IRQ registration succeeded, false if caller should fall back to MFP GPIP.
+pub fn vsync_start() -> bool {
+    VSYNC_TICKS = 0u32;
+    let cnt_ptr: u32 = addr_of(VSYNC_TICKS) as u32;
+    let mut isr_addr: u32 = 0u32;
+    unsafe {
+        asm!(
+            "
+            bra.s   __vdisp_setup
+            .align  2
+__vdisp_isr:
+            move.l  a0, -(sp)
+            movea.l __vdisp_cnt_ptr(pc), a0
+            addq.l  #1, (a0)
+            movea.l (sp)+, a0
+            rte
+            .align  2
+__vdisp_cnt_ptr:
+            .long   0
+__vdisp_setup:
+            lea     __vdisp_cnt_ptr(pc), a0
+            move.l  d1, (a0)
+            lea     __vdisp_isr(pc), a0
+            move.l  a0, d0
+            ",
+            in("d1") cnt_ptr,
+            out("d0") isr_addr,
+            clobbers(a0)
+        );
+    }
+    let r: i32 = iocs::vdispst(isr_addr, 0x0001u16);
+    VSYNC_IRQ_ACTIVE = r == 0i32;
+    VSYNC_IRQ_ACTIVE
+}
+
+pub fn vsync_stop() {
+    if VSYNC_IRQ_ACTIVE {
+        let _r: i32 = iocs::vdispst(0u32, 0u16);
+        VSYNC_IRQ_ACTIVE = false;
+    }
+}
+
+pub fn is_vsync_irq_active() -> bool {
+    VSYNC_IRQ_ACTIVE
+}
+
+// Volatile read of VSYNC_TICKS so the compiler never hoists it across idle-wait loops.
+pub fn vsync_ticks() -> u32 {
+    let ptr: u32 = addr_of(VSYNC_TICKS) as u32;
+    let mut val: u32 = 0u32;
+    unsafe {
+        asm!(
+            "move.l (a0), d0",
+            in("a0") ptr,
+            out("d0") val,
+            clobbers()
+        );
+    }
+    val
+}
