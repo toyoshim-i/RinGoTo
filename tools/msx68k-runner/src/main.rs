@@ -393,7 +393,7 @@ fn main() {
         vm.bus.load_ipl_rom(&ipl);
         vm.bus.load_cgrom(&cgrom);
         assert!(vm.bus.insert_floppy(0, human, false));
-        vm.bus.install_host_remote_drives(vec![share_dir]);
+        vm.bus.install_host_remote_drives(vec![share_dir.clone()]);
         vm.reset().unwrap();
         vm.run_steps(18_000_000);
         type_text(&mut vm, "C:\r", 400_000);
@@ -440,7 +440,7 @@ fn main() {
         vm.bus.load_ipl_rom(&ipl);
         vm.bus.load_cgrom(&cgrom);
         assert!(vm.bus.insert_floppy(0, human, false));
-        vm.bus.install_host_remote_drives(vec![share_dir]);
+        vm.bus.install_host_remote_drives(vec![share_dir.clone()]);
         vm.reset().unwrap();
 
         vm.run_steps(18_000_000);
@@ -535,7 +535,7 @@ fn main() {
         vm.bus.load_ipl_rom(&ipl);
         vm.bus.load_cgrom(&cgrom);
         assert!(vm.bus.insert_floppy(0, human, false));
-        vm.bus.install_host_remote_drives(vec![share_dir]);
+        vm.bus.install_host_remote_drives(vec![share_dir.clone()]);
         vm.reset().unwrap();
 
         // Boot Human68k and launch RINGOTO.X
@@ -545,8 +545,38 @@ fn main() {
         type_text(&mut vm, "RINGOTO\r", 400_000);
         vm.run_steps(35_000_000);
 
-        // Locate CPU struct at __aun_data_base = (__aun_bss_base - 68).
-        // Inside run_slice_fast, a5 = a4 + 1024 (WR_PAGE_TBL) and Aun's a5 is saved at -64(a4).
+        // Locate CPU struct by parsing its exact a5-relative offset from main.asm (`Cpu6502::reset`),
+        // falling back to -32728 if main.asm is absent.
+        let asm_path = args
+            .get(4)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| share_dir.join("main.asm"));
+        let cpu_a5_off: i32 = std::fs::read_to_string(&asm_path)
+            .ok()
+            .and_then(|asm| {
+                let mut in_reset = false;
+                for line in asm.lines() {
+                    let t = line.trim();
+                    if t == "__fn_cpu6502__Cpu6502__reset:" {
+                        in_reset = true;
+                        continue;
+                    }
+                    if in_reset {
+                        if t == "rts" {
+                            break;
+                        }
+                        if let Some(rest) = t.strip_prefix("lea ") {
+                            if let Some(idx) = rest.find("(a5)") {
+                                if let Ok(off) = rest[..idx].trim().parse::<i32>() {
+                                    return Some(off);
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            })
+            .unwrap_or(-32728);
         let rd_u32 = |vm: &mut X68kVm, a: u32| -> u32 {
             let b0 = vm.bus.read_u8(a, true).unwrap_or(0) as u32;
             let b1 = vm.bus.read_u8(a + 1, true).unwrap_or(0) as u32;
@@ -554,15 +584,33 @@ fn main() {
             let b3 = vm.bus.read_u8(a + 3, true).unwrap_or(0) as u32;
             (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
         };
-        let a4 = vm.cpu_state.a[4];
-        let a5 = vm.cpu_state.a[5];
-        let aun_a5 = if a5 == a4.wrapping_add(1024) {
-            rd_u32(&mut vm, a4.wrapping_sub(64))
-        } else {
-            a5
-        };
-        let bss_base = aun_a5.wrapping_sub(32768);
-        let cpu_base = bss_base.wrapping_sub(68);
+        // Sample until the 68000 is inside Aun user code (or run_slice_fast) so a5 is valid.
+        let mut aun_a5 = 0u32;
+        for _ in 0..4000 {
+            let pc = vm.cpu_state.pc;
+            let a4 = vm.cpu_state.a[4];
+            let a5 = vm.cpu_state.a[5];
+            if pc < 0x00C0_0000 {
+                let cand = if a5 == a4.wrapping_add(1024) && (0x0001_0000..0x003F_0000).contains(&a4)
+                {
+                    rd_u32(&mut vm, a4.wrapping_sub(64))
+                } else {
+                    a5
+                };
+                if (0x0001_8000..0x003F_0000).contains(&cand) {
+                    let cb = (cand as i64 + cpu_a5_off as i64) as u32;
+                    let c0 = rd_u32(&mut vm, cb);
+                    vm.run_steps(200_000);
+                    let c1 = rd_u32(&mut vm, cb);
+                    if c1 != c0 {
+                        aun_a5 = cand;
+                        break;
+                    }
+                }
+            }
+            vm.run_steps(2_000);
+        }
+        let cpu_base = (aun_a5 as i64 + cpu_a5_off as i64) as u32;
         let read_apple_cyc = |vm: &mut X68kVm| -> u32 { rd_u32(vm, cpu_base) };
         let read_apple_pc = |vm: &mut X68kVm| -> u16 {
             let hi = vm.bus.read_u8(cpu_base + 4, true).unwrap_or(0) as u16;
@@ -570,15 +618,21 @@ fn main() {
             (hi << 8) | lo
         };
         let c0 = read_apple_cyc(&mut vm);
-        vm.run_steps(200_000);
+        vm.run_steps(300_000);
         let c1 = read_apple_cyc(&mut vm);
-        eprintln!("[bench] CPU base=${cpu_base:06X}, PC=${:04X}, sanity total_cycles: {c0} -> {c1} (+{})", read_apple_pc(&mut vm), c1.wrapping_sub(c0));
+        eprintln!("[bench] a5=${aun_a5:06X} off={cpu_a5_off} CPU=${cpu_base:06X} PC=${:04X}, sanity total_cycles: {c0} -> {c1} (+{})", read_apple_pc(&mut vm), c1.wrapping_sub(c0));
+
+        // Switch to TURBO via ESC menu so TimeKeeper does not throttle fast builds
+        type_text(&mut vm, "\x1b", 400_000);
+        vm.run_steps(3_000_000);
+        type_text(&mut vm, "jjjjj \x1b", 400_000);
+        vm.run_steps(3_000_000);
 
         // Start an infinite Applesoft BASIC loop so CPU never finishes into the $C000 key-wait loop
-        type_text(&mut vm, "10 FOR I=1 TO 9999:NEXT:GOTO 10\r", 400_000);
-        type_text(&mut vm, "RUN\r", 400_000);
-        vm.run_steps(500_000);
-        eprintln!("[bench] After RUN: PC=${:04X}", read_apple_pc(&mut vm));
+        type_text(&mut vm, "10 FOR I=1 TO 9999:NEXT:GOTO 10\r", 1_600_000);
+        type_text(&mut vm, "RUN\r", 1_600_000);
+        vm.run_steps(2_000_000);
+        eprintln!("[bench] After RUN (TURBO): PC=${:04X}", read_apple_pc(&mut vm));
 
         const APPLE_HZ: f64 = 1_020_484.0;
         for (label, mode, host_hz) in [
