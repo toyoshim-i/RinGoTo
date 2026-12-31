@@ -155,8 +155,6 @@ pub fn slot6_sync_back_rotation(base_cycle: u32, base_pos: u16, has_read: bool) 
     SLOT6_DISK2.has_read = has_read;
 }
 
-// TODO(aun#1025): keep out-of-line so Mmu::write_io tail-calls cleanly without entry d6 save.
-#[inline(never)]
 pub fn slot6_write_io(reg: u8, val: u8, now_cycle: u32) {
     SLOT6_DISK2.write_io(reg, val, now_cycle);
 }
@@ -276,8 +274,6 @@ pub fn decode_sector_6and2(nibbles: &[u8; 343], out: &mut [u8; 256]) -> bool {
         a = a +% 1u16;
     }
 
-    // TODO(aun#1019): avoid separate `idx` updated before a branch on global `NIB_TMP`;
-    // hoist_index::bias_global_array_index_slots otherwise doubles &NIB_TMP on the back-edge.
     let mut p: u32 = 0u32;
     let mut aux_idx: u16 = 0u16;
     let mut shift: u8 = 0u8;

@@ -5,6 +5,7 @@ target x68000 : m68k {
 }
 
 mod cpu6502;
+mod cpu6502_m68k;
 mod disk2;
 mod menu_x68k;
 mod mmu;
@@ -13,9 +14,6 @@ mod timing;
 mod video_dirty;
 mod video_x68k;
 mod x68k;
-// Place large inline-asm 6502 core last so main -> video/timing/iocs BSR stays within +/-32 KiB.
-// TODO(aun#1025): remove module-order dependency once aun-m68k performs call-graph .text ordering.
-mod cpu6502_m68k;
 
 use cpu6502::Cpu6502;
 use mmu::Mmu;

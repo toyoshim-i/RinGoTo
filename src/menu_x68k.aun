@@ -34,10 +34,8 @@ static mut ENTRY_COUNT: u16 = 0u16;
 static mut TURBO_MODE: bool = false;
 static mut RENDER_DIV: u8 = 1u8;
 
-// Shift-add avoids 32-bit runtime mul32 (`idx * 24`) on MC68000 (TODO(aun#1023)).
 fn entry_name_off(idx: u16) -> u32 {
-    let i: u32 = idx as u32;
-    (i << 4u32) +% (i << 3u32)
+    (idx as u32) *% NAME_STRIDE
 }
 
 pub fn is_turbo_requested() -> bool {

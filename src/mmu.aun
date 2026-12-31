@@ -183,8 +183,6 @@ impl Mmu {
     // Power-cycle Cold Reset: clears all 128KB Apple II Main/Aux/LC RAM (including Autostart
     // power-up byte $03F4) and resets soft switches & Disk II controller state, while keeping
     // System ROM, Disk II Boot ROM, and mounted disk image handles intact.
-    // TODO(aun#1018): remove #[inline(never)] once InlineAsm internal labels are uniquified on clone.
-    #[inline(never)]
     pub fn cold_reset(&mut self) {
         let ram_base: u32 = slab_base_ptr();
         unsafe {
@@ -572,7 +570,7 @@ __mmu_clr_ram_lp:
             self.sw.access_lc(reg, false);
             return 0u8;
         }
-        // TODO(aun#1025): isolate dense $10..$1F range so switch_detect emits an O(1) jump table.
+        // Dense $10..$1F soft-switch read range (lowers to an O(1) jump table).
         if reg >= 0x10u8 && reg <= 0x1Fu8 {
             return match reg {
                 0x10u8 => {
@@ -658,7 +656,7 @@ __mmu_clr_ram_lp:
             self.sw.access_lc(reg, true);
             return;
         }
-        // TODO(aun#1025): isolate dense $00..$10 range so switch_detect emits an O(1) jump table.
+        // Dense $00..$10 soft-switch write range (lowers to an O(1) jump table).
         if reg <= 0x10u8 {
             match reg {
                 0x00u8 => { self.sw.store80 = false; self.update_aux_flags(); }
@@ -696,8 +694,7 @@ __mmu_clr_ram_lp:
         }
     }
 
-    // TODO(aun#1025): outline cold video-dirty marking out of Mmu::write_u8 so non-video
-    // Main/Aux/LC writes avoid register-pressure spillover and 84-cycle movem.l saves.
+    // Keep video-dirty marking out of Mmu::write_u8 so non-video RAM writes stay spill-free.
     #[inline(never)]
     fn mark_main_video_dirty(&mut self, addr: u16, val: u8) {
         if addr < 0x0800u16 {
@@ -722,7 +719,6 @@ __mmu_clr_ram_lp:
         }
     }
 
-    // TODO(aun#1025): see mark_main_video_dirty.
     #[inline(never)]
     fn mark_aux_video_dirty(addr: u16) {
         if addr >= 0x0400u16 && addr < 0x0800u16 {
