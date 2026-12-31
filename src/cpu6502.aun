@@ -1,6 +1,12 @@
-// Cycle-accurate NMOS 6502 CPU core (all 151 official opcodes).
-// Designed in pure Aun first; ready for 65C02 extension in Phase 7.
+// Cycle-accurate NMOS 6502 CPU core (all 151 official opcodes) — Pure Aun (#1027 / #1051):
+// - 100% Pure Aun (zero asm!)
+// - Single pc_slab register (no separate virtual pc register in the hot loop)
+// - Constant per-arm cycle subtraction + lazy disk_cycle sync + $FC page WAIT trap
+// - Direct (hi, lo) Pure-Aun 256-page MMU reads/writes + #1027 carry-add abs,X/abs,Y/(zp),Y
+// - Native u1 + {hi, .., lo} carry arithmetic (ADDX/SUBX) and 9-bit shift/rotate ops
+// - 256B-aligned 3-byte staging buffer (handles $xxFD..$xxFF & $FCxx without duplicating decode)
 
+use super::mmu;
 use super::mmu::Mmu;
 
 pub const FLAG_C: u8 = 0x01u8;
@@ -12,28 +18,7 @@ pub const FLAG_U: u8 = 0x20u8;
 pub const FLAG_V: u8 = 0x40u8;
 pub const FLAG_N: u8 = 0x80u8;
 
-// Base cycle count per opcode (page-cross / taken-branch penalties added on cold paths).
-const BASE_CYCLES: [u8; 256] = [
-    7u8, 6u8, 2u8, 2u8, 2u8, 3u8, 5u8, 2u8, 3u8, 2u8, 2u8, 2u8, 2u8, 4u8, 6u8, 2u8, // 0x00
-    2u8, 5u8, 2u8, 2u8, 2u8, 4u8, 6u8, 2u8, 2u8, 4u8, 2u8, 2u8, 2u8, 4u8, 7u8, 2u8, // 0x10
-    6u8, 6u8, 2u8, 2u8, 3u8, 3u8, 5u8, 2u8, 4u8, 2u8, 2u8, 2u8, 4u8, 4u8, 6u8, 2u8, // 0x20
-    2u8, 5u8, 2u8, 2u8, 2u8, 4u8, 6u8, 2u8, 2u8, 4u8, 2u8, 2u8, 2u8, 4u8, 7u8, 2u8, // 0x30
-    6u8, 6u8, 2u8, 2u8, 2u8, 3u8, 5u8, 2u8, 3u8, 2u8, 2u8, 2u8, 3u8, 4u8, 6u8, 2u8, // 0x40
-    2u8, 5u8, 2u8, 2u8, 2u8, 4u8, 6u8, 2u8, 2u8, 4u8, 2u8, 2u8, 2u8, 4u8, 7u8, 2u8, // 0x50
-    6u8, 6u8, 2u8, 2u8, 2u8, 3u8, 5u8, 2u8, 4u8, 2u8, 2u8, 2u8, 5u8, 4u8, 6u8, 2u8, // 0x60
-    2u8, 5u8, 2u8, 2u8, 2u8, 4u8, 6u8, 2u8, 2u8, 4u8, 2u8, 2u8, 2u8, 4u8, 7u8, 2u8, // 0x70
-    2u8, 6u8, 2u8, 2u8, 3u8, 3u8, 3u8, 2u8, 2u8, 2u8, 2u8, 2u8, 4u8, 4u8, 4u8, 2u8, // 0x80
-    2u8, 6u8, 2u8, 2u8, 4u8, 4u8, 4u8, 2u8, 2u8, 5u8, 2u8, 2u8, 2u8, 5u8, 2u8, 2u8, // 0x90
-    2u8, 6u8, 2u8, 2u8, 3u8, 3u8, 3u8, 2u8, 2u8, 2u8, 2u8, 2u8, 4u8, 4u8, 4u8, 2u8, // 0xA0
-    2u8, 5u8, 2u8, 2u8, 4u8, 4u8, 4u8, 2u8, 2u8, 4u8, 2u8, 2u8, 4u8, 4u8, 4u8, 2u8, // 0xB0
-    2u8, 6u8, 2u8, 2u8, 3u8, 3u8, 5u8, 2u8, 2u8, 2u8, 2u8, 2u8, 4u8, 4u8, 6u8, 2u8, // 0xC0
-    2u8, 5u8, 2u8, 2u8, 2u8, 4u8, 6u8, 2u8, 2u8, 4u8, 2u8, 2u8, 2u8, 4u8, 7u8, 2u8, // 0xD0
-    2u8, 6u8, 2u8, 2u8, 3u8, 3u8, 5u8, 2u8, 2u8, 2u8, 2u8, 2u8, 4u8, 4u8, 6u8, 2u8, // 0xE0
-    2u8, 5u8, 2u8, 2u8, 2u8, 4u8, 6u8, 2u8, 2u8, 4u8, 2u8, 2u8, 2u8, 4u8, 7u8, 2u8, // 0xF0
-];
-
 // Precomputed N/Z flag lookup table: index 0 -> FLAG_Z (0x02), 1..127 -> 0, 128..255 -> FLAG_N (0x80).
-// Eliminates two conditional branches on every 6502 instruction that updates N and Z.
 const NZ_TABLE: [u8; 256] = [
     0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
     0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
@@ -85,6 +70,112 @@ pub struct Cpu6502 {
     _pad2: u8,          // offset 15
 }
 
+#[cold]
+fn bcd_adc_packed(a: u8, val: u8, p: u8) -> u16 {
+    let c: u16 = (p & FLAG_C) as u16;
+    let a16: u16 = a as u16;
+    let v16: u16 = val as u16;
+    let bin_sum: u16 = a16 +% v16 +% c;
+    let mut lo: u16 = (a16 & 0x000Fu16) +% (v16 & 0x000Fu16) +% c;
+    if lo > 9u16 { lo = lo +% 6u16; }
+    let mut hi: u16 = (a16 >> 4u16) +% (v16 >> 4u16) +% (if lo > 15u16 { 1u16 } else { 0u16 });
+    let z_flag: u8 = if (bin_sum & 0x00FFu16) == 0u16 { FLAG_Z } else { 0u8 };
+    let n_flag: u8 = if (hi & 0x0008u16) != 0u16 { FLAG_N } else { 0u8 };
+    let tmp_hi: u8 = ((hi << 4u16) & 0x00F0u16) as u8;
+    let v_flag: u8 = ((!(a ^ val)) & (a ^ tmp_hi) & 0x80u8) >> 1u8;
+    if hi > 9u16 { hi = hi +% 6u16; }
+    let c_flag: u8 = if hi > 15u16 { FLAG_C } else { 0u8 };
+    let np: u8 = (p & 0x3Cu8) | n_flag | v_flag | z_flag | c_flag;
+    let res: u8 = (((hi & 0x000Fu16) << 4u16) | (lo & 0x000Fu16)) as u8;
+    {res, np}
+}
+
+#[cold]
+fn bcd_sbc_packed(a: u8, val: u8, p: u8) -> u16 {
+    let c: u16 = (p & FLAG_C) as u16;
+    let inv: u8 = !val;
+    let borrow: i16 = if c == 1u16 { 0i16 } else { 1i16 };
+    let bin_diff: u16 = (a as u16) +% (inv as u16) +% c;
+    let bin_res: u8 = (bin_diff & 0x00FFu16) as u8;
+    let v_flag: u8 = ((a ^ val) & (a ^ bin_res) & 0x80u8) >> 1u8;
+    let mut lo: i16 = ((a & 0x0Fu8) as i16) -% ((val & 0x0Fu8) as i16) -% borrow;
+    let mut hi: i16 = ((a >> 4u8) as i16) -% ((val >> 4u8) as i16);
+    if lo < 0i16 { lo = lo -% 6i16; hi = hi -% 1i16; }
+    if hi < 0i16 { hi = hi -% 6i16; }
+    let c_flag: u8 = if bin_diff > 0x00FFu16 { FLAG_C } else { 0u8 };
+    let np: u8 = (p & 0x3Cu8) | NZ_TABLE[bin_res] | v_flag | c_flag;
+    let res: u8 = ((((hi as u16) & 0x000Fu16) << 4u16) | ((lo as u16) & 0x000Fu16)) as u8;
+    {res, np}
+}
+
+#[hot]
+fn adc_packed(a: u8, val: u8, p: u8) -> u16 {
+    if unlikely((p & FLAG_D) != 0u8) {
+        return bcd_adc_packed(a, val, p);
+    }
+    let mut c: u1 = p as u1;
+    let mut res: u8 = a;
+    {c, res} = res + val + c;
+    let ovf: u8 = ((!(a ^ val)) & (a ^ res) & 0x80u8) >> 1u8;
+    let np: u8 = (p & 0x3Cu8) | NZ_TABLE[res] | ovf | (c as u8);
+    {res, np}
+}
+
+#[hot]
+fn sbc_packed(a: u8, val: u8, p: u8) -> u16 {
+    if unlikely((p & FLAG_D) != 0u8) {
+        return bcd_sbc_packed(a, val, p);
+    }
+    let mut c: u1 = p as u1;
+    let mut res: u8 = a;
+    {c, res} = res + !val + c;
+    let ovf: u8 = ((a ^ val) & (a ^ res) & 0x80u8) >> 1u8;
+    let np: u8 = (p & 0x3Cu8) | NZ_TABLE[res] | ovf | (c as u8);
+    {res, np}
+}
+
+#[inline(never)]
+fn cmp_p(reg: u8, val: u8, p: u8) -> u8 {
+    let {borrow: u1, diff: u8} = reg - val;
+    (p & 0x7Cu8) | NZ_TABLE[diff] | ((!borrow) as u8)
+}
+
+#[inline(never)]
+fn asl_packed(v: u8, p: u8) -> u16 {
+    let mut r: u8 = v;
+    let mut c: u1 = 0u1;
+    {c, r} <<= 1u8;
+    let np: u8 = (p & 0x7Cu8) | NZ_TABLE[r] | (c as u8);
+    {r, np}
+}
+
+#[inline(never)]
+fn lsr_packed(v: u8, p: u8) -> u16 {
+    let mut r: u8 = v;
+    let mut c: u1 = 0u1;
+    {r, c} >>= 1u8;
+    let np: u8 = (p & 0x7Cu8) | NZ_TABLE[r] | (c as u8);
+    {r, np}
+}
+
+#[inline(never)]
+fn rol_packed(v: u8, p: u8) -> u16 {
+    let mut r: u8 = v;
+    let mut c: u1 = p as u1;
+    {c, r} <|<= 1u8;
+    let np: u8 = (p & 0x7Cu8) | NZ_TABLE[r] | (c as u8);
+    {r, np}
+}
+
+#[inline(never)]
+fn ror_packed(v: u8, p: u8) -> u16 {
+    let mut r: u8 = v;
+    let mut c: u1 = p as u1;
+    {c, r} >|>= 1u8;
+    let np: u8 = (p & 0x7Cu8) | NZ_TABLE[r] | (c as u8);
+    {r, np}
+}
+
 impl Cpu6502 {
     pub fn new() -> Self {
         Self {
@@ -103,209 +194,34 @@ impl Cpu6502 {
     }
 
     pub fn reset(&mut self, mmu: &mut Mmu) {
-        let lo: u16 = mmu.read_u8(0xFFFCu16) as u16;
-        let hi: u16 = mmu.read_u8(0xFFFDu16) as u16;
-        self.pc = lo | (hi << 8u16);
+        let lo: u8 = mmu.read_u8(0xFFFCu16);
+        let hi: u8 = mmu.read_u8(0xFFFDu16);
+        self.pc = {hi, lo};
         self.sp = 0xFDu8;
         self.p = FLAG_U | FLAG_I;
     }
 
     fn set_nz(&mut self, v: u8) {
-        self.p = (self.p & !(FLAG_N | FLAG_Z)) | NZ_TABLE[v];
-    }
-
-    fn set_flag(&mut self, mask: u8, cond: bool) {
-        if cond {
-            self.p = self.p | mask;
-        } else {
-            self.p = self.p & !mask;
-        }
-    }
-
-    fn fetch_u8(&mut self, mmu: &mut Mmu) -> u8 {
-        let v: u8 = mmu.read_u8(self.pc);
-        self.pc = self.pc +% 1u16;
-        v
-    }
-
-    fn fetch_u16(&mut self, mmu: &mut Mmu) -> u16 {
-        let lo: u16 = self.fetch_u8(mmu) as u16;
-        let hi: u16 = self.fetch_u8(mmu) as u16;
-        lo | (hi << 8u16)
-    }
-
-    fn push(&mut self, mmu: &mut Mmu, v: u8) {
-        mmu.write_stack(self.sp, v);
-        self.sp = self.sp -% 1u8;
-    }
-
-    fn pull(&mut self, mmu: &mut Mmu) -> u8 {
-        self.sp = self.sp +% 1u8;
-        mmu.read_stack(self.sp)
-    }
-
-    // Addressing mode helpers
-    fn addr_zp(&mut self, mmu: &mut Mmu) -> u16 {
-        self.fetch_u8(mmu) as u16
-    }
-
-    fn addr_zpx(&mut self, mmu: &mut Mmu) -> u16 {
-        (self.fetch_u8(mmu) +% self.x) as u16
-    }
-
-    fn addr_zpy(&mut self, mmu: &mut Mmu) -> u16 {
-        (self.fetch_u8(mmu) +% self.y) as u16
-    }
-
-    fn addr_abs(&mut self, mmu: &mut Mmu) -> u16 {
-        self.fetch_u16(mmu)
-    }
-
-    fn addr_absx(&mut self, mmu: &mut Mmu, page_penalty: bool) -> u16 {
-        let base: u16 = self.fetch_u16(mmu);
-        let addr: u16 = base +% (self.x as u16);
-        if page_penalty && ((base & 0xFF00u16) != (addr & 0xFF00u16)) {
-            self.cycles_left = self.cycles_left -% 1i16;
-        }
-        addr
-    }
-
-    fn addr_absy(&mut self, mmu: &mut Mmu, page_penalty: bool) -> u16 {
-        let base: u16 = self.fetch_u16(mmu);
-        let addr: u16 = base +% (self.y as u16);
-        if page_penalty && ((base & 0xFF00u16) != (addr & 0xFF00u16)) {
-            self.cycles_left = self.cycles_left -% 1i16;
-        }
-        addr
-    }
-
-    fn addr_indx(&mut self, mmu: &mut Mmu) -> u16 {
-        let zp: u8 = self.fetch_u8(mmu) +% self.x;
-        let lo: u16 = mmu.read_u8(zp as u16) as u16;
-        let hi: u16 = mmu.read_u8((zp +% 1u8) as u16) as u16;
-        lo | (hi << 8u16)
-    }
-
-    fn addr_indy(&mut self, mmu: &mut Mmu, page_penalty: bool) -> u16 {
-        let zp: u8 = self.fetch_u8(mmu);
-        let lo: u16 = mmu.read_u8(zp as u16) as u16;
-        let hi: u16 = mmu.read_u8((zp +% 1u8) as u16) as u16;
-        let base: u16 = lo | (hi << 8u16);
-        let addr: u16 = base +% (self.y as u16);
-        if page_penalty && ((base & 0xFF00u16) != (addr & 0xFF00u16)) {
-            self.cycles_left = self.cycles_left -% 1i16;
-        }
-        addr
-    }
-
-    // ALU helpers
-    fn do_adc(&mut self, val: u8) {
-        let c: u16 = if (self.p & FLAG_C) != 0u8 { 1u16 } else { 0u16 };
-        let a: u16 = self.a as u16;
-        let v: u16 = val as u16;
-        if (self.p & FLAG_D) == 0u8 {
-            let sum: u16 = a +% v +% c;
-            let res: u8 = (sum & 0x00FFu16) as u8;
-            let overflow: bool = ((!(self.a ^ val)) & (self.a ^ res) & 0x80u8) != 0u8;
-            self.set_flag(FLAG_C, sum > 0x00FFu16);
-            self.set_flag(FLAG_V, overflow);
-            self.a = res;
-            self.set_nz(res);
-        } else {
-            // NMOS 6502 BCD ADC
-            let bin_sum: u16 = a +% v +% c;
-            let mut lo: u16 = (a & 0x000Fu16) +% (v & 0x000Fu16) +% c;
-            if lo > 9u16 {
-                lo = lo +% 6u16;
-            }
-            let mut hi: u16 = (a >> 4u16) +% (v >> 4u16) +% (if lo > 15u16 { 1u16 } else { 0u16 });
-            let z_flag: bool = (bin_sum & 0x00FFu16) == 0u16;
-            let n_flag: bool = (hi & 0x0008u16) != 0u16;
-            let tmp_hi: u8 = ((hi << 4u16) & 0x00F0u16) as u8;
-            let v_flag: bool = ((!(self.a ^ val)) & (self.a ^ tmp_hi) & 0x80u8) != 0u8;
-            if hi > 9u16 {
-                hi = hi +% 6u16;
-            }
-            self.set_flag(FLAG_C, hi > 15u16);
-            self.set_flag(FLAG_Z, z_flag);
-            self.set_flag(FLAG_N, n_flag);
-            self.set_flag(FLAG_V, v_flag);
-            self.a = (((hi & 0x000Fu16) << 4u16) | (lo & 0x000Fu16)) as u8;
-        }
-    }
-
-    fn do_sbc(&mut self, val: u8) {
-        let c: u16 = if (self.p & FLAG_C) != 0u8 { 1u16 } else { 0u16 };
-        let inv: u8 = !val;
-        if (self.p & FLAG_D) == 0u8 {
-            let sum: u16 = (self.a as u16) +% (inv as u16) +% c;
-            let res: u8 = (sum & 0x00FFu16) as u8;
-            let overflow: bool = ((!(self.a ^ inv)) & (self.a ^ res) & 0x80u8) != 0u8;
-            self.set_flag(FLAG_C, sum > 0x00FFu16);
-            self.set_flag(FLAG_V, overflow);
-            self.a = res;
-            self.set_nz(res);
-        } else {
-            // NMOS 6502 BCD SBC
-            let borrow: i16 = if c == 1u16 { 0i16 } else { 1i16 };
-            let bin_diff: u16 = (self.a as u16) +% (inv as u16) +% c;
-            let bin_res: u8 = (bin_diff & 0x00FFu16) as u8;
-            let overflow: bool = ((!(self.a ^ inv)) & (self.a ^ bin_res) & 0x80u8) != 0u8;
-            let mut lo: i16 = ((self.a & 0x0Fu8) as i16) -% ((val & 0x0Fu8) as i16) -% borrow;
-            let mut hi: i16 = ((self.a >> 4u8) as i16) -% ((val >> 4u8) as i16);
-            if lo < 0i16 {
-                lo = lo -% 6i16;
-                hi = hi -% 1i16;
-            }
-            if hi < 0i16 {
-                hi = hi -% 6i16;
-            }
-            self.set_flag(FLAG_C, bin_diff > 0x00FFu16);
-            self.set_flag(FLAG_V, overflow);
-            self.set_nz(bin_res);
-            self.a = ((((hi as u16) & 0x000Fu16) << 4u16) | ((lo as u16) & 0x000Fu16)) as u8;
-        }
-    }
-
-    fn do_cmp(&mut self, reg: u8, val: u8) {
-        self.set_flag(FLAG_C, reg >= val);
-        self.set_nz(reg -% val);
-    }
-
-    fn do_branch(&mut self, mmu: &mut Mmu, cond: bool) {
-        let rel: i8 = self.fetch_u8(mmu) as i8;
-        if cond {
-            let old_pc: u16 = self.pc;
-            let new_pc: u16 = old_pc +% (rel as i16 as u16);
-            self.pc = new_pc;
-            let extra: u8 = if (old_pc & 0xFF00u16) != (new_pc & 0xFF00u16) { 2u8 } else { 1u8 };
-            self.cycles_left = self.cycles_left -% (extra as i16);
-        }
+        self.p = (self.p & 0x7Du8) | NZ_TABLE[v];
     }
 
     // Cycle-exact, slice-bounded macro-fusion for short same-page backward BNE delay loops.
     #[cold]
     fn fuse_bne_short(&mut self, mmu: &mut Mmu, dst_pc: u16, rel: i8) {
-        // Never touch $C000-$C0FF I/O space (could trigger hardware soft switches).
         if dst_pc >= 0xC000u16 && dst_pc < 0xC100u16 {
             return;
         }
         let op0: u8 = mmu.read_u8(dst_pc);
-        let mut consumed: u32 = 0u32;
         if rel == -3i8 {
             if op0 == 0xCAu8 || op0 == 0x88u8 {
-                // DEX / DEY ; BNE -3 (5 cyc/iter, final exit 4 cyc)
                 let cur: u8 = if op0 == 0xCAu8 { self.x } else { self.y };
-                if cur == 0u8 {
-                    return;
-                }
+                if cur == 0u8 { return; }
                 let cost: i16 = ((cur as i16) *% 5i16) -% 1i16;
                 if cost < self.cycles_left {
                     if op0 == 0xCAu8 { self.x = 0u8; } else { self.y = 0u8; }
                     self.set_nz(0u8);
                     self.cycles_left = self.cycles_left -% cost;
                     self.pc = dst_pc +% 3u16;
-                    consumed = cost as u32;
                 } else {
                     let n: u32 = ((self.cycles_left as u32) +% 4u32) / 5u32;
                     if n >= (cur as u32) {
@@ -313,22 +229,16 @@ impl Cpu6502 {
                         self.set_nz(0u8);
                         self.cycles_left = self.cycles_left -% cost;
                         self.pc = dst_pc +% 3u16;
-                        consumed = cost as u32;
                     } else {
                         let next_v: u8 = cur -% (n as u8);
                         if op0 == 0xCAu8 { self.x = next_v; } else { self.y = next_v; }
                         self.set_nz(next_v);
-                        let pcost: i16 = (n as i16) *% 5i16;
-                        self.cycles_left = self.cycles_left -% pcost;
-                        consumed = pcost as u32;
+                        self.cycles_left = self.cycles_left -% ((n as i16) *% 5i16);
                     }
                 }
             } else if op0 == 0xE8u8 || op0 == 0xC8u8 {
-                // INX / INY ; BNE -3 (5 cyc/iter, final exit 4 cyc)
                 let cur: u8 = if op0 == 0xE8u8 { self.x } else { self.y };
-                if cur == 0u8 {
-                    return;
-                }
+                if cur == 0u8 { return; }
                 let iters: u32 = 256u32 -% (cur as u32);
                 let cost: i16 = ((iters as i16) *% 5i16) -% 1i16;
                 if cost < self.cycles_left {
@@ -336,7 +246,6 @@ impl Cpu6502 {
                     self.set_nz(0u8);
                     self.cycles_left = self.cycles_left -% cost;
                     self.pc = dst_pc +% 3u16;
-                    consumed = cost as u32;
                 } else {
                     let n: u32 = ((self.cycles_left as u32) +% 4u32) / 5u32;
                     if n >= iters {
@@ -344,25 +253,18 @@ impl Cpu6502 {
                         self.set_nz(0u8);
                         self.cycles_left = self.cycles_left -% cost;
                         self.pc = dst_pc +% 3u16;
-                        consumed = cost as u32;
                     } else {
                         let next_v: u8 = cur +% (n as u8);
                         if op0 == 0xE8u8 { self.x = next_v; } else { self.y = next_v; }
                         self.set_nz(next_v);
-                        let pcost: i16 = (n as i16) *% 5i16;
-                        self.cycles_left = self.cycles_left -% pcost;
-                        consumed = pcost as u32;
+                        self.cycles_left = self.cycles_left -% ((n as i16) *% 5i16);
                     }
                 }
             }
         } else {
-            // rel == -4
             let op1: u8 = mmu.read_u8(dst_pc +% 1u16);
             if op0 == 0xE9u8 && op1 == 0x01u8 {
-                // SBC #$01 ; BNE -4 (only when D=0, C=1, A!=0)
-                if (self.p & (FLAG_D | FLAG_C)) != FLAG_C || self.a == 0u8 {
-                    return;
-                }
+                if (self.p & (FLAG_D | FLAG_C)) != FLAG_C || self.a == 0u8 { return; }
                 let cur: u8 = self.a;
                 let cost: i16 = ((cur as i16) *% 5i16) -% 1i16;
                 if cost < self.cycles_left {
@@ -371,7 +273,6 @@ impl Cpu6502 {
                     self.set_nz(0u8);
                     self.cycles_left = self.cycles_left -% cost;
                     self.pc = dst_pc +% 4u16;
-                    consumed = cost as u32;
                 } else {
                     let n: u32 = ((self.cycles_left as u32) +% 4u32) / 5u32;
                     if n >= (cur as u32) {
@@ -380,19 +281,12 @@ impl Cpu6502 {
                         self.set_nz(0u8);
                         self.cycles_left = self.cycles_left -% cost;
                         self.pc = dst_pc +% 4u16;
-                        consumed = cost as u32;
                     } else {
                         let next_a: u8 = cur -% (n as u8);
                         self.a = next_a;
-                        if next_a == 0x7Fu8 {
-                            self.p = self.p | FLAG_V;
-                        } else {
-                            self.p = self.p & !FLAG_V;
-                        }
+                        if next_a == 0x7Fu8 { self.p = self.p | FLAG_V; } else { self.p = self.p & !FLAG_V; }
                         self.set_nz(next_a);
-                        let pcost: i16 = (n as i16) *% 5i16;
-                        self.cycles_left = self.cycles_left -% pcost;
-                        consumed = pcost as u32;
+                        self.cycles_left = self.cycles_left -% ((n as i16) *% 5i16);
                     }
                 }
             } else {
@@ -400,16 +294,13 @@ impl Cpu6502 {
                 let is_ndey: bool = (op0 == 0xEAu8 && op1 == 0x88u8) || (op0 == 0x88u8 && op1 == 0xEAu8);
                 if is_ndex || is_ndey {
                     let cur: u8 = if is_ndex { self.x } else { self.y };
-                    if cur == 0u8 {
-                        return;
-                    }
+                    if cur == 0u8 { return; }
                     let cost: i16 = ((cur as i16) *% 7i16) -% 1i16;
                     if cost < self.cycles_left {
                         if is_ndex { self.x = 0u8; } else { self.y = 0u8; }
                         self.set_nz(0u8);
                         self.cycles_left = self.cycles_left -% cost;
                         self.pc = dst_pc +% 4u16;
-                        consumed = cost as u32;
                     } else {
                         let n: u32 = ((self.cycles_left as u32) +% 6u32) / 7u32;
                         if n >= (cur as u32) {
@@ -417,46 +308,19 @@ impl Cpu6502 {
                             self.set_nz(0u8);
                             self.cycles_left = self.cycles_left -% cost;
                             self.pc = dst_pc +% 4u16;
-                            consumed = cost as u32;
                         } else {
                             let next_v: u8 = cur -% (n as u8);
                             if is_ndex { self.x = next_v; } else { self.y = next_v; }
                             self.set_nz(next_v);
-                            let pcost: i16 = (n as i16) *% 7i16;
-                            self.cycles_left = self.cycles_left -% pcost;
-                            consumed = pcost as u32;
+                            self.cycles_left = self.cycles_left -% ((n as i16) *% 7i16);
                         }
                     }
                 }
             }
         }
-        if consumed != 0u32 && unlikely(mmu.is_disk_motor_on()) {
-            mmu.add_disk_cycles(consumed);
-        }
     }
 
-    fn do_bne(&mut self, mmu: &mut Mmu) {
-        let rel: i8 = self.fetch_u8(mmu) as i8;
-        if (self.p & FLAG_Z) == 0u8 {
-            let old_pc: u16 = self.pc;
-            let new_pc: u16 = old_pc +% (rel as i16 as u16);
-            self.pc = new_pc;
-            let page_cross: bool = (old_pc & 0xFF00u16) != (new_pc & 0xFF00u16);
-            let extra: u8 = if page_cross { 2u8 } else { 1u8 };
-            self.cycles_left = self.cycles_left -% (extra as i16);
-            if unlikely((rel == -3i8 || rel == -4i8) && !page_cross && self.cycles_left > 0i16) {
-                self.fuse_bne_short(mmu, new_pc, rel);
-            }
-        }
-    }
-
-    pub fn step(&mut self, mmu: &mut Mmu) {
-        let _used: u16 = self.run_slice(mmu, 1i16);
-    }
-
-    // Cycle-exact slice-bounded acceleration for standard Apple II Monitor ROM WAIT ($FCA8..$FCB3):
-    //   $FCA8: SEC; PHA; (SBC #$01; BNE -4); PLA; SBC #$01; BNE -10; RTS
-    // Advances exact 6502 cycles (and disk_cycle when motor is on) without altering timing or flags.
+    // Cycle-exact slice-bounded acceleration for standard Apple II Monitor ROM WAIT ($FCA8..$FCB3).
     #[cold]
     fn try_fast_rom_wait(&mut self, mmu: &mut Mmu) -> bool {
         if mmu.is_flat_mode() || mmu.is_lc_read_ram() || !mmu.has_standard_wait_rom() {
@@ -465,24 +329,16 @@ impl Cpu6502 {
         if (self.p & FLAG_D) != 0u8 {
             return false;
         }
-        let mut consumed: u32 = 0u32;
         if self.pc == 0xFCA8u16 {
             self.p = self.p | FLAG_C;
             self.pc = 0xFCA9u16;
             self.cycles_left = self.cycles_left -% 2i16;
-            consumed = consumed +% 2u32;
             if self.cycles_left <= 0i16 {
-                if unlikely(mmu.is_disk_motor_on()) {
-                    mmu.add_disk_cycles(consumed);
-                }
                 return true;
             }
         }
         if (self.p & FLAG_C) == 0u8 {
             if self.a != 0xFFu8 {
-                if consumed != 0u32 && unlikely(mmu.is_disk_motor_on()) {
-                    mmu.add_disk_cycles(consumed);
-                }
                 return false;
             }
             mmu.write_stack(self.sp, 0xFFu8);
@@ -490,11 +346,7 @@ impl Cpu6502 {
             self.p = (self.p & !FLAG_V) | FLAG_C;
             self.set_nz(0xFEu8);
             self.cycles_left = self.cycles_left -% 1281i16;
-            consumed = consumed +% 1281u32;
             if self.cycles_left <= 0i16 {
-                if unlikely(mmu.is_disk_motor_on()) {
-                    mmu.add_disk_cycles(consumed);
-                }
                 return true;
             }
         } else if self.a == 0u8 {
@@ -503,11 +355,7 @@ impl Cpu6502 {
             self.p = self.p & !(FLAG_C | FLAG_V);
             self.set_nz(0xFFu8);
             self.cycles_left = self.cycles_left -% 1286i16;
-            consumed = consumed +% 1286u32;
             if self.cycles_left <= 0i16 {
-                if unlikely(mmu.is_disk_motor_on()) {
-                    mmu.add_disk_cycles(consumed);
-                }
                 return true;
             }
             mmu.write_stack(self.sp, 0xFFu8);
@@ -515,11 +363,7 @@ impl Cpu6502 {
             self.p = (self.p & !FLAG_V) | FLAG_C;
             self.set_nz(0xFEu8);
             self.cycles_left = self.cycles_left -% 1281i16;
-            consumed = consumed +% 1281u32;
             if self.cycles_left <= 0i16 {
-                if unlikely(mmu.is_disk_motor_on()) {
-                    mmu.add_disk_cycles(consumed);
-                }
                 return true;
             }
         }
@@ -532,300 +376,331 @@ impl Cpu6502 {
                 self.set_nz(0u8);
                 self.pc = 0xFCB3u16;
                 self.cycles_left = self.cycles_left -% 15i16;
-                consumed = consumed +% 15u32;
                 break;
             }
             let cost: i16 = ((k as i16) *% 5i16) +% 11i16;
             let next_a: u8 = k -% 1u8;
             self.a = next_a;
             self.cycles_left = self.cycles_left -% cost;
-            consumed = consumed +% (cost as u32);
             if self.cycles_left <= 0i16 {
                 mmu.write_stack(self.sp, k);
-                if next_a == 0x7Fu8 {
-                    self.p = self.p | FLAG_V;
-                } else {
-                    self.p = self.p & !FLAG_V;
-                }
+                if next_a == 0x7Fu8 { self.p = self.p | FLAG_V; } else { self.p = self.p & !FLAG_V; }
                 self.set_nz(next_a);
                 break;
             }
         }
-        if unlikely(mmu.is_disk_motor_on()) {
-            mmu.add_disk_cycles(consumed);
-        }
         true
+    }
+
+    pub fn step(&mut self, mmu: &mut Mmu) {
+        let _used: u16 = self.run_slice(mmu, 1i16);
     }
 
     #[hot]
     pub fn run_slice(&mut self, mmu: &mut Mmu, budget: i16) -> u16 {
-        self.cycles_left = budget;
-        while self.cycles_left > 0i16 {
-            if unlikely((self.pc & 0xFFFEu16) == 0xFCA8u16) {
-                if self.try_fast_rom_wait(mmu) {
-                    continue;
+        if unlikely(mmu::PAGE_TABLES_DIRTY) {
+            mmu.sync_page_tables();
+        }
+        let mut pc_slab: i32 = mmu::resolve_pc_slab(self.pc);
+        let mut cyc: i16 = budget;
+        let mut a: u8 = self.a;
+        let mut x: u8 = self.x;
+        let mut y: u8 = self.y;
+        let mut sp: u8 = self.sp;
+        let mut p: u8 = self.p;
+        mmu::DISK_LAST_CYC = budget;
+
+        while cyc > 0i16 {
+            if unlikely(mmu::PC_SLAB_INVALID || ((pc_slab as u8) -% mmu::SLAB_ALIGN_LO) >= 0xFDu8) {
+                let vpc: u16 = (pc_slab -% mmu::PC_DELTA) as u16;
+                if unlikely((vpc & 0xFFFEu16) == 0xFCA8u16) {
+                    self.pc = vpc; self.cycles_left = cyc; self.a = a; self.x = x; self.y = y; self.sp = sp; self.p = p;
+                    let handled: bool = self.try_fast_rom_wait(mmu);
+                    let npc: u16 = self.pc; cyc = self.cycles_left; a = self.a; x = self.x; y = self.y; sp = self.sp; p = self.p;
+                    pc_slab = mmu::resolve_pc_slab(npc);
+                    if handled {
+                        continue;
+                    }
+                }
+                if unlikely(mmu::PAGE_TABLES_DIRTY) {
+                    mmu.sync_page_tables();
+                }
+                if mmu::PC_SLAB_INVALID {
+                    pc_slab = mmu::resolve_pc_slab(vpc);
+                }
+                if pc_slab < 0i32 || ((pc_slab as u8) -% mmu::SLAB_ALIGN_LO) >= 0xFDu8 {
+                    pc_slab = mmu.stage_pc_bytes(vpc, cyc);
                 }
             }
-            let op: u8 = mmu.read_u8(self.pc);
-            self.pc = self.pc +% 1u16;
-            let base_cyc: u8 = BASE_CYCLES[op];
-            self.cycles_left = self.cycles_left -% (base_cyc as i16);
-            if unlikely(mmu.is_disk_motor_on()) {
-            mmu.add_disk_cycles(base_cyc as u32);
+
+            let ps: u32 = pc_slab as u32;
+            let op: u8 = mmu::APPLE_SLAB[ps];
+
+            match op {
+                // --- Load / Store ---
+                0xA9u8 => { let v: u8 = mmu::APPLE_SLAB[ps +% 1u32]; a = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 2i16; }
+                0xA5u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let v: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)]; a = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 3i16; }
+                0xB5u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; let v: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)]; a = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 4i16; }
+                0xADu8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let v: u8 = mmu.fast_read_hl(hi, lo, cyc); a = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0xBDu8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + x; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } let v: u8 = mmu.fast_read_hl(hi, lo, cyc); a = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0xB9u8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } let v: u8 = mmu.fast_read_hl(hi, lo, cyc); a = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0xA1u8 => { let zp: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; let lo: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (zp as u32)]; let hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% ((zp +% 1u8) as u32)]; let v: u8 = mmu.fast_read_hl(hi, lo, cyc); a = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 6i16; }
+                0xB1u8 => { let zp: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let mut hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% ((zp +% 1u8) as u32)]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (zp as u32)] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } let v: u8 = mmu.fast_read_hl(hi, lo, cyc); a = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 5i16; }
+
+                0xA2u8 => { let v: u8 = mmu::APPLE_SLAB[ps +% 1u32]; x = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 2i16; }
+                0xA6u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let v: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)]; x = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 3i16; }
+                0xB6u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% y; let v: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)]; x = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 4i16; }
+                0xAEu8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let v: u8 = mmu.fast_read_hl(hi, lo, cyc); x = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0xBEu8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } let v: u8 = mmu.fast_read_hl(hi, lo, cyc); x = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+
+                0xA0u8 => { let v: u8 = mmu::APPLE_SLAB[ps +% 1u32]; y = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 2i16; }
+                0xA4u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let v: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)]; y = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 3i16; }
+                0xB4u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; let v: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)]; y = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 4i16; }
+                0xACu8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let v: u8 = mmu.fast_read_hl(hi, lo, cyc); y = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0xBCu8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + x; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } let v: u8 = mmu.fast_read_hl(hi, lo, cyc); y = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+
+                0x85u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = a; pc_slab = pc_slab +% 2i32; cyc = cyc -% 3i16; }
+                0x95u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = a; pc_slab = pc_slab +% 2i32; cyc = cyc -% 4i16; }
+                0x8Du8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; mmu.fast_write_hl(hi, lo, a, cyc); pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0x9Du8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + x; if unlikely(cr == 1u1) { hi = hi +% 1u8; } mmu.fast_write_hl(hi, lo, a, cyc); pc_slab = pc_slab +% 3i32; cyc = cyc -% 5i16; }
+                0x99u8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; } mmu.fast_write_hl(hi, lo, a, cyc); pc_slab = pc_slab +% 3i32; cyc = cyc -% 5i16; }
+                0x81u8 => { let zp: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; let lo: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (zp as u32)]; let hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% ((zp +% 1u8) as u32)]; mmu.fast_write_hl(hi, lo, a, cyc); pc_slab = pc_slab +% 2i32; cyc = cyc -% 6i16; }
+                0x91u8 => { let zp: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let mut hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% ((zp +% 1u8) as u32)]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (zp as u32)] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; } mmu.fast_write_hl(hi, lo, a, cyc); pc_slab = pc_slab +% 2i32; cyc = cyc -% 6i16; }
+
+                0x86u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = x; pc_slab = pc_slab +% 2i32; cyc = cyc -% 3i16; }
+                0x96u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% y; mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = x; pc_slab = pc_slab +% 2i32; cyc = cyc -% 4i16; }
+                0x8Eu8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; mmu.fast_write_hl(hi, lo, x, cyc); pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+
+                0x84u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = y; pc_slab = pc_slab +% 2i32; cyc = cyc -% 3i16; }
+                0x94u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = y; pc_slab = pc_slab +% 2i32; cyc = cyc -% 4i16; }
+                0x8Cu8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; mmu.fast_write_hl(hi, lo, y, cyc); pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+
+                // --- Register Transfers ---
+                0xAAu8 => { x = a; p = (p & 0x7Du8) | NZ_TABLE[x]; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0xA8u8 => { y = a; p = (p & 0x7Du8) | NZ_TABLE[y]; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0x8Au8 => { a = x; p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0x98u8 => { a = y; p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0xBAu8 => { x = sp; p = (p & 0x7Du8) | NZ_TABLE[x]; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0x9Au8 => { sp = x; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+
+                // --- Stack ---
+                0x48u8 => { mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% 0x100u32 +% (sp as u32)] = a; sp = sp -% 1u8; pc_slab = pc_slab +% 1i32; cyc = cyc -% 3i16; }
+                0x08u8 => { mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% 0x100u32 +% (sp as u32)] = p | FLAG_B | FLAG_U; sp = sp -% 1u8; pc_slab = pc_slab +% 1i32; cyc = cyc -% 3i16; }
+                0x68u8 => { sp = sp +% 1u8; a = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% 0x100u32 +% (sp as u32)]; p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 1i32; cyc = cyc -% 4i16; }
+                0x28u8 => { sp = sp +% 1u8; p = (mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% 0x100u32 +% (sp as u32)] & !FLAG_B) | FLAG_U; pc_slab = pc_slab +% 1i32; cyc = cyc -% 4i16; }
+
+                // --- Logical (AND, EOR, ORA, BIT) ---
+                0x29u8 => { a = a & mmu::APPLE_SLAB[ps +% 1u32]; p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 2i16; }
+                0x25u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; a = a & mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)]; p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 3i16; }
+                0x35u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; a = a & mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)]; p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 4i16; }
+                0x2Du8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; a = a & mmu.fast_read_hl(hi, lo, cyc); p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0x3Du8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + x; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } a = a & mmu.fast_read_hl(hi, lo, cyc); p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0x39u8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } a = a & mmu.fast_read_hl(hi, lo, cyc); p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0x21u8 => { let zp: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; let lo: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (zp as u32)]; let hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% ((zp +% 1u8) as u32)]; a = a & mmu.fast_read_hl(hi, lo, cyc); p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 6i16; }
+                0x31u8 => { let zp: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let mut hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% ((zp +% 1u8) as u32)]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (zp as u32)] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } a = a & mmu.fast_read_hl(hi, lo, cyc); p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 5i16; }
+
+                0x49u8 => { a = a ^ mmu::APPLE_SLAB[ps +% 1u32]; p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 2i16; }
+                0x45u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; a = a ^ mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)]; p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 3i16; }
+                0x55u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; a = a ^ mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)]; p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 4i16; }
+                0x4Du8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; a = a ^ mmu.fast_read_hl(hi, lo, cyc); p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0x5Du8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + x; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } a = a ^ mmu.fast_read_hl(hi, lo, cyc); p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0x59u8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } a = a ^ mmu.fast_read_hl(hi, lo, cyc); p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0x41u8 => { let zp: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; let lo: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (zp as u32)]; let hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% ((zp +% 1u8) as u32)]; a = a ^ mmu.fast_read_hl(hi, lo, cyc); p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 6i16; }
+                0x51u8 => { let zp: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let mut hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% ((zp +% 1u8) as u32)]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (zp as u32)] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } a = a ^ mmu.fast_read_hl(hi, lo, cyc); p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 5i16; }
+
+                0x09u8 => { a = a | mmu::APPLE_SLAB[ps +% 1u32]; p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 2i16; }
+                0x05u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; a = a | mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)]; p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 3i16; }
+                0x15u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; a = a | mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)]; p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 4i16; }
+                0x0Du8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; a = a | mmu.fast_read_hl(hi, lo, cyc); p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0x1Du8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + x; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } a = a | mmu.fast_read_hl(hi, lo, cyc); p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0x19u8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } a = a | mmu.fast_read_hl(hi, lo, cyc); p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0x01u8 => { let zp: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; let lo: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (zp as u32)]; let hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% ((zp +% 1u8) as u32)]; a = a | mmu.fast_read_hl(hi, lo, cyc); p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 6i16; }
+                0x11u8 => { let zp: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let mut hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% ((zp +% 1u8) as u32)]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (zp as u32)] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } a = a | mmu.fast_read_hl(hi, lo, cyc); p = (p & 0x7Du8) | NZ_TABLE[a]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 5i16; }
+
+                0x24u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let v: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)]; p = (p & 0x3Du8) | (v & 0xC0u8) | (if (a & v) == 0u8 { FLAG_Z } else { 0u8 }); pc_slab = pc_slab +% 2i32; cyc = cyc -% 3i16; }
+                0x2Cu8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let v: u8 = mmu.fast_read_hl(hi, lo, cyc); p = (p & 0x3Du8) | (v & 0xC0u8) | (if (a & v) == 0u8 { FLAG_Z } else { 0u8 }); pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+
+                // --- Arithmetic (ADC, SBC, CMP, CPX, CPY) ---
+                0x69u8 => { let v: u8 = mmu::APPLE_SLAB[ps +% 1u32]; {a, p} = adc_packed(a, v, p); pc_slab = pc_slab +% 2i32; cyc = cyc -% 2i16; }
+                0x65u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; {a, p} = adc_packed(a, mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)], p); pc_slab = pc_slab +% 2i32; cyc = cyc -% 3i16; }
+                0x75u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; {a, p} = adc_packed(a, mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)], p); pc_slab = pc_slab +% 2i32; cyc = cyc -% 4i16; }
+                0x6Du8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; {a, p} = adc_packed(a, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0x7Du8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + x; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } {a, p} = adc_packed(a, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0x79u8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } {a, p} = adc_packed(a, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0x61u8 => { let zp: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; let lo: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (zp as u32)]; let hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% ((zp +% 1u8) as u32)]; {a, p} = adc_packed(a, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 2i32; cyc = cyc -% 6i16; }
+                0x71u8 => { let zp: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let mut hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% ((zp +% 1u8) as u32)]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (zp as u32)] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } {a, p} = adc_packed(a, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 2i32; cyc = cyc -% 5i16; }
+
+                0xE9u8 => { let v: u8 = mmu::APPLE_SLAB[ps +% 1u32]; {a, p} = sbc_packed(a, v, p); pc_slab = pc_slab +% 2i32; cyc = cyc -% 2i16; }
+                0xE5u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; {a, p} = sbc_packed(a, mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)], p); pc_slab = pc_slab +% 2i32; cyc = cyc -% 3i16; }
+                0xF5u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; {a, p} = sbc_packed(a, mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)], p); pc_slab = pc_slab +% 2i32; cyc = cyc -% 4i16; }
+                0xEDu8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; {a, p} = sbc_packed(a, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0xFDu8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + x; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } {a, p} = sbc_packed(a, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0xF9u8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } {a, p} = sbc_packed(a, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0xE1u8 => { let zp: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; let lo: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (zp as u32)]; let hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% ((zp +% 1u8) as u32)]; {a, p} = sbc_packed(a, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 2i32; cyc = cyc -% 6i16; }
+                0xF1u8 => { let zp: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let mut hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% ((zp +% 1u8) as u32)]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (zp as u32)] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } {a, p} = sbc_packed(a, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 2i32; cyc = cyc -% 5i16; }
+
+                0xC9u8 => { let v: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let {bw: u1, d: u8} = a - v; p = (p & 0x7Cu8) | NZ_TABLE[d] | ((!bw) as u8); pc_slab = pc_slab +% 2i32; cyc = cyc -% 2i16; }
+                0xC5u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let v: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)]; let {bw: u1, d: u8} = a - v; p = (p & 0x7Cu8) | NZ_TABLE[d] | ((!bw) as u8); pc_slab = pc_slab +% 2i32; cyc = cyc -% 3i16; }
+                0xD5u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; p = cmp_p(a, mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)], p); pc_slab = pc_slab +% 2i32; cyc = cyc -% 4i16; }
+                0xCDu8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; p = cmp_p(a, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0xDDu8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + x; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } p = cmp_p(a, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0xD9u8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } p = cmp_p(a, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+                0xC1u8 => { let zp: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; let lo: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (zp as u32)]; let hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% ((zp +% 1u8) as u32)]; p = cmp_p(a, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 2i32; cyc = cyc -% 6i16; }
+                0xD1u8 => { let zp: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let mut hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% ((zp +% 1u8) as u32)]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (zp as u32)] + y; if unlikely(cr == 1u1) { hi = hi +% 1u8; cyc = cyc -% 1i16; } p = cmp_p(a, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 2i32; cyc = cyc -% 5i16; }
+
+                0xE0u8 => { let v: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let {bw: u1, d: u8} = x - v; p = (p & 0x7Cu8) | NZ_TABLE[d] | ((!bw) as u8); pc_slab = pc_slab +% 2i32; cyc = cyc -% 2i16; }
+                0xE4u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; p = cmp_p(x, mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)], p); pc_slab = pc_slab +% 2i32; cyc = cyc -% 3i16; }
+                0xECu8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; p = cmp_p(x, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+
+                0xC0u8 => { let v: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let {bw: u1, d: u8} = y - v; p = (p & 0x7Cu8) | NZ_TABLE[d] | ((!bw) as u8); pc_slab = pc_slab +% 2i32; cyc = cyc -% 2i16; }
+                0xC4u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; p = cmp_p(y, mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)], p); pc_slab = pc_slab +% 2i32; cyc = cyc -% 3i16; }
+                0xCCu8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; p = cmp_p(y, mmu.fast_read_hl(hi, lo, cyc), p); pc_slab = pc_slab +% 3i32; cyc = cyc -% 4i16; }
+
+                // --- Inc / Dec ---
+                0xE6u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let v: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)] +% 1u8; mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 5i16; }
+                0xF6u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; let v: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)] +% 1u8; mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 6i16; }
+                0xEEu8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let v: u8 = mmu.fast_read_hl(hi, lo, cyc) +% 1u8; mmu.fast_write_hl(hi, lo, v, cyc); p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 6i16; }
+                0xFEu8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + x; if unlikely(cr == 1u1) { hi = hi +% 1u8; } let v: u8 = mmu.fast_read_hl(hi, lo, cyc) +% 1u8; mmu.fast_write_hl(hi, lo, v, cyc); p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 7i16; }
+
+                0xC6u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let v: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)] -% 1u8; mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 5i16; }
+                0xD6u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; let v: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)] -% 1u8; mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = v; p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 2i32; cyc = cyc -% 6i16; }
+                0xCEu8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let v: u8 = mmu.fast_read_hl(hi, lo, cyc) -% 1u8; mmu.fast_write_hl(hi, lo, v, cyc); p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 6i16; }
+                0xDEu8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + x; if unlikely(cr == 1u1) { hi = hi +% 1u8; } let v: u8 = mmu.fast_read_hl(hi, lo, cyc) -% 1u8; mmu.fast_write_hl(hi, lo, v, cyc); p = (p & 0x7Du8) | NZ_TABLE[v]; pc_slab = pc_slab +% 3i32; cyc = cyc -% 7i16; }
+
+                0xE8u8 => { x = x +% 1u8; p = (p & 0x7Du8) | NZ_TABLE[x]; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0xC8u8 => { y = y +% 1u8; p = (p & 0x7Du8) | NZ_TABLE[y]; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0xCAu8 => { x = x -% 1u8; p = (p & 0x7Du8) | NZ_TABLE[x]; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0x88u8 => { y = y -% 1u8; p = (p & 0x7Du8) | NZ_TABLE[y]; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+
+                // --- Shifts / Rotates ---
+                0x0Au8 => { let mut c: u1 = 0u1; {c, a} <<= 1u8; p = (p & 0x7Cu8) | NZ_TABLE[a] | (c as u8); pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0x06u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let mut r: u8 = 0u8; {r, p} = asl_packed(mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)], p); mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = r; pc_slab = pc_slab +% 2i32; cyc = cyc -% 5i16; }
+                0x16u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; let mut r: u8 = 0u8; {r, p} = asl_packed(mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)], p); mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = r; pc_slab = pc_slab +% 2i32; cyc = cyc -% 6i16; }
+                0x0Eu8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let mut r: u8 = 0u8; {r, p} = asl_packed(mmu.fast_read_hl(hi, lo, cyc), p); mmu.fast_write_hl(hi, lo, r, cyc); pc_slab = pc_slab +% 3i32; cyc = cyc -% 6i16; }
+                0x1Eu8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + x; if unlikely(cr == 1u1) { hi = hi +% 1u8; } let mut r: u8 = 0u8; {r, p} = asl_packed(mmu.fast_read_hl(hi, lo, cyc), p); mmu.fast_write_hl(hi, lo, r, cyc); pc_slab = pc_slab +% 3i32; cyc = cyc -% 7i16; }
+
+                0x4Au8 => { let mut c: u1 = 0u1; {a, c} >>= 1u8; p = (p & 0x7Cu8) | NZ_TABLE[a] | (c as u8); pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0x46u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let mut r: u8 = 0u8; {r, p} = lsr_packed(mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)], p); mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = r; pc_slab = pc_slab +% 2i32; cyc = cyc -% 5i16; }
+                0x56u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; let mut r: u8 = 0u8; {r, p} = lsr_packed(mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)], p); mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = r; pc_slab = pc_slab +% 2i32; cyc = cyc -% 6i16; }
+                0x4Eu8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let mut r: u8 = 0u8; {r, p} = lsr_packed(mmu.fast_read_hl(hi, lo, cyc), p); mmu.fast_write_hl(hi, lo, r, cyc); pc_slab = pc_slab +% 3i32; cyc = cyc -% 6i16; }
+                0x5Eu8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + x; if unlikely(cr == 1u1) { hi = hi +% 1u8; } let mut r: u8 = 0u8; {r, p} = lsr_packed(mmu.fast_read_hl(hi, lo, cyc), p); mmu.fast_write_hl(hi, lo, r, cyc); pc_slab = pc_slab +% 3i32; cyc = cyc -% 7i16; }
+
+                0x2Au8 => { let mut c: u1 = p as u1; {c, a} <|<= 1u8; p = (p & 0x7Cu8) | NZ_TABLE[a] | (c as u8); pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0x26u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let mut r: u8 = 0u8; {r, p} = rol_packed(mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)], p); mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = r; pc_slab = pc_slab +% 2i32; cyc = cyc -% 5i16; }
+                0x36u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; let mut r: u8 = 0u8; {r, p} = rol_packed(mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)], p); mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = r; pc_slab = pc_slab +% 2i32; cyc = cyc -% 6i16; }
+                0x2Eu8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let mut r: u8 = 0u8; {r, p} = rol_packed(mmu.fast_read_hl(hi, lo, cyc), p); mmu.fast_write_hl(hi, lo, r, cyc); pc_slab = pc_slab +% 3i32; cyc = cyc -% 6i16; }
+                0x3Eu8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + x; if unlikely(cr == 1u1) { hi = hi +% 1u8; } let mut r: u8 = 0u8; {r, p} = rol_packed(mmu.fast_read_hl(hi, lo, cyc), p); mmu.fast_write_hl(hi, lo, r, cyc); pc_slab = pc_slab +% 3i32; cyc = cyc -% 7i16; }
+
+                0x6Au8 => { let mut c: u1 = p as u1; {c, a} >|>= 1u8; p = (p & 0x7Cu8) | NZ_TABLE[a] | (c as u8); pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0x66u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let mut r: u8 = 0u8; {r, p} = ror_packed(mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)], p); mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = r; pc_slab = pc_slab +% 2i32; cyc = cyc -% 5i16; }
+                0x76u8 => { let z: u8 = mmu::APPLE_SLAB[ps +% 1u32] +% x; let mut r: u8 = 0u8; {r, p} = ror_packed(mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% (z as u32)], p); mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% (z as u32)] = r; pc_slab = pc_slab +% 2i32; cyc = cyc -% 6i16; }
+                0x6Eu8 => { let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32]; let hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let mut r: u8 = 0u8; {r, p} = ror_packed(mmu.fast_read_hl(hi, lo, cyc), p); mmu.fast_write_hl(hi, lo, r, cyc); pc_slab = pc_slab +% 3i32; cyc = cyc -% 6i16; }
+                0x7Eu8 => { let mut hi: u8 = mmu::APPLE_SLAB[ps +% 2u32]; let {cr: u1, lo: u8} = mmu::APPLE_SLAB[ps +% 1u32] + x; if unlikely(cr == 1u1) { hi = hi +% 1u8; } let mut r: u8 = 0u8; {r, p} = ror_packed(mmu.fast_read_hl(hi, lo, cyc), p); mmu.fast_write_hl(hi, lo, r, cyc); pc_slab = pc_slab +% 3i32; cyc = cyc -% 7i16; }
+
+                // --- Jumps / Calls ---
+                0x4Cu8 => { let dst: u16 = {mmu::APPLE_SLAB[ps +% 2u32], mmu::APPLE_SLAB[ps +% 1u32]}; pc_slab = mmu::resolve_pc_slab(dst); cyc = cyc -% 3i16; }
+                0x6Cu8 => {
+                    let plo: u8 = mmu::APPLE_SLAB[ps +% 1u32];
+                    let phi: u8 = mmu::APPLE_SLAB[ps +% 2u32];
+                    let lo: u8 = mmu.fast_read_hl(phi, plo, cyc);
+                    let hi: u8 = mmu.fast_read_hl(phi, plo +% 1u8, cyc);
+                    pc_slab = mmu::resolve_pc_slab({hi, lo});
+                    cyc = cyc -% 5i16;
+                }
+                0x20u8 => {
+                    let lo: u8 = mmu::APPLE_SLAB[ps +% 1u32];
+                    let ret: u16 = ((pc_slab -% mmu::PC_DELTA) as u16) +% 2u16;
+                    let {ret_hi: u8, ret_lo: u8} = ret;
+                    mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% 0x100u32 +% (sp as u32)] = ret_hi; sp = sp -% 1u8;
+                    mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% 0x100u32 +% (sp as u32)] = ret_lo; sp = sp -% 1u8;
+                    let hi: u8 = if unlikely(mmu::PC_SLAB_INVALID) { mmu.fast_read_hl(ret_hi, ret_lo, cyc) } else { mmu::APPLE_SLAB[ps +% 2u32] };
+                    pc_slab = mmu::resolve_pc_slab({hi, lo});
+                    cyc = cyc -% 6i16;
+                }
+                0x60u8 => {
+                    sp = sp +% 1u8; let lo: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% 0x100u32 +% (sp as u32)];
+                    sp = sp +% 1u8; let hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% 0x100u32 +% (sp as u32)];
+                    pc_slab = mmu::resolve_pc_slab({hi, lo} +% 1u16);
+                    cyc = cyc -% 6i16;
+                }
+                0x40u8 => {
+                    sp = sp +% 1u8; p = (mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% 0x100u32 +% (sp as u32)] & !FLAG_B) | FLAG_U;
+                    sp = sp +% 1u8; let lo: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% 0x100u32 +% (sp as u32)];
+                    sp = sp +% 1u8; let hi: u8 = mmu::APPLE_SLAB[mmu::ZP_RD_OFF +% 0x100u32 +% (sp as u32)];
+                    pc_slab = mmu::resolve_pc_slab({hi, lo});
+                    cyc = cyc -% 6i16;
+                }
+
+                // --- Branches (SLAB_ALIGN_OFF-aware same-page pc_slab arithmetic) ---
+                0x90u8 => { let nxt: i32 = pc_slab +% 2i32; if (p & FLAG_C) == 0u8 { let rel: i8 = mmu::APPLE_SLAB[ps +% 1u32] as i8; let dst: i32 = nxt +% (rel as i32); let al: i32 = mmu::SLAB_ALIGN_OFF as i32; if unlikely((((nxt -% al) ^ (dst -% al)) & 0x0000FF00i32) != 0i32) { pc_slab = mmu::resolve_pc_slab((dst -% mmu::PC_DELTA) as u16); cyc = cyc -% 4i16; } else { pc_slab = dst; cyc = cyc -% 3i16; } } else { pc_slab = nxt; cyc = cyc -% 2i16; } }
+                0xB0u8 => { let nxt: i32 = pc_slab +% 2i32; if (p & FLAG_C) != 0u8 { let rel: i8 = mmu::APPLE_SLAB[ps +% 1u32] as i8; let dst: i32 = nxt +% (rel as i32); let al: i32 = mmu::SLAB_ALIGN_OFF as i32; if unlikely((((nxt -% al) ^ (dst -% al)) & 0x0000FF00i32) != 0i32) { pc_slab = mmu::resolve_pc_slab((dst -% mmu::PC_DELTA) as u16); cyc = cyc -% 4i16; } else { pc_slab = dst; cyc = cyc -% 3i16; } } else { pc_slab = nxt; cyc = cyc -% 2i16; } }
+                0xF0u8 => { let nxt: i32 = pc_slab +% 2i32; if (p & FLAG_Z) != 0u8 { let rel: i8 = mmu::APPLE_SLAB[ps +% 1u32] as i8; let dst: i32 = nxt +% (rel as i32); let al: i32 = mmu::SLAB_ALIGN_OFF as i32; if unlikely((((nxt -% al) ^ (dst -% al)) & 0x0000FF00i32) != 0i32) { pc_slab = mmu::resolve_pc_slab((dst -% mmu::PC_DELTA) as u16); cyc = cyc -% 4i16; } else { pc_slab = dst; cyc = cyc -% 3i16; } } else { pc_slab = nxt; cyc = cyc -% 2i16; } }
+                0x30u8 => { let nxt: i32 = pc_slab +% 2i32; if (p & FLAG_N) != 0u8 { let rel: i8 = mmu::APPLE_SLAB[ps +% 1u32] as i8; let dst: i32 = nxt +% (rel as i32); let al: i32 = mmu::SLAB_ALIGN_OFF as i32; if unlikely((((nxt -% al) ^ (dst -% al)) & 0x0000FF00i32) != 0i32) { pc_slab = mmu::resolve_pc_slab((dst -% mmu::PC_DELTA) as u16); cyc = cyc -% 4i16; } else { pc_slab = dst; cyc = cyc -% 3i16; } } else { pc_slab = nxt; cyc = cyc -% 2i16; } }
+                0xD0u8 => {
+                    let nxt: i32 = pc_slab +% 2i32;
+                    if (p & FLAG_Z) == 0u8 {
+                        let rel: i8 = mmu::APPLE_SLAB[ps +% 1u32] as i8;
+                        let dst: i32 = nxt +% (rel as i32);
+                        let al: i32 = mmu::SLAB_ALIGN_OFF as i32;
+                        if unlikely((((nxt -% al) ^ (dst -% al)) & 0x0000FF00i32) != 0i32) {
+                            pc_slab = mmu::resolve_pc_slab((dst -% mmu::PC_DELTA) as u16);
+                            cyc = cyc -% 4i16;
+                        } else {
+                            pc_slab = dst;
+                            cyc = cyc -% 3i16;
+                            if unlikely((rel == -3i8 || rel == -4i8) && cyc > 0i16) {
+                                let dst_pc: u16 = (dst -% mmu::PC_DELTA) as u16;
+                                self.pc = dst_pc; self.cycles_left = cyc; self.a = a; self.x = x; self.y = y; self.sp = sp; self.p = p;
+                                self.fuse_bne_short(mmu, dst_pc, rel);
+                                let npc: u16 = self.pc; cyc = self.cycles_left; a = self.a; x = self.x; y = self.y; sp = self.sp; p = self.p;
+                                pc_slab = mmu::resolve_pc_slab(npc);
+                            }
+                        }
+                    } else {
+                        pc_slab = nxt;
+                        cyc = cyc -% 2i16;
+                    }
+                }
+                0x10u8 => { let nxt: i32 = pc_slab +% 2i32; if (p & FLAG_N) == 0u8 { let rel: i8 = mmu::APPLE_SLAB[ps +% 1u32] as i8; let dst: i32 = nxt +% (rel as i32); let al: i32 = mmu::SLAB_ALIGN_OFF as i32; if unlikely((((nxt -% al) ^ (dst -% al)) & 0x0000FF00i32) != 0i32) { pc_slab = mmu::resolve_pc_slab((dst -% mmu::PC_DELTA) as u16); cyc = cyc -% 4i16; } else { pc_slab = dst; cyc = cyc -% 3i16; } } else { pc_slab = nxt; cyc = cyc -% 2i16; } }
+                0x50u8 => { let nxt: i32 = pc_slab +% 2i32; if (p & FLAG_V) == 0u8 { let rel: i8 = mmu::APPLE_SLAB[ps +% 1u32] as i8; let dst: i32 = nxt +% (rel as i32); let al: i32 = mmu::SLAB_ALIGN_OFF as i32; if unlikely((((nxt -% al) ^ (dst -% al)) & 0x0000FF00i32) != 0i32) { pc_slab = mmu::resolve_pc_slab((dst -% mmu::PC_DELTA) as u16); cyc = cyc -% 4i16; } else { pc_slab = dst; cyc = cyc -% 3i16; } } else { pc_slab = nxt; cyc = cyc -% 2i16; } }
+                0x70u8 => { let nxt: i32 = pc_slab +% 2i32; if (p & FLAG_V) != 0u8 { let rel: i8 = mmu::APPLE_SLAB[ps +% 1u32] as i8; let dst: i32 = nxt +% (rel as i32); let al: i32 = mmu::SLAB_ALIGN_OFF as i32; if unlikely((((nxt -% al) ^ (dst -% al)) & 0x0000FF00i32) != 0i32) { pc_slab = mmu::resolve_pc_slab((dst -% mmu::PC_DELTA) as u16); cyc = cyc -% 4i16; } else { pc_slab = dst; cyc = cyc -% 3i16; } } else { pc_slab = nxt; cyc = cyc -% 2i16; } }
+
+                // --- Flags ---
+                0x18u8 => { p = p & !FLAG_C; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0xD8u8 => { p = p & !FLAG_D; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0x58u8 => { p = p & !FLAG_I; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0xB8u8 => { p = p & !FLAG_V; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0x38u8 => { p = p | FLAG_C; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0xF8u8 => { p = p | FLAG_D; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                0x78u8 => { p = p | FLAG_I; pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+
+                // --- System ---
+                0x00u8 => {
+                    let ret: u16 = ((pc_slab -% mmu::PC_DELTA) as u16) +% 2u16;
+                    let {ret_hi: u8, ret_lo: u8} = ret;
+                    mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% 0x100u32 +% (sp as u32)] = ret_hi; sp = sp -% 1u8;
+                    mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% 0x100u32 +% (sp as u32)] = ret_lo; sp = sp -% 1u8;
+                    mmu::APPLE_SLAB[mmu::ZP_WR_OFF +% 0x100u32 +% (sp as u32)] = p | FLAG_B | FLAG_U; sp = sp -% 1u8;
+                    p = p | FLAG_I;
+                    let lo: u8 = mmu.fast_read_hl(0xFFu8, 0xFEu8, cyc);
+                    let hi: u8 = mmu.fast_read_hl(0xFFu8, 0xFFu8, cyc);
+                    pc_slab = mmu::resolve_pc_slab({hi, lo});
+                    cyc = cyc -% 7i16;
+                }
+                0xEAu8 => { pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+                _ => { pc_slab = pc_slab +% 1i32; cyc = cyc -% 2i16; }
+            }
         }
-        match op {
-            // --- Load / Store ---
-            0xA9u8 => { let v: u8 = self.fetch_u8(mmu); self.a = v; self.set_nz(v); }
-            0xA5u8 => { let z: u8 = self.fetch_u8(mmu); let v: u8 = mmu.read_zp(z); self.a = v; self.set_nz(v); }
-            0xB5u8 => { let z: u8 = self.fetch_u8(mmu) +% self.x; let v: u8 = mmu.read_zp(z); self.a = v; self.set_nz(v); }
-            0xADu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.a = v; self.set_nz(v); }
-            0xBDu8 => { let a: u16 = self.addr_absx(mmu, true); let v: u8 = mmu.read_u8(a); self.a = v; self.set_nz(v); }
-            0xB9u8 => { let a: u16 = self.addr_absy(mmu, true); let v: u8 = mmu.read_u8(a); self.a = v; self.set_nz(v); }
-            0xA1u8 => { let a: u16 = self.addr_indx(mmu); let v: u8 = mmu.read_u8(a); self.a = v; self.set_nz(v); }
-            0xB1u8 => { let a: u16 = self.addr_indy(mmu, true); let v: u8 = mmu.read_u8(a); self.a = v; self.set_nz(v); }
 
-            0xA2u8 => { let v: u8 = self.fetch_u8(mmu); self.x = v; self.set_nz(v); }
-            0xA6u8 => { let z: u8 = self.fetch_u8(mmu); let v: u8 = mmu.read_zp(z); self.x = v; self.set_nz(v); }
-            0xB6u8 => { let z: u8 = self.fetch_u8(mmu) +% self.y; let v: u8 = mmu.read_zp(z); self.x = v; self.set_nz(v); }
-            0xAEu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.x = v; self.set_nz(v); }
-            0xBEu8 => { let a: u16 = self.addr_absy(mmu, true); let v: u8 = mmu.read_u8(a); self.x = v; self.set_nz(v); }
-
-            0xA0u8 => { let v: u8 = self.fetch_u8(mmu); self.y = v; self.set_nz(v); }
-            0xA4u8 => { let z: u8 = self.fetch_u8(mmu); let v: u8 = mmu.read_zp(z); self.y = v; self.set_nz(v); }
-            0xB4u8 => { let z: u8 = self.fetch_u8(mmu) +% self.x; let v: u8 = mmu.read_zp(z); self.y = v; self.set_nz(v); }
-            0xACu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.y = v; self.set_nz(v); }
-            0xBCu8 => { let a: u16 = self.addr_absx(mmu, true); let v: u8 = mmu.read_u8(a); self.y = v; self.set_nz(v); }
-
-            0x85u8 => { let z: u8 = self.fetch_u8(mmu); mmu.write_zp(z, self.a); }
-            0x95u8 => { let z: u8 = self.fetch_u8(mmu) +% self.x; mmu.write_zp(z, self.a); }
-            0x8Du8 => { let a: u16 = self.addr_abs(mmu); mmu.write_u8(a, self.a); }
-            0x9Du8 => { let a: u16 = self.addr_absx(mmu, false); mmu.write_u8(a, self.a); }
-            0x99u8 => { let a: u16 = self.addr_absy(mmu, false); mmu.write_u8(a, self.a); }
-            0x81u8 => { let a: u16 = self.addr_indx(mmu); mmu.write_u8(a, self.a); }
-            0x91u8 => { let a: u16 = self.addr_indy(mmu, false); mmu.write_u8(a, self.a); }
-
-            0x86u8 => { let z: u8 = self.fetch_u8(mmu); mmu.write_zp(z, self.x); }
-            0x96u8 => { let z: u8 = self.fetch_u8(mmu) +% self.y; mmu.write_zp(z, self.x); }
-            0x8Eu8 => { let a: u16 = self.addr_abs(mmu); mmu.write_u8(a, self.x); }
-
-            0x84u8 => { let z: u8 = self.fetch_u8(mmu); mmu.write_zp(z, self.y); }
-            0x94u8 => { let z: u8 = self.fetch_u8(mmu) +% self.x; mmu.write_zp(z, self.y); }
-            0x8Cu8 => { let a: u16 = self.addr_abs(mmu); mmu.write_u8(a, self.y); }
-
-            // --- Register Transfers ---
-            0xAAu8 => { self.x = self.a; self.set_nz(self.x); }
-            0xA8u8 => { self.y = self.a; self.set_nz(self.y); }
-            0x8Au8 => { self.a = self.x; self.set_nz(self.a); }
-            0x98u8 => { self.a = self.y; self.set_nz(self.a); }
-            0xBAu8 => { self.x = self.sp; self.set_nz(self.x); }
-            0x9Au8 => { self.sp = self.x; }
-
-            // --- Stack ---
-            0x48u8 => { self.push(mmu, self.a); }
-            0x08u8 => { self.push(mmu, self.p | FLAG_B | FLAG_U); }
-            0x68u8 => { let v: u8 = self.pull(mmu); self.a = v; self.set_nz(v); }
-            0x28u8 => { let v: u8 = self.pull(mmu); self.p = (v & !FLAG_B) | FLAG_U; }
-
-            // --- Logical (AND, EOR, ORA, BIT) ---
-            0x29u8 => { let v: u8 = self.fetch_u8(mmu); self.a = self.a & v; self.set_nz(self.a); }
-            0x25u8 => { let a: u16 = self.addr_zp(mmu); self.a = self.a & mmu.read_u8(a); self.set_nz(self.a); }
-            0x35u8 => { let a: u16 = self.addr_zpx(mmu); self.a = self.a & mmu.read_u8(a); self.set_nz(self.a); }
-            0x2Du8 => { let a: u16 = self.addr_abs(mmu); self.a = self.a & mmu.read_u8(a); self.set_nz(self.a); }
-            0x3Du8 => { let a: u16 = self.addr_absx(mmu, true); self.a = self.a & mmu.read_u8(a); self.set_nz(self.a); }
-            0x39u8 => { let a: u16 = self.addr_absy(mmu, true); self.a = self.a & mmu.read_u8(a); self.set_nz(self.a); }
-            0x21u8 => { let a: u16 = self.addr_indx(mmu); self.a = self.a & mmu.read_u8(a); self.set_nz(self.a); }
-            0x31u8 => { let a: u16 = self.addr_indy(mmu, true); self.a = self.a & mmu.read_u8(a); self.set_nz(self.a); }
-
-            0x49u8 => { let v: u8 = self.fetch_u8(mmu); self.a = self.a ^ v; self.set_nz(self.a); }
-            0x45u8 => { let a: u16 = self.addr_zp(mmu); self.a = self.a ^ mmu.read_u8(a); self.set_nz(self.a); }
-            0x55u8 => { let a: u16 = self.addr_zpx(mmu); self.a = self.a ^ mmu.read_u8(a); self.set_nz(self.a); }
-            0x4Du8 => { let a: u16 = self.addr_abs(mmu); self.a = self.a ^ mmu.read_u8(a); self.set_nz(self.a); }
-            0x5Du8 => { let a: u16 = self.addr_absx(mmu, true); self.a = self.a ^ mmu.read_u8(a); self.set_nz(self.a); }
-            0x59u8 => { let a: u16 = self.addr_absy(mmu, true); self.a = self.a ^ mmu.read_u8(a); self.set_nz(self.a); }
-            0x41u8 => { let a: u16 = self.addr_indx(mmu); self.a = self.a ^ mmu.read_u8(a); self.set_nz(self.a); }
-            0x51u8 => { let a: u16 = self.addr_indy(mmu, true); self.a = self.a ^ mmu.read_u8(a); self.set_nz(self.a); }
-
-            0x09u8 => { let v: u8 = self.fetch_u8(mmu); self.a = self.a | v; self.set_nz(self.a); }
-            0x05u8 => { let a: u16 = self.addr_zp(mmu); self.a = self.a | mmu.read_u8(a); self.set_nz(self.a); }
-            0x15u8 => { let a: u16 = self.addr_zpx(mmu); self.a = self.a | mmu.read_u8(a); self.set_nz(self.a); }
-            0x0Du8 => { let a: u16 = self.addr_abs(mmu); self.a = self.a | mmu.read_u8(a); self.set_nz(self.a); }
-            0x1Du8 => { let a: u16 = self.addr_absx(mmu, true); self.a = self.a | mmu.read_u8(a); self.set_nz(self.a); }
-            0x19u8 => { let a: u16 = self.addr_absy(mmu, true); self.a = self.a | mmu.read_u8(a); self.set_nz(self.a); }
-            0x01u8 => { let a: u16 = self.addr_indx(mmu); self.a = self.a | mmu.read_u8(a); self.set_nz(self.a); }
-            0x11u8 => { let a: u16 = self.addr_indy(mmu, true); self.a = self.a | mmu.read_u8(a); self.set_nz(self.a); }
-
-            0x24u8 => {
-                let a: u16 = self.addr_zp(mmu);
-                let v: u8 = mmu.read_u8(a);
-                self.set_flag(FLAG_Z, (self.a & v) == 0u8);
-                self.set_flag(FLAG_N, (v & 0x80u8) != 0u8);
-                self.set_flag(FLAG_V, (v & 0x40u8) != 0u8);
-               
-            }
-            0x2Cu8 => {
-                let a: u16 = self.addr_abs(mmu);
-                let v: u8 = mmu.read_u8(a);
-                self.set_flag(FLAG_Z, (self.a & v) == 0u8);
-                self.set_flag(FLAG_N, (v & 0x80u8) != 0u8);
-                self.set_flag(FLAG_V, (v & 0x40u8) != 0u8);
-               
-            }
-
-            // --- Arithmetic (ADC, SBC, CMP, CPX, CPY) ---
-            0x69u8 => { let v: u8 = self.fetch_u8(mmu); self.do_adc(v); }
-            0x65u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.do_adc(v); }
-            0x75u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a); self.do_adc(v); }
-            0x6Du8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.do_adc(v); }
-            0x7Du8 => { let a: u16 = self.addr_absx(mmu, true); let v: u8 = mmu.read_u8(a); self.do_adc(v); }
-            0x79u8 => { let a: u16 = self.addr_absy(mmu, true); let v: u8 = mmu.read_u8(a); self.do_adc(v); }
-            0x61u8 => { let a: u16 = self.addr_indx(mmu); let v: u8 = mmu.read_u8(a); self.do_adc(v); }
-            0x71u8 => { let a: u16 = self.addr_indy(mmu, true); let v: u8 = mmu.read_u8(a); self.do_adc(v); }
-
-            0xE9u8 => { let v: u8 = self.fetch_u8(mmu); self.do_sbc(v); }
-            0xE5u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.do_sbc(v); }
-            0xF5u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a); self.do_sbc(v); }
-            0xEDu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.do_sbc(v); }
-            0xFDu8 => { let a: u16 = self.addr_absx(mmu, true); let v: u8 = mmu.read_u8(a); self.do_sbc(v); }
-            0xF9u8 => { let a: u16 = self.addr_absy(mmu, true); let v: u8 = mmu.read_u8(a); self.do_sbc(v); }
-            0xE1u8 => { let a: u16 = self.addr_indx(mmu); let v: u8 = mmu.read_u8(a); self.do_sbc(v); }
-            0xF1u8 => { let a: u16 = self.addr_indy(mmu, true); let v: u8 = mmu.read_u8(a); self.do_sbc(v); }
-
-            0xC9u8 => { let v: u8 = self.fetch_u8(mmu); self.do_cmp(self.a, v); }
-            0xC5u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.do_cmp(self.a, v); }
-            0xD5u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a); self.do_cmp(self.a, v); }
-            0xCDu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.do_cmp(self.a, v); }
-            0xDDu8 => { let a: u16 = self.addr_absx(mmu, true); let v: u8 = mmu.read_u8(a); self.do_cmp(self.a, v); }
-            0xD9u8 => { let a: u16 = self.addr_absy(mmu, true); let v: u8 = mmu.read_u8(a); self.do_cmp(self.a, v); }
-            0xC1u8 => { let a: u16 = self.addr_indx(mmu); let v: u8 = mmu.read_u8(a); self.do_cmp(self.a, v); }
-            0xD1u8 => { let a: u16 = self.addr_indy(mmu, true); let v: u8 = mmu.read_u8(a); self.do_cmp(self.a, v); }
-
-            0xE0u8 => { let v: u8 = self.fetch_u8(mmu); self.do_cmp(self.x, v); }
-            0xE4u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.do_cmp(self.x, v); }
-            0xECu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.do_cmp(self.x, v); }
-
-            0xC0u8 => { let v: u8 = self.fetch_u8(mmu); self.do_cmp(self.y, v); }
-            0xC4u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.do_cmp(self.y, v); }
-            0xCCu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.do_cmp(self.y, v); }
-
-            // --- Inc / Dec ---
-            0xE6u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a) +% 1u8; mmu.write_u8(a, v); self.set_nz(v); }
-            0xF6u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a) +% 1u8; mmu.write_u8(a, v); self.set_nz(v); }
-            0xEEu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a) +% 1u8; mmu.write_u8(a, v); self.set_nz(v); }
-            0xFEu8 => { let a: u16 = self.addr_absx(mmu, false); let v: u8 = mmu.read_u8(a) +% 1u8; mmu.write_u8(a, v); self.set_nz(v); }
-
-            0xC6u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a) -% 1u8; mmu.write_u8(a, v); self.set_nz(v); }
-            0xD6u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a) -% 1u8; mmu.write_u8(a, v); self.set_nz(v); }
-            0xCEu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a) -% 1u8; mmu.write_u8(a, v); self.set_nz(v); }
-            0xDEu8 => { let a: u16 = self.addr_absx(mmu, false); let v: u8 = mmu.read_u8(a) -% 1u8; mmu.write_u8(a, v); self.set_nz(v); }
-
-            0xE8u8 => { self.x = self.x +% 1u8; self.set_nz(self.x); }
-            0xC8u8 => { self.y = self.y +% 1u8; self.set_nz(self.y); }
-            0xCAu8 => { self.x = self.x -% 1u8; self.set_nz(self.x); }
-            0x88u8 => { self.y = self.y -% 1u8; self.set_nz(self.y); }
-
-            // --- Shifts / Rotates ---
-            0x0Au8 => { self.set_flag(FLAG_C, (self.a & 0x80u8) != 0u8); self.a = self.a << 1u8; self.set_nz(self.a); }
-            0x06u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.set_flag(FLAG_C, (v & 0x80u8) != 0u8); let r: u8 = v << 1u8; mmu.write_u8(a, r); self.set_nz(r); }
-            0x16u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a); self.set_flag(FLAG_C, (v & 0x80u8) != 0u8); let r: u8 = v << 1u8; mmu.write_u8(a, r); self.set_nz(r); }
-            0x0Eu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.set_flag(FLAG_C, (v & 0x80u8) != 0u8); let r: u8 = v << 1u8; mmu.write_u8(a, r); self.set_nz(r); }
-            0x1Eu8 => { let a: u16 = self.addr_absx(mmu, false); let v: u8 = mmu.read_u8(a); self.set_flag(FLAG_C, (v & 0x80u8) != 0u8); let r: u8 = v << 1u8; mmu.write_u8(a, r); self.set_nz(r); }
-
-            0x4Au8 => { self.set_flag(FLAG_C, (self.a & 0x01u8) != 0u8); self.a = self.a >> 1u8; self.set_nz(self.a); }
-            0x46u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); self.set_flag(FLAG_C, (v & 0x01u8) != 0u8); let r: u8 = v >> 1u8; mmu.write_u8(a, r); self.set_nz(r); }
-            0x56u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a); self.set_flag(FLAG_C, (v & 0x01u8) != 0u8); let r: u8 = v >> 1u8; mmu.write_u8(a, r); self.set_nz(r); }
-            0x4Eu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); self.set_flag(FLAG_C, (v & 0x01u8) != 0u8); let r: u8 = v >> 1u8; mmu.write_u8(a, r); self.set_nz(r); }
-            0x5Eu8 => { let a: u16 = self.addr_absx(mmu, false); let v: u8 = mmu.read_u8(a); self.set_flag(FLAG_C, (v & 0x01u8) != 0u8); let r: u8 = v >> 1u8; mmu.write_u8(a, r); self.set_nz(r); }
-
-            0x2Au8 => { let old_c: u8 = self.p & FLAG_C; self.set_flag(FLAG_C, (self.a & 0x80u8) != 0u8); self.a = (self.a << 1u8) | old_c; self.set_nz(self.a); }
-            0x26u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); let old_c: u8 = self.p & FLAG_C; self.set_flag(FLAG_C, (v & 0x80u8) != 0u8); let r: u8 = (v << 1u8) | old_c; mmu.write_u8(a, r); self.set_nz(r); }
-            0x36u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a); let old_c: u8 = self.p & FLAG_C; self.set_flag(FLAG_C, (v & 0x80u8) != 0u8); let r: u8 = (v << 1u8) | old_c; mmu.write_u8(a, r); self.set_nz(r); }
-            0x2Eu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); let old_c: u8 = self.p & FLAG_C; self.set_flag(FLAG_C, (v & 0x80u8) != 0u8); let r: u8 = (v << 1u8) | old_c; mmu.write_u8(a, r); self.set_nz(r); }
-            0x3Eu8 => { let a: u16 = self.addr_absx(mmu, false); let v: u8 = mmu.read_u8(a); let old_c: u8 = self.p & FLAG_C; self.set_flag(FLAG_C, (v & 0x80u8) != 0u8); let r: u8 = (v << 1u8) | old_c; mmu.write_u8(a, r); self.set_nz(r); }
-
-            0x6Au8 => { let old_c: u8 = if (self.p & FLAG_C) != 0u8 { 0x80u8 } else { 0u8 }; self.set_flag(FLAG_C, (self.a & 0x01u8) != 0u8); self.a = (self.a >> 1u8) | old_c; self.set_nz(self.a); }
-            0x66u8 => { let a: u16 = self.addr_zp(mmu); let v: u8 = mmu.read_u8(a); let old_c: u8 = if (self.p & FLAG_C) != 0u8 { 0x80u8 } else { 0u8 }; self.set_flag(FLAG_C, (v & 0x01u8) != 0u8); let r: u8 = (v >> 1u8) | old_c; mmu.write_u8(a, r); self.set_nz(r); }
-            0x76u8 => { let a: u16 = self.addr_zpx(mmu); let v: u8 = mmu.read_u8(a); let old_c: u8 = if (self.p & FLAG_C) != 0u8 { 0x80u8 } else { 0u8 }; self.set_flag(FLAG_C, (v & 0x01u8) != 0u8); let r: u8 = (v >> 1u8) | old_c; mmu.write_u8(a, r); self.set_nz(r); }
-            0x6Eu8 => { let a: u16 = self.addr_abs(mmu); let v: u8 = mmu.read_u8(a); let old_c: u8 = if (self.p & FLAG_C) != 0u8 { 0x80u8 } else { 0u8 }; self.set_flag(FLAG_C, (v & 0x01u8) != 0u8); let r: u8 = (v >> 1u8) | old_c; mmu.write_u8(a, r); self.set_nz(r); }
-            0x7Eu8 => { let a: u16 = self.addr_absx(mmu, false); let v: u8 = mmu.read_u8(a); let old_c: u8 = if (self.p & FLAG_C) != 0u8 { 0x80u8 } else { 0u8 }; self.set_flag(FLAG_C, (v & 0x01u8) != 0u8); let r: u8 = (v >> 1u8) | old_c; mmu.write_u8(a, r); self.set_nz(r); }
-
-            // --- Jumps / Calls ---
-            0x4Cu8 => { self.pc = self.fetch_u16(mmu); }
-            0x6Cu8 => {
-                // NMOS 6502 JMP ($xxFF) page-wrap bug
-                let ptr: u16 = self.fetch_u16(mmu);
-                let lo: u16 = mmu.read_u8(ptr) as u16;
-                let hi_addr: u16 = (ptr & 0xFF00u16) | (((ptr as u8) +% 1u8) as u16);
-                let hi: u16 = mmu.read_u8(hi_addr) as u16;
-                self.pc = lo | (hi << 8u16);
-               
-            }
-            0x20u8 => {
-                // 6502 JSR fetches low byte, pushes return address (PC at high byte),
-                // then fetches high byte (matters if PC overlaps stack page $01xx).
-                let lo: u16 = self.fetch_u8(mmu) as u16;
-                let ret: u16 = self.pc;
-                self.push(mmu, (ret >> 8u16) as u8);
-                self.push(mmu, (ret & 0x00FFu16) as u8);
-                let hi: u16 = self.fetch_u8(mmu) as u16;
-                self.pc = lo | (hi << 8u16);
-               
-            }
-            0x60u8 => {
-                let lo: u16 = self.pull(mmu) as u16;
-                let hi: u16 = self.pull(mmu) as u16;
-                self.pc = (lo | (hi << 8u16)) +% 1u16;
-               
-            }
-            0x40u8 => {
-                let st: u8 = self.pull(mmu);
-                self.p = (st & !FLAG_B) | FLAG_U;
-                let lo: u16 = self.pull(mmu) as u16;
-                let hi: u16 = self.pull(mmu) as u16;
-                self.pc = lo | (hi << 8u16);
-               
-            }
-
-            // --- Branches ---
-            0x90u8 => { self.do_branch(mmu, (self.p & FLAG_C) == 0u8); }
-            0xB0u8 => { self.do_branch(mmu, (self.p & FLAG_C) != 0u8); }
-            0xF0u8 => { self.do_branch(mmu, (self.p & FLAG_Z) != 0u8); }
-            0x30u8 => { self.do_branch(mmu, (self.p & FLAG_N) != 0u8); }
-            0xD0u8 => { self.do_bne(mmu); }
-            0x10u8 => { self.do_branch(mmu, (self.p & FLAG_N) == 0u8); }
-            0x50u8 => { self.do_branch(mmu, (self.p & FLAG_V) == 0u8); }
-            0x70u8 => { self.do_branch(mmu, (self.p & FLAG_V) != 0u8); }
-
-            // --- Flags ---
-            0x18u8 => { self.p = self.p & !FLAG_C; }
-            0xD8u8 => { self.p = self.p & !FLAG_D; }
-            0x58u8 => { self.p = self.p & !FLAG_I; }
-            0xB8u8 => { self.p = self.p & !FLAG_V; }
-            0x38u8 => { self.p = self.p | FLAG_C; }
-            0xF8u8 => { self.p = self.p | FLAG_D; }
-            0x78u8 => { self.p = self.p | FLAG_I; }
-
-            // --- System ---
-            0x00u8 => {
-                // BRK
-                self.pc = self.pc +% 1u16;
-                self.push(mmu, (self.pc >> 8u16) as u8);
-                self.push(mmu, (self.pc & 0x00FFu16) as u8);
-                self.push(mmu, self.p | FLAG_B | FLAG_U);
-                self.p = self.p | FLAG_I;
-                let lo: u16 = mmu.read_u8(0xFFFEu16) as u16;
-                let hi: u16 = mmu.read_u8(0xFFFFu16) as u16;
-                self.pc = lo | (hi << 8u16);
-               
-            }
-            0xEAu8 => { }
-
-            _ => {
-                // Unofficial opcodes: 2-cycle NOP fallback for now
-               
-            }
-        }
-        }
-        let used: u16 = (budget -% self.cycles_left) as u16;
+        mmu.sync_disk_cycles(cyc);
+        self.pc = (pc_slab -% mmu::PC_DELTA) as u16;
+        self.cycles_left = cyc;
+        self.a = a;
+        self.x = x;
+        self.y = y;
+        self.sp = sp;
+        self.p = p;
+        let used: u16 = (budget -% cyc) as u16;
         self.total_cycles = self.total_cycles +% (used as u32);
         used
     }

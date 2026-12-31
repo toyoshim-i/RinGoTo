@@ -113,10 +113,38 @@ pub const OFF_AUX_LC_B1: u32  = 126976u32;  // Aux LC B1 (4KB)
 pub const OFF_SYS_ROM: u32    = 131072u32;  // System ROM $D000-$FFFF (12KB)
 pub const OFF_DISK2_ROM: u32  = 143360u32;  // Slot 6 Disk II Boot ROM $C600-$C6FF (256B)
 pub const APPLE_SLAB_BYTES: u32 = 143616u32;
+pub const SCRATCH_PAGE_OFF: u32 = 143616u32; // 256B-aligned staging page for Pure-Aun $xxFD..$xxFF & $FCxx
 
-static mut APPLE_SLAB: [u8; 143872];
-static mut SLAB_ALIGN_OFF: u32 = 0u32;
+pub static mut APPLE_SLAB: [u8; 144132]; // 143616 + 256 align pad + 260 scratch staging
+pub static mut SLAB_ALIGN_OFF: u32 = 0u32;
+pub static mut SLAB_ALIGN_LO: u8 = 0u8;
 static mut SLAB_BASE_PTR: u32 = 0u32;
+
+// Lazy page-table invalidation flag (DCE keeps Pure-Aun page tables at 0 B when asm core is linked).
+pub static mut PAGE_TABLES_DIRTY: bool = true;
+
+// Pure-Aun 256-page MMU translation tables (slab offset >= 0 for fast RAM/ROM, -1 for I/O, video-dirty, or $FC WAIT trap).
+pub static mut RD_PAGE_OFF: [i32; 256];
+pub static mut WR_PAGE_OFF: [i32; 256];
+pub static mut ZP_RD_OFF: u32 = 0u32;
+pub static mut ZP_WR_OFF: u32 = 0u32;
+pub static mut PC_SLAB_INVALID: bool = true;
+pub static mut PC_DELTA: i32 = 0i32;
+pub static mut DISK_LAST_CYC: i16 = 0i16;
+
+#[hot]
+pub fn resolve_pc_slab(pc: u16) -> i32 {
+    let po: i32 = RD_PAGE_OFF[(pc >> 8u16) as u8];
+    if likely(po >= 0i32) {
+        PC_SLAB_INVALID = false;
+        let slab: i32 = po +% ((pc & 0x00FFu16) as i32);
+        PC_DELTA = slab -% (pc as i32);
+        return slab;
+    }
+    PC_SLAB_INVALID = true;
+    PC_DELTA = -1i32 -% (pc as i32);
+    -1i32
+}
 
 fn slab_read(off: u32) -> u8 {
     APPLE_SLAB[SLAB_ALIGN_OFF +% off]
@@ -159,7 +187,9 @@ impl Mmu {
     pub fn reset(&mut self) {
         let raw: u32 = addr_of(APPLE_SLAB[0u16]) as u32;
         SLAB_ALIGN_OFF = (256u32 -% (raw & 0xFFu32)) & 0xFFu32;
+        SLAB_ALIGN_LO = SLAB_ALIGN_OFF as u8;
         SLAB_BASE_PTR = raw +% SLAB_ALIGN_OFF;
+        PAGE_TABLES_DIRTY = true;
         self.sw = SoftSwitches::new();
         disk2::slot6_reset();
         self.disk_cycle = 0u32;
@@ -213,6 +243,152 @@ __mmu_clr_ram_lp:
         DIRTY_HIRES1_MAIN.mark_all();
         DIRTY_HIRES2_MAIN.mark_all();
         DIRTY_HIRES1_AUX.clear();
+        PAGE_TABLES_DIRTY = true;
+    }
+
+    #[cold]
+    pub fn sync_page_tables(&mut self) {
+        let base: u32 = SLAB_ALIGN_OFF;
+        let mut pg: u16 = 0u16;
+        if self.flat_mode {
+            while pg < 256u16 {
+                let off: i32 = if pg < 0xC0u16 {
+                    (base +% OFF_MAIN_RAM +% ((pg as u32) << 8u32)) as i32
+                } else if pg < 0xD0u16 {
+                    (base +% OFF_MAIN_LC_B1 +% (((pg -% 0xC0u16) as u32) << 8u32)) as i32
+                } else {
+                    (base +% OFF_MAIN_LC_HI +% (((pg -% 0xD0u16) as u32) << 8u32)) as i32
+                };
+                RD_PAGE_OFF[pg] = off;
+                WR_PAGE_OFF[pg] = off;
+                pg = pg +% 1u16;
+            }
+            ZP_RD_OFF = RD_PAGE_OFF[0u16] as u32;
+            ZP_WR_OFF = WR_PAGE_OFF[0u16] as u32;
+            PAGE_TABLES_DIRTY = false;
+            PC_SLAB_INVALID = true;
+            return;
+        }
+        while pg < 0xC0u16 {
+            let addr: u16 = pg << 8u16;
+            let pg_off: u32 = (pg as u32) << 8u32;
+            let rd_aux: bool = self.any_aux_read && self.use_aux_for_read(addr);
+            let wr_aux: bool = self.any_aux_write && self.use_aux_for_write(addr);
+            RD_PAGE_OFF[pg] = (base +% (if rd_aux { OFF_AUX_RAM } else { OFF_MAIN_RAM }) +% pg_off) as i32;
+            let is_vid: bool = if wr_aux {
+                (pg >= 0x04u16 && pg < 0x08u16) || (pg >= 0x20u16 && pg < 0x40u16)
+            } else {
+                (pg >= 0x04u16 && pg < 0x08u16) || (pg >= 0x20u16 && pg < 0x60u16)
+            };
+            if is_vid {
+                WR_PAGE_OFF[pg] = -1i32;
+            } else {
+                WR_PAGE_OFF[pg] = (base +% (if wr_aux { OFF_AUX_RAM } else { OFF_MAIN_RAM }) +% pg_off) as i32;
+            }
+            pg = pg +% 1u16;
+        }
+        while pg < 0xD0u16 {
+            if pg == 0xC6u16 && self.slot6_rom_enabled {
+                RD_PAGE_OFF[pg] = (base +% OFF_DISK2_ROM) as i32;
+            } else {
+                RD_PAGE_OFF[pg] = -1i32;
+            }
+            WR_PAGE_OFF[pg] = -1i32;
+            pg = pg +% 1u16;
+        }
+        while pg < 256u16 {
+            let hi_off: u32 = ((pg -% 0xD0u16) as u32) << 8u32;
+            if !self.sw.lc_read_ram {
+                if pg == 0xFCu16 && self.has_std_wait_rom {
+                    RD_PAGE_OFF[pg] = -1i32;
+                } else {
+                    RD_PAGE_OFF[pg] = (base +% OFF_SYS_ROM +% hi_off) as i32;
+                }
+            } else if pg < 0xE0u16 && !self.sw.lc_bank2 {
+                RD_PAGE_OFF[pg] = (base +% (if self.sw.altzp { OFF_AUX_LC_B1 } else { OFF_MAIN_LC_B1 }) +% hi_off) as i32;
+            } else {
+                RD_PAGE_OFF[pg] = (base +% (if self.sw.altzp { OFF_AUX_LC_HI } else { OFF_MAIN_LC_HI }) +% hi_off) as i32;
+            }
+            if !self.sw.lc_write_ram {
+                WR_PAGE_OFF[pg] = -1i32;
+            } else if pg < 0xE0u16 && !self.sw.lc_bank2 {
+                WR_PAGE_OFF[pg] = (base +% (if self.sw.altzp { OFF_AUX_LC_B1 } else { OFF_MAIN_LC_B1 }) +% hi_off) as i32;
+            } else {
+                WR_PAGE_OFF[pg] = (base +% (if self.sw.altzp { OFF_AUX_LC_HI } else { OFF_MAIN_LC_HI }) +% hi_off) as i32;
+            }
+            pg = pg +% 1u16;
+        }
+        ZP_RD_OFF = RD_PAGE_OFF[0u16] as u32;
+        ZP_WR_OFF = WR_PAGE_OFF[0u16] as u32;
+        PAGE_TABLES_DIRTY = false;
+        PC_SLAB_INVALID = true;
+    }
+
+    #[cold]
+    pub fn sync_disk_cycles(&mut self, cyc: i16) {
+        let delta: u16 = (DISK_LAST_CYC -% cyc) as u16;
+        DISK_LAST_CYC = cyc;
+        self.disk_cycle = self.disk_cycle +% (delta as u32);
+    }
+
+    #[cold]
+    fn read_slow_io(&mut self, addr: u16, cyc: i16) -> u8 {
+        self.sync_disk_cycles(cyc);
+        let v: u8 = self.read_u8(addr);
+        if unlikely(PAGE_TABLES_DIRTY) {
+            self.sync_page_tables();
+        }
+        v
+    }
+
+    // TODO(aun#1058): keep <= 3 scalar args so arg 4 does not reload into d2 and clobber
+    // arg 3 (`val`) in the prologue; packing `{hi, lo}` into `addr: u16` is also faster.
+    #[cold]
+    fn write_slow_io(&mut self, addr: u16, val: u8, cyc: i16) {
+        self.sync_disk_cycles(cyc);
+        self.write_u8(addr, val);
+        if unlikely(PAGE_TABLES_DIRTY) {
+            self.sync_page_tables();
+        }
+    }
+
+    #[hot]
+    pub fn fast_read_hl(&mut self, hi: u8, lo: u8, cyc: i16) -> u8 {
+        let po: i32 = RD_PAGE_OFF[hi];
+        if likely(po >= 0i32) {
+            return APPLE_SLAB[(po as u32) +% (lo as u32)];
+        }
+        self.read_slow_io({hi, lo}, cyc)
+    }
+
+    #[hot]
+    pub fn fast_write_hl(&mut self, hi: u8, lo: u8, val: u8, cyc: i16) {
+        let po: i32 = WR_PAGE_OFF[hi];
+        if likely(po >= 0i32) {
+            APPLE_SLAB[(po as u32) +% (lo as u32)] = val;
+            return;
+        }
+        self.write_slow_io({hi, lo}, val, cyc);
+    }
+
+    #[cold]
+    pub fn stage_pc_bytes(&mut self, pc: u16, cyc: i16) -> i32 {
+        let lo: u32 = (pc & 0x00FFu16) as u32;
+        let base: u32 = SLAB_ALIGN_OFF +% SCRATCH_PAGE_OFF +% lo;
+        let b0: u8 = self.read_slow_io(pc, cyc);
+        APPLE_SLAB[base] = b0;
+        let p1: u16 = pc +% 1u16;
+        let p2: u16 = pc +% 2u16;
+        // Only pre-read operand bytes when not touching $C010..$C0FF I/O side-effect space.
+        if (p1 & 0xFF00u16) != 0xC000u16 || (p1 as u8) < 0x10u8 {
+            APPLE_SLAB[base +% 1u32] = self.read_u8(p1);
+        }
+        if (p2 & 0xFF00u16) != 0xC000u16 || (p2 as u8) < 0x10u8 {
+            APPLE_SLAB[base +% 2u32] = self.read_u8(p2);
+        }
+        PC_DELTA = (base as i32) -% (pc as i32);
+        PC_SLAB_INVALID = true;
+        base as i32
     }
 
     pub fn dirty_text_main_ptr(&self) -> u32 {
@@ -245,6 +421,7 @@ __mmu_clr_ram_lp:
 
     pub fn set_disk2_rom_loaded(&mut self, loaded: bool) {
         self.disk2_rom_loaded = loaded;
+        PAGE_TABLES_DIRTY = true;
     }
 
     pub fn load_disk2_rom_byte(&mut self, offset: u16, val: u8) {
@@ -258,6 +435,7 @@ __mmu_clr_ram_lp:
         disk2::slot6_mount_file(drive, handle, is_po, wp);
         if handle >= 0i32 && self.disk2_rom_loaded {
             self.slot6_rom_enabled = true;
+            PAGE_TABLES_DIRTY = true;
         }
     }
 
@@ -265,6 +443,7 @@ __mmu_clr_ram_lp:
         disk2::slot6_set_inserted(drive, inserted);
         if inserted && self.disk2_rom_loaded {
             self.slot6_rom_enabled = true;
+            PAGE_TABLES_DIRTY = true;
         }
     }
 
@@ -390,6 +569,7 @@ __mmu_clr_ram_lp:
 
     pub fn set_flat_mode(&mut self, enable: bool) {
         self.flat_mode = enable;
+        PAGE_TABLES_DIRTY = true;
     }
 
     pub fn is_flat_mode(&self) -> bool {
@@ -413,6 +593,7 @@ __mmu_clr_ram_lp:
             && slab_read(base +% 9u32) == 0xD0u8
             && slab_read(base +% 10u32) == 0xF6u8
             && slab_read(base +% 11u32) == 0x60u8;
+        PAGE_TABLES_DIRTY = true;
     }
 
     pub fn has_standard_wait_rom(&self) -> bool {
@@ -568,6 +749,7 @@ __mmu_clr_ram_lp:
         }
         if reg >= 0x80u8 && reg <= 0x8Fu8 {
             self.sw.access_lc(reg, false);
+            PAGE_TABLES_DIRTY = true;
             return 0u8;
         }
         // Dense $10..$1F soft-switch read range (lowers to an O(1) jump table).
@@ -639,10 +821,10 @@ __mmu_clr_ram_lp:
             0x51u8 => { self.sw.text = true; 0u8 }
             0x52u8 => { self.sw.mixed = false; 0u8 }
             0x53u8 => { self.sw.mixed = true; 0u8 }
-            0x54u8 => { self.sw.page2 = false; 0u8 }
-            0x55u8 => { self.sw.page2 = true; 0u8 }
-            0x56u8 => { self.sw.hires = false; 0u8 }
-            0x57u8 => { self.sw.hires = true; 0u8 }
+            0x54u8 => { self.sw.page2 = false; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } 0u8 }
+            0x55u8 => { self.sw.page2 = true; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } 0u8 }
+            0x56u8 => { self.sw.hires = false; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } 0u8 }
+            0x57u8 => { self.sw.hires = true; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } 0u8 }
             _ => 0u8,
         }
     }
@@ -654,21 +836,22 @@ __mmu_clr_ram_lp:
         }
         if reg >= 0x80u8 && reg <= 0x8Fu8 {
             self.sw.access_lc(reg, true);
+            PAGE_TABLES_DIRTY = true;
             return;
         }
         // Dense $00..$10 soft-switch write range (lowers to an O(1) jump table).
         if reg <= 0x10u8 {
             match reg {
-                0x00u8 => { self.sw.store80 = false; self.update_aux_flags(); }
-                0x01u8 => { self.sw.store80 = true; self.update_aux_flags(); }
-                0x02u8 => { self.sw.ramrd = false; self.update_aux_flags(); }
-                0x03u8 => { self.sw.ramrd = true; self.update_aux_flags(); }
-                0x04u8 => { self.sw.ramwrt = false; self.update_aux_flags(); }
-                0x05u8 => { self.sw.ramwrt = true; self.update_aux_flags(); }
+                0x00u8 => { self.sw.store80 = false; self.update_aux_flags(); PAGE_TABLES_DIRTY = true; }
+                0x01u8 => { self.sw.store80 = true; self.update_aux_flags(); PAGE_TABLES_DIRTY = true; }
+                0x02u8 => { self.sw.ramrd = false; self.update_aux_flags(); PAGE_TABLES_DIRTY = true; }
+                0x03u8 => { self.sw.ramrd = true; self.update_aux_flags(); PAGE_TABLES_DIRTY = true; }
+                0x04u8 => { self.sw.ramwrt = false; self.update_aux_flags(); PAGE_TABLES_DIRTY = true; }
+                0x05u8 => { self.sw.ramwrt = true; self.update_aux_flags(); PAGE_TABLES_DIRTY = true; }
                 0x06u8 => { self.sw.intcxrom = false; }
                 0x07u8 => { self.sw.intcxrom = true; }
-                0x08u8 => { self.sw.altzp = false; self.update_aux_flags(); }
-                0x09u8 => { self.sw.altzp = true; self.update_aux_flags(); }
+                0x08u8 => { self.sw.altzp = false; self.update_aux_flags(); PAGE_TABLES_DIRTY = true; }
+                0x09u8 => { self.sw.altzp = true; self.update_aux_flags(); PAGE_TABLES_DIRTY = true; }
                 0x0Au8 => { self.sw.slotc3rom = false; }
                 0x0Bu8 => { self.sw.slotc3rom = true; }
                 0x0Cu8 => { self.sw.col80 = false; }
@@ -686,10 +869,10 @@ __mmu_clr_ram_lp:
             0x51u8 => { self.sw.text = true; }
             0x52u8 => { self.sw.mixed = false; }
             0x53u8 => { self.sw.mixed = true; }
-            0x54u8 => { self.sw.page2 = false; }
-            0x55u8 => { self.sw.page2 = true; }
-            0x56u8 => { self.sw.hires = false; }
-            0x57u8 => { self.sw.hires = true; }
+            0x54u8 => { self.sw.page2 = false; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } }
+            0x55u8 => { self.sw.page2 = true; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } }
+            0x56u8 => { self.sw.hires = false; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } }
+            0x57u8 => { self.sw.hires = true; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } }
             _ => {}
         }
     }
@@ -700,8 +883,8 @@ __mmu_clr_ram_lp:
         if addr < 0x0800u16 {
             let rc: u16 = decode_text_offset(addr -% 0x0400u16);
             if rc != 0xFFFFu16 {
-                let row: u8 = (rc >> 8u16) as u8;
-                DIRTY_TEXT_MAIN.mark(row, (rc & 0x00FFu16) as u8);
+                let {row: u8, col: u8} = rc;
+                DIRTY_TEXT_MAIN.mark(row, col);
                 if unlikely((val & 0xC0u8) == 0x40u8) {
                     self.flash_rows = self.flash_rows | (1u32 << (row as u32));
                 }
@@ -709,12 +892,14 @@ __mmu_clr_ram_lp:
         } else if addr >= 0x2000u16 && addr < 0x4000u16 {
             let rc: u16 = decode_hires_offset(addr -% 0x2000u16);
             if rc != 0xFFFFu16 {
-                DIRTY_HIRES1_MAIN.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
+                let {row: u8, col: u8} = rc;
+                DIRTY_HIRES1_MAIN.mark(row, col);
             }
         } else if addr >= 0x4000u16 {
             let rc: u16 = decode_hires_offset(addr -% 0x4000u16);
             if rc != 0xFFFFu16 {
-                DIRTY_HIRES2_MAIN.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
+                let {row: u8, col: u8} = rc;
+                DIRTY_HIRES2_MAIN.mark(row, col);
             }
         }
     }
@@ -724,12 +909,14 @@ __mmu_clr_ram_lp:
         if addr >= 0x0400u16 && addr < 0x0800u16 {
             let rc: u16 = decode_text_offset(addr -% 0x0400u16);
             if rc != 0xFFFFu16 {
-                DIRTY_TEXT_AUX.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
+                let {row: u8, col: u8} = rc;
+                DIRTY_TEXT_AUX.mark(row, col);
             }
         } else if addr >= 0x2000u16 && addr < 0x4000u16 {
             let rc: u16 = decode_hires_offset(addr -% 0x2000u16);
             if rc != 0xFFFFu16 {
-                DIRTY_HIRES1_AUX.mark((rc >> 8u16) as u8, (rc & 0x00FFu16) as u8);
+                let {row: u8, col: u8} = rc;
+                DIRTY_HIRES1_AUX.mark(row, col);
             }
         }
     }
