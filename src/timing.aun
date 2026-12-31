@@ -35,17 +35,16 @@ pub machine SyncCtrl {
         Turbo -> Sync;
     }
 
-    // TODO(aun#1020): keep `goto`-performing state methods unit-returning and read `mode()`
-    // separately; aun-front currently lowers `goto` in value-returning methods to `Return(None)`.
+    // State transitions end the handler (unit-returning); callers read the active mode via `mode()`.
     on Sync {
         pub fn on_vsync(&mut self, debt: i32) {
             if debt > (APPLE_CYCLES_PER_FRAME as i32) {
-                goto Lag;
+                transit Lag;
             }
         }
         pub fn set_turbo(&mut self, enable: bool) {
             if enable {
-                goto Turbo;
+                transit Turbo;
             }
         }
         pub fn mode(&self) -> SyncMode {
@@ -56,12 +55,12 @@ pub machine SyncCtrl {
     on Lag {
         pub fn on_vsync(&mut self, debt: i32) {
             if debt <= 0i32 {
-                goto Sync;
+                transit Sync;
             }
         }
         pub fn set_turbo(&mut self, enable: bool) {
             if enable {
-                goto Turbo;
+                transit Turbo;
             }
         }
         pub fn mode(&self) -> SyncMode {
@@ -73,7 +72,7 @@ pub machine SyncCtrl {
         pub fn on_vsync(&mut self, _debt: i32) {}
         pub fn set_turbo(&mut self, enable: bool) {
             if !enable {
-                goto Sync;
+                transit Sync;
             }
         }
         pub fn mode(&self) -> SyncMode {
