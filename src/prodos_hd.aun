@@ -3,6 +3,7 @@
 // supporting raw .po/.hdv images up to 32MB (65535 blocks) and .2mg ProDOS images
 // with near-zero host RAM overhead.
 
+use super::dma_io;
 use super::m68k::x68k::dos;
 
 pub const BLOCK_BYTES: u32 = 512u32;
@@ -246,7 +247,7 @@ pub fn slot7_mount_file(drive: u8, handle: i32, force_wp: bool) -> bool {
     }
     let _s0: i32 = dos::seek(h, 0i32, 0u16);
     let buf_ptr: u32 = addr_of(BLOCK_BUF[0u16]) as u32;
-    let n: i32 = dos::read(h, buf_ptr, 64u32);
+    let n: i32 = dma_io::read_to(h, buf_ptr, 64u32);
     if n != 64i32 {
         return false;
     }
@@ -422,7 +423,7 @@ pub fn read_block_to_buf(drive: u8, block: u32) -> u8 {
     let req_bytes: u32 = cnt << 9u32;
     let base_off: i32 = (data_off +% (base << 9u32)) as i32;
     if dos::seek(h, base_off, 0u16) >= 0i32 {
-        let nr: i32 = dos::read(h, addr_of(HD_CACHE[0u16]) as u32, req_bytes);
+        let nr: i32 = dma_io::read_to(h, addr_of(HD_CACHE[0u16]) as u32, req_bytes);
         if nr == (req_bytes as i32) {
             HD_CACHE_VALID = true;
             HD_CACHE_DRIVE = drive;
@@ -442,7 +443,7 @@ pub fn read_block_to_buf(drive: u8, block: u32) -> u8 {
     if dos::seek(h, file_off, 0u16) < 0i32 {
         return ERR_IOERR;
     }
-    let n: i32 = dos::read(h, addr_of(BLOCK_BUF[0u16]) as u32, BLOCK_BYTES);
+    let n: i32 = dma_io::read_to(h, addr_of(BLOCK_BUF[0u16]) as u32, BLOCK_BYTES);
     if n != (BLOCK_BYTES as i32) {
         return ERR_IOERR;
     }
@@ -482,7 +483,7 @@ pub fn write_block_from_buf(drive: u8, block: u32) -> u8 {
     if dos::seek(h, file_off, 0u16) < 0i32 {
         return ERR_IOERR;
     }
-    let n: i32 = dos::write(h, addr_of(BLOCK_BUF[0u16]) as u32, BLOCK_BYTES);
+    let n: i32 = dma_io::write_from(h, addr_of(BLOCK_BUF[0u16]) as u32, BLOCK_BYTES);
     if n != (BLOCK_BYTES as i32) {
         return ERR_IOERR;
     }

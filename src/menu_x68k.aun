@@ -3,6 +3,7 @@
 // via IOCS _FNTGET on 384x256 TVRAM (16 rows x 48 cols), leaving GVRAM untouched.
 
 use super::disk2;
+use super::dma_io;
 use super::input_x68k;
 use super::m68k::mem;
 use super::m68k::x68k::dos;
@@ -396,7 +397,7 @@ fn mount_selected_file(mmu: &mut Mmu, slot_id: u8, name_ptr: u32) -> bool {
     }
     let h: u16 = handle as u16;
     let tmp_ptr: u32 = addr_of(TRACK_PROBE_BUF[0u16]) as u32;
-    let n: i32 = dos::read(h, tmp_ptr, 4096u32);
+    let n: i32 = dma_io::read_to(h, tmp_ptr, 4096u32);
     if n != 4096i32 {
         let _c: i32 = dos::close(h);
         return false;

@@ -10,6 +10,7 @@ mod m68k {
 mod cpu6502;
 mod cpu6502_m68k;
 mod disk2;
+mod dma_io;
 mod input_x68k;
 mod menu_x68k;
 mod mmu;
@@ -163,7 +164,7 @@ fn load_rom() -> bool {
         return false;
     }
     let h: u16 = handle as u16;
-    let n: i32 = dos::read(h, MMU.rom_ptr(), 12288u32);
+    let n: i32 = dma_io::read_to(h, MMU.rom_ptr(), 12288u32);
     let _c: i32 = dos::close(h);
     if n == 12288i32 {
         MMU.refresh_rom_features();
@@ -179,7 +180,7 @@ fn load_disk2_rom() -> bool {
         return false;
     }
     let h: u16 = handle as u16;
-    let n: i32 = dos::read(h, MMU.disk2_rom_ptr(), 256u32);
+    let n: i32 = dma_io::read_to(h, MMU.disk2_rom_ptr(), 256u32);
     let _c: i32 = dos::close(h);
     if n == 256i32 {
         MMU.set_disk2_rom_loaded(true);
@@ -412,7 +413,7 @@ fn mount_disk_image(drive: u8, fname_ptr: u32, force_ro: bool) -> bool {
     // Read Track 0 (4KB) once to auto-detect .po vs .do sector order
     let h: u16 = handle as u16;
     let tmp_ptr: u32 = addr_of(TRACK_TMP[0u16]) as u32;
-    let n: i32 = dos::read(h, tmp_ptr, 4096u32);
+    let n: i32 = dma_io::read_to(h, tmp_ptr, 4096u32);
     if n != 4096i32 {
         let _c: i32 = dos::close(h);
         return false;
@@ -459,7 +460,7 @@ fn mount_auto_image(fname_ptr: u32, has_d2_rom: bool) -> u8 {
     let tmp_ptr: u32 = addr_of(TRACK_TMP[0u16]) as u32;
     let mut is_2mg: bool = false;
     if fsize >= 64i32 {
-        let n4: i32 = dos::read(h, tmp_ptr, 4u32);
+        let n4: i32 = dma_io::read_to(h, tmp_ptr, 4u32);
         let _s1: i32 = dos::seek(h, 0i32, 0u16);
         if n4 == 4i32
             && TRACK_TMP[0u32] == b'2'
@@ -484,7 +485,7 @@ fn mount_auto_image(fname_ptr: u32, has_d2_rom: bool) -> u8 {
             let _c: i32 = dos::close(h);
             return 1u8;
         };
-        let n: i32 = dos::read(h, tmp_ptr, 4096u32);
+        let n: i32 = dma_io::read_to(h, tmp_ptr, 4096u32);
         if n != 4096i32 {
             let _c: i32 = dos::close(h);
             return 1u8;
@@ -546,7 +547,11 @@ pub fn main() -> u16 {
         print_usage();
         return 1u16;
     }
+    // Allocate isolated top-of-memory 4KB DMA buffer before any dos::read so
+    // PhantomX Write-Back cache is never demoted on .bss or APPLE_SLAB.
+    dma_io::init();
     if !load_rom() {
+        dma_io::shutdown();
         return 1u16;
     }
     // Load DISK2.ROM if present so disks inserted via CLI or the ESC menu can boot.
@@ -557,6 +562,7 @@ pub fn main() -> u16 {
         let p: u32 = addr_of(ARG_HD1[0u16]) as u32;
         if !mount_hd_image(0u8, p, WP_HD1) {
             MMU.close_all_disks();
+            dma_io::shutdown();
             dos::print(addr_of(MSG_NO_DISK[0u16]) as u32);
             dos::print(p);
             dos::print(addr_of(MSG_CRLF[0u16]) as u32);
@@ -567,6 +573,7 @@ pub fn main() -> u16 {
         let p: u32 = addr_of(ARG_HD2[0u16]) as u32;
         if !mount_hd_image(1u8, p, WP_HD2) {
             MMU.close_all_disks();
+            dma_io::shutdown();
             dos::print(addr_of(MSG_NO_DISK[0u16]) as u32);
             dos::print(p);
             dos::print(addr_of(MSG_CRLF[0u16]) as u32);
@@ -580,6 +587,7 @@ pub fn main() -> u16 {
         let rc: u8 = mount_auto_image(p, has_d2_rom);
         if rc != 0u8 {
             MMU.close_all_disks();
+            dma_io::shutdown();
             if rc == 2u8 {
                 dos::print(addr_of(MSG_NO_DISK2_ROM[0u16]) as u32);
             } else {
@@ -747,13 +755,14 @@ pub fn main() -> u16 {
         }
     }
 
-    // Unregister VSYNC ISR, restore HRL, return to user mode, flush/close disks, restore CRT mode
+    // Unregister VSYNC ISR, restore HRL, return to user mode, flush/close disks, free DMA buf
     vsync_x68k::vsync_stop();
     video_x68k::restore_crtc_hrl();
     if old_ssp >= 0i32 {
         let _r: i32 = dos::super_mode(old_ssp as u32);
     }
     MMU.close_all_disks();
+    dma_io::shutdown();
     let _rm: i32 = iocs::crtmod(old_mode);
     iocs::b_curon();
     0u16

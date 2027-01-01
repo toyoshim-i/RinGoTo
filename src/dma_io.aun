@@ -1,0 +1,228 @@
+// Isolated 4 KB DMA bounce buffer for Human68k DOS _READ / _WRITE.
+//
+// On X68000 accelerators with dynamic DMA-aware Write-Back caching (such as
+// PhantomX), any RAM region targeted by DMAC (including SCSI HDD reads via
+// DOS _READ/_WRITE) is permanently demoted to Write-Through until reset.
+// Routing all DOS file I/O through a single 4 KB buffer allocated at the top
+// of free main memory via _MALLOC2(mode=2) keeps .bss (CPU, MMU, FAST_MEM,
+// DIRTY_*, stack frames) and APPLE_SLAB completely untouched by DMAC.
+
+use super::m68k::mem;
+use super::m68k::x68k::dos;
+
+pub const DMA_BUF_BYTES: u32 = 4096u32;
+
+static mut DMA_BUF_PTR: u32 = 0u32;
+static mut DMA_BUF_OWNED: bool = false;
+static mut DMA_FALLBACK_BUF: [u8; 4096];
+
+#[inline(never)]
+fn dos_setblock(memptr: u32, newlen: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d2, -(sp)\nmove.l d1, -(sp)\n.word $FF4A\naddq.l #8, sp",
+            in("d1") memptr,
+            in("d2") newlen,
+            out("d0") ret,
+            clobbers(d1, d2)
+        );
+    }
+    ret
+}
+
+#[inline(never)]
+fn dos_malloc2(mode: u16, size: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF88\naddq.l #6, sp",
+            in("d1") mode,
+            in("d2") size,
+            out("d0") ret,
+            clobbers(d1, d2)
+        );
+    }
+    ret
+}
+
+#[inline(never)]
+fn dos_malloc(size: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d1, -(sp)\n.word $FF48\naddq.l #4, sp",
+            in("d1") size,
+            out("d0") ret,
+            clobbers(d1)
+        );
+    }
+    ret
+}
+
+#[inline(never)]
+fn dos_mfree(ptr: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d1, -(sp)\n.word $FF49\naddq.l #4, sp",
+            in("d1") ptr,
+            out("d0") ret,
+            clobbers(d1)
+        );
+    }
+    ret
+}
+
+#[inline(never)]
+fn current_sp() -> u32 {
+    let mut sp_val: u32 = 0u32;
+    unsafe {
+        asm!(
+            "move.l sp, d0",
+            out("d0") sp_val,
+            clobbers()
+        );
+    }
+    sp_val
+}
+
+// Fast CPU copy (<= 3 scalar args for aun#1058 guard): 32-bit bulk when even-aligned, byte tail.
+#[inline(never)]
+fn copy_bytes(dst: u32, src: u32, len: u32) {
+    if len == 0u32 {
+        return;
+    }
+    unsafe {
+        asm!(
+            "
+            movea.l d0, a0
+            movea.l d1, a1
+            move.l  d2, d0
+            beq.s   __dcpy_done
+            move.l  a0, d1
+            or.l    a1, d1
+            btst    #0, d1
+            bne.s   __dcpy_b
+            move.l  d0, d1
+            lsr.l   #2, d1
+            beq.s   __dcpy_bt
+            subq.l  #1, d1
+__dcpy_l:
+            move.l  (a1)+, (a0)+
+            dbra    d1, __dcpy_l
+__dcpy_bt:
+            andi.l  #3, d0
+            beq.s   __dcpy_done
+__dcpy_b:
+            subq.l  #1, d0
+__dcpy_blp:
+            move.b  (a1)+, (a0)+
+            dbra    d0, __dcpy_blp
+__dcpy_done:
+            ",
+            in("d0") dst,
+            in("d1") src,
+            in("d2") len,
+            clobbers(d0, d1, d2, a0, a1)
+        );
+    }
+}
+
+// Call once at the very start of main() (in user mode, before any dos::read).
+// Shrinks our Human68k process memory block just past our stack and allocates a
+// 4 KB DMA bounce buffer from the top of free main memory (_MALLOC2 mode=2).
+#[cold]
+pub fn init() {
+    DMA_BUF_OWNED = false;
+    DMA_BUF_PTR = addr_of(DMA_FALLBACK_BUF[0u16]) as u32;
+
+    let pdb: u32 = dos::get_pdb();
+    if pdb >= 0x0000_0100u32 {
+        // Human68k MCB sits at pdb - 0x10:
+        //   *(pdb - 0x08) = block_end (exclusive end of our allocated process block)
+        //   *(pdb + 0x28) = bss_end (end of program text + data + bss)
+        let block_end: u32 = mem::read_u32(pdb -% 8u32);
+        let bss_end: u32 = mem::read_u32(pdb +% 0x28u32);
+        let sp_now: u32 = current_sp();
+        let mut keep_end: u32 = if bss_end > pdb && bss_end < block_end { bss_end } else { 0u32 };
+        // If user SP lies inside our own process block, keep headroom above SP too.
+        if sp_now > keep_end && sp_now < block_end {
+            keep_end = sp_now;
+        }
+        if keep_end > pdb && keep_end +% 12288u32 < block_end {
+            let new_end: u32 = (keep_end +% 4096u32) & 0xFFFF_FFF0u32;
+            let _rc: i32 = dos_setblock(pdb, new_end -% pdb);
+        }
+    }
+
+    // Prefer top-of-memory allocation (mode=2) so DMAC target stays megabytes away from .bss & APPLE_SLAB.
+    let mut alloc: i32 = dos_malloc2(2u16, DMA_BUF_BYTES);
+    if alloc < 0i32 {
+        alloc = dos_malloc(DMA_BUF_BYTES);
+    }
+    if alloc >= 0i32 {
+        DMA_BUF_PTR = alloc as u32;
+        DMA_BUF_OWNED = true;
+    }
+}
+
+#[cold]
+pub fn shutdown() {
+    if DMA_BUF_OWNED && DMA_BUF_PTR != 0u32 {
+        let _rc: i32 = dos_mfree(DMA_BUF_PTR);
+        DMA_BUF_OWNED = false;
+        DMA_BUF_PTR = 0u32;
+    }
+}
+
+pub fn buffer_ptr() -> u32 {
+    if DMA_BUF_PTR == 0u32 {
+        return addr_of(DMA_FALLBACK_BUF[0u16]) as u32;
+    }
+    DMA_BUF_PTR
+}
+
+// Read up to `len` bytes from `handle` into `dst_ptr` via the isolated DMA bounce buffer.
+pub fn read_to(handle: u16, dst_ptr: u32, len: u32) -> i32 {
+    let buf: u32 = buffer_ptr();
+    let mut total: u32 = 0u32;
+    while total < len {
+        let rem: u32 = len -% total;
+        let chunk: u32 = if rem > DMA_BUF_BYTES { DMA_BUF_BYTES } else { rem };
+        let n: i32 = dos::read(handle, buf, chunk);
+        if n < 0i32 {
+            return if total > 0u32 { total as i32 } else { n };
+        }
+        let got: u32 = n as u32;
+        if got > 0u32 {
+            copy_bytes(dst_ptr +% total, buf, got);
+            total = total +% got;
+        }
+        if got < chunk {
+            break;
+        }
+    }
+    total as i32
+}
+
+// Write `len` bytes from `src_ptr` to `handle` via the isolated DMA bounce buffer.
+pub fn write_from(handle: u16, src_ptr: u32, len: u32) -> i32 {
+    let buf: u32 = buffer_ptr();
+    let mut total: u32 = 0u32;
+    while total < len {
+        let rem: u32 = len -% total;
+        let chunk: u32 = if rem > DMA_BUF_BYTES { DMA_BUF_BYTES } else { rem };
+        copy_bytes(buf, src_ptr +% total, chunk);
+        let n: i32 = dos::write(handle, buf, chunk);
+        if n < 0i32 {
+            return if total > 0u32 { total as i32 } else { n };
+        }
+        let put: u32 = n as u32;
+        total = total +% put;
+        if put < chunk {
+            break;
+        }
+    }
+    total as i32
+}

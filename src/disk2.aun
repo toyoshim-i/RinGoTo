@@ -3,6 +3,7 @@
 // 8-track-per-drive LRU passthrough cache backed by Human68k DOS file handles,
 // and 6-and-2 nibblizer / denibblizer.
 
+use super::dma_io;
 use super::m68k::x68k::dos;
 
 pub const NIBBLES_PER_TRACK: u16 = 6656u16;
@@ -656,12 +657,12 @@ impl Disk2Ctrl {
         let buf_ptr: u32 = addr_of(TRACK_IO_BUF[0u16]) as u32;
         // Pre-read existing track so any untouched/partial sector is preserved
         let _s0: i32 = dos::seek(h, offset, 0u16);
-        let _r0: i32 = dos::read(h, buf_ptr, TRACK_RAW_BYTES);
+        let _r0: i32 = dma_io::read_to(h, buf_ptr, TRACK_RAW_BYTES);
         let is_po: bool = if is_d0 { self.is_po0 } else { self.is_po1 };
         let decoded: u8 = denibblize_track(slot, &mut TRACK_IO_BUF, is_po);
         if decoded > 0u8 {
             let _s1: i32 = dos::seek(h, offset, 0u16);
-            let _w1: i32 = dos::write(h, buf_ptr, TRACK_RAW_BYTES);
+            let _w1: i32 = dma_io::write_from(h, buf_ptr, TRACK_RAW_BYTES);
         }
         CACHE_DIRTY[su] = 0u8;
     }
@@ -806,7 +807,7 @@ impl Disk2Ctrl {
         let offset: i32 = ((track as u32) << 12u32) as i32; // track * 4096
         let buf_ptr: u32 = addr_of(TRACK_IO_BUF[0u16]) as u32;
         let _s: i32 = dos::seek(h, offset, 0u16);
-        let n: i32 = dos::read(h, buf_ptr, TRACK_RAW_BYTES);
+        let n: i32 = dma_io::read_to(h, buf_ptr, TRACK_RAW_BYTES);
         if n == (TRACK_RAW_BYTES as i32) {
             let is_po: bool = if is_d0 { self.is_po0 } else { self.is_po1 };
             nibblize_track(victim, track, &TRACK_IO_BUF, is_po);
