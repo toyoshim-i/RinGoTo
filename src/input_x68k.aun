@@ -1,33 +1,54 @@
 // X68000 Game Input Driver for Apple II Game I/O ($C061-$C067, $C070).
 //
-// Priority & Device Mapping:
-// - Keyboard XF keys (always OR'd into Apple II pushbuttons):
+// Three explicit input modes (switched via OPT.1 menu [I] INPUT):
+// - JOYPAD (default when no CyberStick is detected at startup):
+//     2-port digital Atari joypads via IOCS _JOYGET(0)/(1).
+//     Port 1 D-pad -> 1X/1Y (0/128/255), B1 -> PB0, B2 -> PB1.
+//     Port 2 D-pad -> 2X/2Y (0/128/255), B1|B2 -> PB2.
+//     Forces PPI Port C bit 4 (Pin 8 COM/GND) LOW ($08) so standard digital pads work reliably.
+// - MOUSE:
+//     IOCS _MS_GETDT relative (dx, dy) clamped 0..255 -> 1X/1Y, L -> PB0, R -> PB1 (2X/2Y = 128).
+//     Never polls joypads or PPI.
+// - CYBERSTICK (auto-selected at startup if CZ-8NJ2 / compatible responds on PPI Port 1):
+//     Standard non-extended 6-byte protocol on PPI Port 1 ($E9A001/$E9A007 BSR).
+//     Ch.1 -> GC0 (1X), Ch.0 -> GC1 (1Y), Ch.3 -> GC2 (2X), Ch.2 -> GC3 (2Y).
+//     A|A' -> PB0, B|B' -> PB1, C|D -> PB2. Never polls mouse or _JOYGET.
+// - Keyboard XF keys are always OR'd into Apple II pushbuttons across all 3 modes:
 //     XF1 ($55) / XF3 ($57) -> PB0 ($C061, Open-Apple / Button 0)
 //     XF2 ($56) / XF4 ($58) -> PB1 ($C062, Solid-Apple / Button 1)
 //     XF5 ($59)             -> PB2 ($C063, Button 2)
-// - CyberStick (CZ-8NJ2 / compatible, standard non-extended 6-byte protocol on PPI Port 1):
-//     Auto-detected on startup and on menu [I] reprobe / menu close.
-//     Ch.1 -> GC0 (1X), Ch.0 -> GC1 (1Y), Ch.3 -> GC2 (2X), Ch.2 -> GC3 (2Y)
-//     A|A' -> PB0, B|B' -> PB1, C|D -> PB2
-// - Fallback when CyberStick is absent (Mouse + 2-Port Digital Joypads):
-//     Mouse (IOCS _MS_GETDT): relative (dx, dy) clamped 0..255 -> 1X/1Y, L -> PB0, R -> PB1
-//     Pad 1 (iocs::joyget(0)): D-pad -> 1X/1Y (0/128/255, snaps to 128 on release), B1 -> PB0, B2 -> PB1
-//     Pad 2 (iocs::joyget(1)): D-pad -> 2X/2Y (0/128/255), B1|B2 -> PB2
 
 use super::m68k::x68k::iocs;
 use super::mmu::Mmu;
 
+pub const INPUT_MODE_JOYPAD: u8 = 0u8;
+pub const INPUT_MODE_MOUSE: u8 = 1u8;
+pub const INPUT_MODE_CYBER: u8 = 2u8;
+
+static mut INPUT_MODE: u8 = 0u8;
 static mut CYBER_BUF: [u8; 6] = [0xFFu8, 0x88u8, 0x88u8, 0x00u8, 0x00u8, 0xFFu8];
-static mut CYBER_DETECTED: bool = false;
 static mut LAST_CYBER_AXES: u32 = 0x8080_8080u32;
 static mut LAST_CYBER_PB: u8 = 0u8;
+static mut CYBER_BACKOFF: u8 = 0u8;
 
 static mut MOUSE_X: u8 = 128u8;
 static mut MOUSE_Y: u8 = 128u8;
-static mut PAD1_MODE: bool = false;
 
-pub fn is_cyberstick_active() -> bool {
-    CYBER_DETECTED
+pub fn input_mode() -> u8 {
+    INPUT_MODE
+}
+
+// Drive PPI Port C bit 4 (Joystick 1 Pin 8 = COM/GND) LOW via 8255 BSR ($08 -> $E9A007).
+// Matches X68000 IPLROM default ($E9A005 = $0B) required by standard Atari/X68000 digital pads
+// without disturbing ADPCM Port C bits 0..3.
+#[inline(never)]
+fn set_ppi_port1_pin8_low() {
+    unsafe {
+        asm!(
+            "move.b #$08, $00E9A007",
+            clobbers()
+        );
+    }
 }
 
 #[inline(never)]
@@ -55,7 +76,8 @@ fn iocs_ms_getdt() -> u32 {
 
 // Standard non-extended CyberStick 6-byte (12-nibble) read over 8255 PPI Port 1 ($E9A001/$E9A007).
 // Uses PPI Control BSR ($08/$09 -> $E9A007) so ADPCM Port C bits 0..3 are never disturbed.
-// Returns 0 on success (6 bytes written to `res_ptr`), 1 on timeout (not connected / msx68k).
+// Returns 0 on success (leaving REQ=HIGH $09), or 1 on timeout (restoring Pin 8=LOW $08 so
+// standard digital joypads keep their GND common line intact!).
 #[inline(never)]
 fn read_cyberstick_raw(res_ptr: u32) -> u32 {
     let mut err: u32 = 0u32;
@@ -116,11 +138,12 @@ __cs_end_lh:
             addq.w  #1, d2
             beq     __cs_timeout
             moveq   #0, d0
-            bra     __cs_return
+            move.b  #$09, 6(a0)
+            bra.s   __cs_return
 __cs_timeout:
             moveq   #1, d0
+            move.b  #$08, 6(a0)
 __cs_return:
-            move.b  #$09, 6(a0)
             movem.l (sp)+, d2-d6/a0-a1
             move.w  (sp)+, sr
             ",
@@ -195,39 +218,89 @@ fn clamp_u8_add_i8(base: u8, delta_u8: u8) -> u8 {
     }
 }
 
-pub fn reprobe_input() -> bool {
-    MOUSE_X = 128u8;
-    MOUSE_Y = 128u8;
-    PAD1_MODE = false;
-    let ptr: u32 = addr_of(CYBER_BUF[0u16]) as u32;
-    let err: u32 = read_cyberstick_raw(ptr);
-    if err == 0u32 {
-        CYBER_DETECTED = true;
-        LAST_CYBER_AXES = decode_cyber_axes(&CYBER_BUF);
-        LAST_CYBER_PB = decode_cyber_buttons(CYBER_BUF[0u32]);
+pub fn set_input_mode(mode: u8) {
+    if mode == INPUT_MODE_CYBER {
+        INPUT_MODE = INPUT_MODE_CYBER;
+        CYBER_BACKOFF = 0u8;
+        let ptr: u32 = addr_of(CYBER_BUF[0u16]) as u32;
+        if read_cyberstick_raw(ptr) == 0u32 {
+            LAST_CYBER_AXES = decode_cyber_axes(&CYBER_BUF);
+            LAST_CYBER_PB = decode_cyber_buttons(CYBER_BUF[0u32]);
+        } else {
+            LAST_CYBER_AXES = 0x8080_8080u32;
+            LAST_CYBER_PB = 0u8;
+            CYBER_BACKOFF = 30u8;
+        }
+    } else if mode == INPUT_MODE_MOUSE {
+        INPUT_MODE = INPUT_MODE_MOUSE;
+        set_ppi_port1_pin8_low();
+        MOUSE_X = 128u8;
+        MOUSE_Y = 128u8;
+        let _d: u32 = iocs_ms_getdt();
     } else {
-        CYBER_DETECTED = false;
-        LAST_CYBER_AXES = 0x8080_8080u32;
-        LAST_CYBER_PB = 0u8;
+        INPUT_MODE = INPUT_MODE_JOYPAD;
+        set_ppi_port1_pin8_low();
     }
-    CYBER_DETECTED
+}
+
+// Cycle input mode: dir >= 0 advances (JOYPAD -> MOUSE -> CYBERSTICK -> JOYPAD),
+// dir < 0 steps backward.
+pub fn cycle_input_mode(dir: i8) -> u8 {
+    let cur: u8 = INPUT_MODE;
+    let next: u8 = if dir >= 0i8 {
+        if cur == INPUT_MODE_JOYPAD {
+            INPUT_MODE_MOUSE
+        } else if cur == INPUT_MODE_MOUSE {
+            INPUT_MODE_CYBER
+        } else {
+            INPUT_MODE_JOYPAD
+        }
+    } else {
+        if cur == INPUT_MODE_JOYPAD {
+            INPUT_MODE_CYBER
+        } else if cur == INPUT_MODE_MOUSE {
+            INPUT_MODE_JOYPAD
+        } else {
+            INPUT_MODE_MOUSE
+        }
+    };
+    set_input_mode(next);
+    next
 }
 
 pub fn init_input() {
     iocs_ms_init();
-    // Drain any initial mouse delta
     let _d: u32 = iocs_ms_getdt();
-    let _ok: bool = reprobe_input();
+    MOUSE_X = 128u8;
+    MOUSE_Y = 128u8;
+    CYBER_BACKOFF = 0u8;
+    // Auto-detect CyberStick once at startup; default to JOYPAD (with Pin 8 restored LOW) if absent.
+    let ptr: u32 = addr_of(CYBER_BUF[0u16]) as u32;
+    if read_cyberstick_raw(ptr) == 0u32 {
+        INPUT_MODE = INPUT_MODE_CYBER;
+        LAST_CYBER_AXES = decode_cyber_axes(&CYBER_BUF);
+        LAST_CYBER_PB = decode_cyber_buttons(CYBER_BUF[0u32]);
+    } else {
+        INPUT_MODE = INPUT_MODE_JOYPAD;
+        LAST_CYBER_AXES = 0x8080_8080u32;
+        LAST_CYBER_PB = 0u8;
+        set_ppi_port1_pin8_low();
+    }
+}
+
+pub fn shutdown_input() {
+    // Restore PPI Port C bit 4 (Pin 8) to IPLROM default LOW before exiting to Human68k.
+    set_ppi_port1_pin8_low();
 }
 
 pub fn drain_mouse() {
-    if !CYBER_DETECTED {
+    if INPUT_MODE == INPUT_MODE_MOUSE {
         let _d: u32 = iocs_ms_getdt();
     }
 }
 
 pub fn poll_input(mmu: &mut Mmu) {
-    // Keyboard XF1..XF5 buttons (always OR'd into PB0..PB2):
+    // Keyboard XF1..XF5 buttons (always OR'd into PB0..PB2 across all 3 modes):
     //   XF1 ($55) = group 10 bit 5 (0x20), XF2 ($56) = group 10 bit 6 (0x40),
     //   XF3 ($57) = group 10 bit 7 (0x80), XF4 ($58) = group 11 bit 0 (0x01),
     //   XF5 ($59) = group 11 bit 1 (0x02).
@@ -244,48 +317,53 @@ pub fn poll_input(mmu: &mut Mmu) {
         pb = pb | 4u8; // XF5 -> PB2
     }
 
-    if CYBER_DETECTED {
-        let ptr: u32 = addr_of(CYBER_BUF[0u16]) as u32;
-        if read_cyberstick_raw(ptr) == 0u32 {
-            LAST_CYBER_AXES = decode_cyber_axes(&CYBER_BUF);
-            LAST_CYBER_PB = decode_cyber_buttons(CYBER_BUF[0u32]);
+    if INPUT_MODE == INPUT_MODE_CYBER {
+        if CYBER_BACKOFF > 0u8 {
+            CYBER_BACKOFF = CYBER_BACKOFF -% 1u8;
+        } else {
+            let ptr: u32 = addr_of(CYBER_BUF[0u16]) as u32;
+            if read_cyberstick_raw(ptr) == 0u32 {
+                LAST_CYBER_AXES = decode_cyber_axes(&CYBER_BUF);
+                LAST_CYBER_PB = decode_cyber_buttons(CYBER_BUF[0u32]);
+            } else {
+                LAST_CYBER_AXES = 0x8080_8080u32;
+                LAST_CYBER_PB = 0u8;
+                CYBER_BACKOFF = 30u8;
+            }
         }
         mmu.set_game_io(LAST_CYBER_AXES, pb | LAST_CYBER_PB);
         return;
     }
 
-    // Fallback: Mouse (1X/1Y, L->PB0, R->PB1) + 2-Port Digital Joypads (Pad1->1X/1Y, Pad2->2X/2Y)
-    let ms: u32 = iocs_ms_getdt();
-    let dx_u8: u8 = (ms >> 24u32) as u8;
-    let dy_u8: u8 = (ms >> 16u32) as u8;
-    if dx_u8 != 0u8 || dy_u8 != 0u8 {
-        PAD1_MODE = false;
-        MOUSE_X = clamp_u8_add_i8(MOUSE_X, dx_u8);
-        MOUSE_Y = clamp_u8_add_i8(MOUSE_Y, dy_u8);
-    }
-    if (ms & 0x0000_FF00u32) != 0u32 {
-        pb = pb | 1u8; // Mouse Left -> PB0
-    }
-    if (ms & 0x0000_00FFu32) != 0u32 {
-        pb = pb | 2u8; // Mouse Right -> PB1
+    if INPUT_MODE == INPUT_MODE_MOUSE {
+        let ms: u32 = iocs_ms_getdt();
+        let dx_u8: u8 = (ms >> 24u32) as u8;
+        let dy_u8: u8 = (ms >> 16u32) as u8;
+        if dx_u8 != 0u8 || dy_u8 != 0u8 {
+            MOUSE_X = clamp_u8_add_i8(MOUSE_X, dx_u8);
+            MOUSE_Y = clamp_u8_add_i8(MOUSE_Y, dy_u8);
+        }
+        if (ms & 0x0000_FF00u32) != 0u32 {
+            pb = pb | 1u8; // Mouse Left -> PB0
+        }
+        if (ms & 0x0000_00FFu32) != 0u32 {
+            pb = pb | 2u8; // Mouse Right -> PB1
+        }
+        let xy1: u16 = {MOUSE_X, MOUSE_Y};
+        let axes: u32 = ((xy1 as u32) << 16u32) | 0x0000_8080u32;
+        mmu.set_game_io(axes, pb);
+        return;
     }
 
+    // INPUT_MODE_JOYPAD: pure 2-port Atari digital joypads (no mouse or PPI interference)
     let j0: u8 = iocs::joyget(0u8) ^ 0xFFu8;
-    if (j0 & 0x0Fu8) != 0u8 {
-        PAD1_MODE = true;
-    }
     if (j0 & 0x20u8) != 0u8 {
         pb = pb | 1u8; // Pad 1 B1 -> PB0
     }
     if (j0 & 0x40u8) != 0u8 {
         pb = pb | 2u8; // Pad 1 B2 -> PB1
     }
-
-    let xy1: u16 = if PAD1_MODE {
-        decode_pad_xy(j0)
-    } else {
-        {MOUSE_X, MOUSE_Y}
-    };
+    let xy1: u16 = decode_pad_xy(j0);
 
     let j1: u8 = iocs::joyget(1u8) ^ 0xFFu8;
     let xy2: u16 = decode_pad_xy(j1);
@@ -309,14 +387,16 @@ fn input_decode_cyberstick_and_pads() {
     assert!(decode_cyber_buttons(pkt[0u32]) == 0x05u8);
     assert!(decode_cyber_buttons(0xFFu8) == 0x00u8);
 
-    // Pad decoding: idle=0 -> (128, 128); Left+Down (0x06) -> (0, 255); Right+Up (0x09) -> (255, 0)
+    // Digital pad decode: Up+Left (bits 0 and 2 -> 0x05) -> X=0, Y=0
+    assert!(decode_pad_xy(0x05u8) == 0x0000u16);
+    // Down+Right (bits 1 and 3 -> 0x0A) -> X=255, Y=255
+    assert!(decode_pad_xy(0x0Au8) == 0xFFFFu16);
+    // Neutral (0x00) -> X=128, Y=128
     assert!(decode_pad_xy(0x00u8) == 0x8080u16);
-    assert!(decode_pad_xy(0x06u8) == 0x00FFu16);
-    assert!(decode_pad_xy(0x09u8) == 0xFF00u16);
 
-    // Clamped signed mouse delta addition
+    // Mouse delta clamping
     assert!(clamp_u8_add_i8(128u8, 10u8) == 138u8);
     assert!(clamp_u8_add_i8(128u8, 0xF6u8) == 118u8); // -10
-    assert!(clamp_u8_add_i8(250u8, 20u8) == 255u8);
-    assert!(clamp_u8_add_i8(5u8, 0xECu8) == 0u8); // -20
+    assert!(clamp_u8_add_i8(5u8, 0xF0u8) == 0u8);     // -16 -> clamp 0
+    assert!(clamp_u8_add_i8(250u8, 20u8) == 255u8);   // +20 -> clamp 255
 }

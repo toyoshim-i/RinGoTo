@@ -755,8 +755,9 @@ pub fn main() -> u16 {
         }
     }
 
-    // Unregister VSYNC ISR, restore HRL, return to user mode, flush/close disks, free DMA buf
+    // Unregister VSYNC ISR, restore PPI Pin 8 & HRL, return to user mode, flush/close disks, free DMA buf
     vsync_x68k::vsync_stop();
+    input_x68k::shutdown_input();
     video_x68k::restore_crtc_hrl();
     if old_ssp >= 0i32 {
         let _r: i32 = dos::super_mode(old_ssp as u32);

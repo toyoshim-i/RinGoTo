@@ -98,13 +98,17 @@ const S_INPUT_PFX: [u8; 18] = [
     b'[', b'I', b']', b' ', b'I', b'N', b'P', b'U', b'T', b':', b' ',
     b' ', b' ', b' ', b' ', b' ', b' ', 0u8,
 ];
-const S_INPUT_CYBER: [u8; 17] = [
-    b'C', b'Y', b'B', b'E', b'R', b'S', b'T', b'I', b'C', b'K', b' ',
-    b'(', b'4', b'A', b'X', b')', 0u8,
+const S_INPUT_JOYPAD: [u8; 17] = [
+    b'J', b'O', b'Y', b'P', b'A', b'D', b' ', b'(', b'2', b'P', b'+',
+    b'X', b'F', b')', b' ', b' ', 0u8,
 ];
 const S_INPUT_MOUSE: [u8; 17] = [
-    b'M', b'O', b'U', b'S', b'E', b' ', b'+', b' ', b'P', b'A', b'D',
-    b' ', b'1', b'/', b'2', b' ', 0u8,
+    b'M', b'O', b'U', b'S', b'E', b' ', b'(', b'1', b'P', b'+', b'X',
+    b'F', b')', b' ', b' ', b' ', 0u8,
+];
+const S_INPUT_CYBER: [u8; 17] = [
+    b'C', b'Y', b'B', b'E', b'R', b'S', b'T', b'I', b'C', b'K', b' ',
+    b'(', b'+', b'X', b'F', b')', 0u8,
 ];
 const S_RESET: [u8; 19] = [
     b'[', b'R', b']', b' ', b'R', b'E', b'S', b'E', b'T', b' ', b'A', b'P',
@@ -697,10 +701,13 @@ fn draw_main_item(mmu: &Mmu, idx: u8, flags: u8) {
     } else if idx == 7u8 {
         video_x68k::menu_draw_char(rc(10u16, 1u16), cursor_ch, color);
         video_x68k::menu_draw_str(rc(10u16, 3u16), addr_of(S_INPUT_PFX[0u16]) as u32, color);
-        let inp_ptr: u32 = if input_x68k::is_cyberstick_active() {
+        let imode: u8 = input_x68k::input_mode();
+        let inp_ptr: u32 = if imode == input_x68k::INPUT_MODE_CYBER {
             addr_of(S_INPUT_CYBER[0u16]) as u32
-        } else {
+        } else if imode == input_x68k::INPUT_MODE_MOUSE {
             addr_of(S_INPUT_MOUSE[0u16]) as u32
+        } else {
+            addr_of(S_INPUT_JOYPAD[0u16]) as u32
         };
         video_x68k::menu_draw_str(rc(10u16, 20u16), inp_ptr, val_color);
     } else if idx == 8u8 {
@@ -775,7 +782,7 @@ pub fn run_menu(mmu: &mut Mmu, is_turbo: bool, render_div: u8) -> u8 {
             if sel <= 3u8 {
                 toggle_drive_wp(mmu, sel);
                 continue;
-            } else if sel >= 4u8 && sel <= 6u8 {
+            } else if sel >= 4u8 && sel <= 7u8 {
                 // Fall through to act = sel below
             } else {
                 continue;
@@ -849,7 +856,8 @@ pub fn run_menu(mmu: &mut Mmu, is_turbo: bool, render_div: u8) -> u8 {
             }
             draw_main_item(mmu, 6u8, if sel == 6u8 { 1u8 } else { 0u8 });
         } else if act == 7u8 {
-            let _ok: bool = input_x68k::reprobe_input();
+            let dir: i8 = if scan == 0x3Bu8 { -1i8 } else { 1i8 };
+            let _m: u8 = input_x68k::cycle_input_mode(dir);
             draw_main_item(mmu, 7u8, if sel == 7u8 { 1u8 } else { 0u8 });
         } else if act == 8u8 {
             result = MENU_RESET;
