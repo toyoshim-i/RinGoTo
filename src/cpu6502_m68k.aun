@@ -25,7 +25,8 @@ use super::mmu::Mmu;
 //   FAST_MEM[16..272]  (  0(a4)..1020(a4)): RD_PAGE_TBL[256]
 //   FAST_MEM[272..528] (  0(a5)..1020(a5)): WR_PAGE_TBL[256]
 //   FAST_MEM[528..784] (1024(a5)..2044(a5)): PC_DELTA_TBL[256] ((p<<8) - RD_PAGE_TBL[p], or 0 for slow)
-static mut FAST_MEM: [u32; 784];
+//   FAST_MEM[784]      (2048(a5)):          CTX_PB_BITS (&MMU.pb_bits for $C061-$C063 fast path)
+static mut FAST_MEM: [u32; 785];
 static mut DUMMY_WR_PAGE: [u8; 256];
 
 const CTX_AUN_A5: u16        = 0u16;  // -64(a4)
@@ -48,6 +49,7 @@ const CTX_WAIT_PHYS_PC: u16  = 15u16; // -4(a4): physical addr of ROM $FCA8 WAIT
 const RD_TBL_OFF: u16 = 16u16;
 const WR_TBL_OFF: u16 = 272u16;
 const PC_TBL_OFF: u16 = 528u16;
+const CTX_PB_BITS: u16 = 784u16; // 2048(a5)
 const SLOW_BIT: u32   = 0x80000000u32;
 
 pub fn flush_fast_c0ec() {
@@ -75,6 +77,7 @@ pub fn sync_ctx(mmu: &Mmu) {
     FAST_MEM[CTX_DIRTY_H1] = mmu.dirty_hires1_main_ptr();
     FAST_MEM[CTX_DIRTY_H2] = mmu.dirty_hires2_main_ptr();
     FAST_MEM[CTX_FLASH_ROWS] = mmu.flash_rows_ptr();
+    FAST_MEM[CTX_PB_BITS] = mmu.pb_bits_ptr();
 
     FAST_MEM[RD_TBL_OFF] = zp_base;
     FAST_MEM[RD_TBL_OFF +% 1u16] = zp_base +% 0x0100u32;
@@ -3636,10 +3639,28 @@ __c65_rd_slow:
             cmpi.w  #$C0EC, d0
             beq.s   __c65_rd_c0ec
             cmpi.w  #$C000, d0
-            bne     __c65_rd_bridge
+            beq.s   __c65_rd_c000
+            cmpi.w  #$C030, d0
+            beq.s   __c65_rd_zero
+            move.w  d0, d1
+            andi.w  #$FFF7, d1
+            cmpi.w  #$C061, d1
+            bcs     __c65_rd_bridge
+            cmpi.w  #$C063, d1
+            bhi     __c65_rd_bridge
+            movea.l 2048(a5), a1
+            subi.w  #$C061, d1
+            btst    d1, (a1)
+            beq.s   __c65_rd_zero
+            move.l  #$00000080, d1
+            rts
+__c65_rd_c000:
             movea.l -40(a4), a1
             moveq   #0, d1
             move.b  (a1), d1
+            rts
+__c65_rd_zero:
+            moveq   #0, d1
             rts
 __c65_rd_c0ec:
             move.l  -36(a4), d1
@@ -3745,6 +3766,8 @@ __c65_wr_16_same:
 __c65_wr_16_io:
             move.l  (sp)+, d1
 __c65_wr_slow:
+            cmpi.w  #$C030, d0
+            beq.s   __c65_wr_ret
             andi.l  #$0000FFFF, d0
             andi.l  #$000000FF, d1
             movem.l d0-d4/a0/a2-a6, -(sp)
