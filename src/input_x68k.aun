@@ -1,0 +1,322 @@
+// X68000 Game Input Driver for Apple II Game I/O ($C061-$C067, $C070).
+//
+// Priority & Device Mapping:
+// - Keyboard XF keys (always OR'd into Apple II pushbuttons):
+//     XF1 ($55) / XF3 ($57) -> PB0 ($C061, Open-Apple / Button 0)
+//     XF2 ($56) / XF4 ($58) -> PB1 ($C062, Solid-Apple / Button 1)
+//     XF5 ($59)             -> PB2 ($C063, Button 2)
+// - CyberStick (CZ-8NJ2 / compatible, standard non-extended 6-byte protocol on PPI Port 1):
+//     Auto-detected on startup and on menu [I] reprobe / menu close.
+//     Ch.1 -> GC0 (1X), Ch.0 -> GC1 (1Y), Ch.3 -> GC2 (2X), Ch.2 -> GC3 (2Y)
+//     A|A' -> PB0, B|B' -> PB1, C|D -> PB2
+// - Fallback when CyberStick is absent (Mouse + 2-Port Digital Joypads):
+//     Mouse (IOCS _MS_GETDT): relative (dx, dy) clamped 0..255 -> 1X/1Y, L -> PB0, R -> PB1
+//     Pad 1 (iocs::joyget(0)): D-pad -> 1X/1Y (0/128/255, snaps to 128 on release), B1 -> PB0, B2 -> PB1
+//     Pad 2 (iocs::joyget(1)): D-pad -> 2X/2Y (0/128/255), B1|B2 -> PB2
+
+use super::m68k::x68k::iocs;
+use super::mmu::Mmu;
+
+static mut CYBER_BUF: [u8; 6] = [0xFFu8, 0x88u8, 0x88u8, 0x00u8, 0x00u8, 0xFFu8];
+static mut CYBER_DETECTED: bool = false;
+static mut LAST_CYBER_AXES: u32 = 0x8080_8080u32;
+static mut LAST_CYBER_PB: u8 = 0u8;
+
+static mut MOUSE_X: u8 = 128u8;
+static mut MOUSE_Y: u8 = 128u8;
+static mut PAD1_MODE: bool = false;
+
+pub fn is_cyberstick_active() -> bool {
+    CYBER_DETECTED
+}
+
+#[inline(never)]
+fn iocs_ms_init() {
+    unsafe {
+        asm!(
+            "moveq #$70, d0\ntrap #15",
+            clobbers(d0)
+        );
+    }
+}
+
+#[inline(never)]
+fn iocs_ms_getdt() -> u32 {
+    let mut ret: u32 = 0u32;
+    unsafe {
+        asm!(
+            "moveq #$74, d0\ntrap #15",
+            out("d0") ret,
+            clobbers()
+        );
+    }
+    ret
+}
+
+// Standard non-extended CyberStick 6-byte (12-nibble) read over 8255 PPI Port 1 ($E9A001/$E9A007).
+// Uses PPI Control BSR ($08/$09 -> $E9A007) so ADPCM Port C bits 0..3 are never disturbed.
+// Returns 0 on success (6 bytes written to `res_ptr`), 1 on timeout (not connected / msx68k).
+#[inline(never)]
+fn read_cyberstick_raw(res_ptr: u32) -> u32 {
+    let mut err: u32 = 0u32;
+    unsafe {
+        asm!(
+            "
+            move.w  sr, -(sp)
+            movem.l d2-d6/a0-a1, -(sp)
+            ori.w   #$0700, sr
+            movea.l d0, a1
+            movea.l #$00E9A001, a0
+            move.w  #2400, d6
+            move.w  d6, d2
+            move.b  #$09, 6(a0)
+            move.b  #$08, 6(a0)
+            moveq   #7, d3
+__cs_req_hold:
+            tst.b   (a0)
+            dbra    d3, __cs_req_hold
+            move.b  #$09, 6(a0)
+            moveq   #5, d5
+__cs_byte_lp:
+__cs_lo_lh:
+            btst    #5, (a0)
+            dbeq    d2, __cs_lo_lh
+            addq.w  #1, d2
+            beq     __cs_timeout
+            move.w  d6, d2
+__cs_lo_ack:
+            btst    #6, (a0)
+            dbeq    d2, __cs_lo_ack
+            addq.w  #1, d2
+            beq     __cs_timeout
+            move.w  d6, d2
+            move.b  (a0), d3
+            lsl.b   #4, d3
+            andi.b  #$F0, d3
+__cs_hi_lh:
+            btst    #5, (a0)
+            dbne    d2, __cs_hi_lh
+            addq.w  #1, d2
+            beq     __cs_timeout
+            move.w  d6, d2
+__cs_hi_ack:
+            btst    #6, (a0)
+            dbeq    d2, __cs_hi_ack
+            addq.w  #1, d2
+            beq     __cs_timeout
+            move.w  d6, d2
+            move.b  (a0), d4
+            andi.b  #$0F, d4
+            or.b    d3, d4
+            move.b  d4, (a1)+
+            dbra    d5, __cs_byte_lp
+__cs_end_lh:
+            btst    #5, (a0)
+            dbeq    d2, __cs_end_lh
+            addq.w  #1, d2
+            beq     __cs_timeout
+            moveq   #0, d0
+            bra     __cs_return
+__cs_timeout:
+            moveq   #1, d0
+__cs_return:
+            move.b  #$09, 6(a0)
+            movem.l (sp)+, d2-d6/a0-a1
+            move.w  (sp)+, sr
+            ",
+            in("d0") res_ptr,
+            out("d0") err,
+            clobbers()
+        );
+    }
+    err
+}
+
+// Decode 4 analog axes from standard 6-byte CyberStick packet:
+//   Ch.0 = Main Y (GC1), Ch.1 = Main X (GC0), Ch.2 = Throttle Y (GC3), Ch.3 = Throttle X (GC2).
+// Returns packed (GC0<<24)|(GC1<<16)|(GC2<<8)|GC3.
+fn decode_cyber_axes(buf: &[u8]) -> u32 {
+    let y0: u8 = (buf[1u32] & 0xF0u8) | (buf[3u32] >> 4u8);
+    let x0: u8 = (buf[1u32] << 4u8) | (buf[3u32] & 0x0Fu8);
+    let y1: u8 = (buf[2u32] & 0xF0u8) | (buf[4u32] >> 4u8);
+    let x1: u8 = (buf[2u32] << 4u8) | (buf[4u32] & 0x0Fu8);
+    ((x0 as u32) << 24u32) | ((y0 as u32) << 16u32) | ((x1 as u32) << 8u32) | (y1 as u32)
+}
+
+// Decode buttons from CyberStick byte 0 (active-low: bit7=A|A', bit6=B|B', bit5=C, bit4=D).
+fn decode_cyber_buttons(b0: u8) -> u8 {
+    let inv: u8 = b0 ^ 0xFFu8;
+    let mut pb: u8 = 0u8;
+    if (inv & 0x80u8) != 0u8 {
+        pb = pb | 1u8;
+    }
+    if (inv & 0x40u8) != 0u8 {
+        pb = pb | 2u8;
+    }
+    if (inv & 0x30u8) != 0u8 {
+        pb = pb | 4u8;
+    }
+    pb
+}
+
+// Decode active-high inverted joyget byte into packed {x: u8, y: u8} (0/128/255).
+// X68000 joyget bits (after ^0xFF): bit0=Up, bit1=Down, bit2=Left, bit3=Right.
+fn decode_pad_xy(inv: u8) -> u16 {
+    let x: u8 = if (inv & 0x04u8) != 0u8 {
+        0u8
+    } else if (inv & 0x08u8) != 0u8 {
+        255u8
+    } else {
+        128u8
+    };
+    let y: u8 = if (inv & 0x01u8) != 0u8 {
+        0u8
+    } else if (inv & 0x02u8) != 0u8 {
+        255u8
+    } else {
+        128u8
+    };
+    {x, y}
+}
+
+fn clamp_u8_add_i8(base: u8, delta_u8: u8) -> u8 {
+    let d: i16 = if delta_u8 >= 0x80u8 {
+        (delta_u8 as i16) -% 256i16
+    } else {
+        delta_u8 as i16
+    };
+    let s: i16 = (base as i16) +% d;
+    if s < 0i16 {
+        0u8
+    } else if s > 255i16 {
+        255u8
+    } else {
+        s as u8
+    }
+}
+
+pub fn reprobe_input() -> bool {
+    MOUSE_X = 128u8;
+    MOUSE_Y = 128u8;
+    PAD1_MODE = false;
+    let ptr: u32 = addr_of(CYBER_BUF[0u16]) as u32;
+    let err: u32 = read_cyberstick_raw(ptr);
+    if err == 0u32 {
+        CYBER_DETECTED = true;
+        LAST_CYBER_AXES = decode_cyber_axes(&CYBER_BUF);
+        LAST_CYBER_PB = decode_cyber_buttons(CYBER_BUF[0u32]);
+    } else {
+        CYBER_DETECTED = false;
+        LAST_CYBER_AXES = 0x8080_8080u32;
+        LAST_CYBER_PB = 0u8;
+    }
+    CYBER_DETECTED
+}
+
+pub fn init_input() {
+    iocs_ms_init();
+    // Drain any initial mouse delta
+    let _d: u32 = iocs_ms_getdt();
+    let _ok: bool = reprobe_input();
+}
+
+pub fn drain_mouse() {
+    if !CYBER_DETECTED {
+        let _d: u32 = iocs_ms_getdt();
+    }
+}
+
+pub fn poll_input(mmu: &mut Mmu) {
+    // Keyboard XF1..XF5 buttons (always OR'd into PB0..PB2):
+    //   XF1 ($55) = group 10 bit 5 (0x20), XF2 ($56) = group 10 bit 6 (0x40),
+    //   XF3 ($57) = group 10 bit 7 (0x80), XF4 ($58) = group 11 bit 0 (0x01),
+    //   XF5 ($59) = group 11 bit 1 (0x02).
+    let g10: u8 = iocs::bitsns(10u8);
+    let g11: u8 = iocs::bitsns(11u8);
+    let mut pb: u8 = 0u8;
+    if (g10 & 0xA0u8) != 0u8 {
+        pb = pb | 1u8; // XF1 | XF3 -> PB0
+    }
+    if (g10 & 0x40u8) != 0u8 || (g11 & 0x01u8) != 0u8 {
+        pb = pb | 2u8; // XF2 | XF4 -> PB1
+    }
+    if (g11 & 0x02u8) != 0u8 {
+        pb = pb | 4u8; // XF5 -> PB2
+    }
+
+    if CYBER_DETECTED {
+        let ptr: u32 = addr_of(CYBER_BUF[0u16]) as u32;
+        if read_cyberstick_raw(ptr) == 0u32 {
+            LAST_CYBER_AXES = decode_cyber_axes(&CYBER_BUF);
+            LAST_CYBER_PB = decode_cyber_buttons(CYBER_BUF[0u32]);
+        }
+        mmu.set_game_io(LAST_CYBER_AXES, pb | LAST_CYBER_PB);
+        return;
+    }
+
+    // Fallback: Mouse (1X/1Y, L->PB0, R->PB1) + 2-Port Digital Joypads (Pad1->1X/1Y, Pad2->2X/2Y)
+    let ms: u32 = iocs_ms_getdt();
+    let dx_u8: u8 = (ms >> 24u32) as u8;
+    let dy_u8: u8 = (ms >> 16u32) as u8;
+    if dx_u8 != 0u8 || dy_u8 != 0u8 {
+        PAD1_MODE = false;
+        MOUSE_X = clamp_u8_add_i8(MOUSE_X, dx_u8);
+        MOUSE_Y = clamp_u8_add_i8(MOUSE_Y, dy_u8);
+    }
+    if (ms & 0x0000_FF00u32) != 0u32 {
+        pb = pb | 1u8; // Mouse Left -> PB0
+    }
+    if (ms & 0x0000_00FFu32) != 0u32 {
+        pb = pb | 2u8; // Mouse Right -> PB1
+    }
+
+    let j0: u8 = iocs::joyget(0u8) ^ 0xFFu8;
+    if (j0 & 0x0Fu8) != 0u8 {
+        PAD1_MODE = true;
+    }
+    if (j0 & 0x20u8) != 0u8 {
+        pb = pb | 1u8; // Pad 1 B1 -> PB0
+    }
+    if (j0 & 0x40u8) != 0u8 {
+        pb = pb | 2u8; // Pad 1 B2 -> PB1
+    }
+
+    let xy1: u16 = if PAD1_MODE {
+        decode_pad_xy(j0)
+    } else {
+        {MOUSE_X, MOUSE_Y}
+    };
+
+    let j1: u8 = iocs::joyget(1u8) ^ 0xFFu8;
+    let xy2: u16 = decode_pad_xy(j1);
+    if (j1 & 0x60u8) != 0u8 {
+        pb = pb | 4u8; // Pad 2 B1|B2 -> PB2
+    }
+
+    let axes: u32 = ((xy1 as u32) << 16u32) | (xy2 as u32);
+    mmu.set_game_io(axes, pb);
+}
+
+#[test]
+fn input_decode_cyberstick_and_pads() {
+    // CyberStick packet: Ch0(Y1)=0x12, Ch1(X1)=0x34, Ch2(Y2)=0x56, Ch3(X2)=0x78
+    // out[1]=0x13, out[2]=0x57, out[3]=0x24, out[4]=0x68
+    let pkt: [u8; 6] = [0x4Fu8, 0x13u8, 0x57u8, 0x24u8, 0x68u8, 0xFFu8];
+    let axes: u32 = decode_cyber_axes(&pkt);
+    // Expected packed (X1<<24)|(Y1<<16)|(X2<<8)|Y2 = 0x34_12_78_56
+    assert!(axes == 0x3412_7856u32);
+    // b0 = 0x4F -> inv = 0xB0 -> bit7 (A)=1, bit5 (C)=1, bit4 (D)=1 -> PB0 | PB2 = 5
+    assert!(decode_cyber_buttons(pkt[0u32]) == 0x05u8);
+    assert!(decode_cyber_buttons(0xFFu8) == 0x00u8);
+
+    // Pad decoding: idle=0 -> (128, 128); Left+Down (0x06) -> (0, 255); Right+Up (0x09) -> (255, 0)
+    assert!(decode_pad_xy(0x00u8) == 0x8080u16);
+    assert!(decode_pad_xy(0x06u8) == 0x00FFu16);
+    assert!(decode_pad_xy(0x09u8) == 0xFF00u16);
+
+    // Clamped signed mouse delta addition
+    assert!(clamp_u8_add_i8(128u8, 10u8) == 138u8);
+    assert!(clamp_u8_add_i8(128u8, 0xF6u8) == 118u8); // -10
+    assert!(clamp_u8_add_i8(250u8, 20u8) == 255u8);
+    assert!(clamp_u8_add_i8(5u8, 0xECu8) == 0u8); // -20
+}

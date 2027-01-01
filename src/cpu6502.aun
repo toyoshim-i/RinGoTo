@@ -1146,3 +1146,53 @@ fn slot7_prodos_and_smartport_6502() {
     assert!(CPU_TEST_MMU.read_u8(0x1200u16) == 0x77u8);
 }
 
+#[test]
+fn game_io_pread_and_buttons_6502() {
+    CPU_TEST_MMU.reset();
+    // Exact Apple II Monitor ROM PREAD ($FB1E) routine loaded at $0400:
+    //   LDA $C070 ; LDY #0 ; NOP ; NOP ; lp: LDA $C064,X ; BPL done ; INY ; BNE lp ; DEY ; done: RTS
+    let pread: [u8; 17] = [
+        0xADu8, 0x70u8, 0xC0u8,
+        0xA0u8, 0x00u8,
+        0xEAu8, 0xEAu8,
+        0xBDu8, 0x64u8, 0xC0u8,
+        0x10u8, 0x04u8,
+        0xC8u8,
+        0xD0u8, 0xF8u8,
+        0x88u8,
+        0x60u8,
+    ];
+    let mut i: u16 = 0u16;
+    while i < 17u16 {
+        CPU_TEST_MMU.write_u8(0x0400u16 +% i, pread[i]);
+        i = i +% 1u16;
+    }
+    // Caller at $0300: JSR $0400 ; JMP $0303
+    CPU_TEST_MMU.write_u8(0x0300u16, 0x20u8);
+    CPU_TEST_MMU.write_u8(0x0301u16, 0x00u8);
+    CPU_TEST_MMU.write_u8(0x0302u16, 0x04u8);
+    CPU_TEST_MMU.write_u8(0x0303u16, 0x4Cu8);
+    CPU_TEST_MMU.write_u8(0x0304u16, 0x03u8);
+    CPU_TEST_MMU.write_u8(0x0305u16, 0x03u8);
+
+    // Axes: X0=0, Y0=1, X1=128, Y1=255; Buttons: PB0=1, PB1=0, PB2=1
+    CPU_TEST_MMU.set_game_io(0x0001_80FFu32, 0x05u8);
+    assert!(CPU_TEST_MMU.read_u8(0xC061u16) == 0x80u8);
+    assert!(CPU_TEST_MMU.read_u8(0xC062u16) == 0x00u8);
+    assert!(CPU_TEST_MMU.read_u8(0xC063u16) == 0x80u8);
+    assert!(CPU_TEST_MMU.read_u8(0xC069u16) == 0x80u8);
+
+    let expected: [u8; 4] = [0u8, 1u8, 128u8, 255u8];
+    let mut cpu: Cpu6502 = Cpu6502::new();
+    let mut ch: u8 = 0u8;
+    while ch < 4u8 {
+        cpu.pc = 0x0300u16;
+        cpu.sp = 0xFDu8;
+        cpu.x = ch;
+        cpu.y = 0xAAu8;
+        let _u: u16 = cpu.run_slice(&mut CPU_TEST_MMU, 3200i16);
+        assert!(cpu.pc == 0x0303u16);
+        assert!(cpu.y == expected[ch as u32]);
+        ch = ch +% 1u8;
+    }
+}
