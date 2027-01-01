@@ -1,6 +1,7 @@
 // Disk II controller: 4-phase stepper (half-track), lazy-evaluated nibble
-// rotation with 32-cycle latch window, 4-track-per-drive LRU passthrough cache
-// backed by Human68k DOS file handles, and 6-and-2 nibblizer / denibblizer.
+// rotation with 32-cycle latch window, authentic 1.0s hardware motor-off delay,
+// 8-track-per-drive LRU passthrough cache backed by Human68k DOS file handles,
+// and 6-and-2 nibblizer / denibblizer.
 
 use super::m68k::x68k::dos;
 
@@ -9,22 +10,25 @@ pub const NUM_TRACKS: u16 = 35u16;
 pub const TRACK_RAW_BYTES: u32 = 4096u32;      // 16 * 256
 pub const DSK_IMAGE_BYTES: u32 = 143360u32;    // 35 * 16 * 256
 pub const CYCLES_PER_NIBBLE_SHIFT: u32 = 5u32; // 32 cycles per nibble
+pub const MOTOR_OFF_DELAY_CYCLES: u32 = 1020484u32; // ~1.0s Disk II hardware off-delay
 pub const MAX_HALF_TRACK: u8 = 69u8;           // 35 tracks * 2 - 1
 pub const TRACK_UNLOADED: u8 = 0xFFu8;
-pub const CACHE_WAYS: u8 = 4u8;
+pub const CACHE_WAYS: u8 = 8u8;
 
-// Precomputed byte offsets for the 8 cache slots (4 ways * 2 drives, 6656 B each).
-const SLOT_OFFSETS: [u32; 8] = [
+// Precomputed byte offsets for the 16 cache slots (8 ways * 2 drives, 6656 B each).
+const SLOT_OFFSETS: [u32; 16] = [
     0u32, 6656u32, 13312u32, 19968u32,
     26624u32, 33280u32, 39936u32, 46592u32,
+    53248u32, 59904u32, 66560u32, 73216u32,
+    79872u32, 86528u32, 93184u32, 99840u32,
 ];
 
-// 8-slot nibble track cache (4 ways per drive * 6,656 B = 53,248 B in .bss).
-// Pool 0 uses slots 0..3; Pool 1 uses slots 4..7.
-static mut DISK_CACHE: [u8; 53248];
-static mut CACHE_TRACK: [u8; 8] = [0xFFu8; 8];
-static mut CACHE_DIRTY: [u8; 8] = [0u8; 8];
-static mut CACHE_LRU: [u32; 8] = [0u32; 8];
+// 16-slot nibble track cache (8 ways per drive * 6,656 B = 106,496 B in .bss).
+// Pool 0 uses slots 0..7; Pool 1 uses slots 8..15.
+static mut DISK_CACHE: [u8; 106496];
+static mut CACHE_TRACK: [u8; 16] = [0xFFu8; 16];
+static mut CACHE_DIRTY: [u8; 16] = [0u8; 16];
+static mut CACHE_LRU: [u32; 16] = [0u32; 16];
 static mut CACHE_CLOCK: u32 = 1u32;
 
 // Shared 4KB raw track I/O staging buffer + 6-and-2 sector scratch buffers (kept static to bound stack usage).
@@ -36,6 +40,7 @@ static mut NIB_TMP: [u8; 343];
 static mut SLOT6_DISK2: Disk2Ctrl = Disk2Ctrl {
     base_cycle: 0u32,
     last_read_nibble_tick: 0u32,
+    motor_off_deadline: 0u32,
     handle0: -1i32,
     handle1: -1i32,
     base_pos: 0u16,
@@ -43,6 +48,7 @@ static mut SLOT6_DISK2: Disk2Ctrl = Disk2Ctrl {
     half_track1: 0u8,
     phase_mask: 0u8,
     motor_on: false,
+    motor_off_pending: false,
     drive_sel: 0u8,
     q6: false,
     q7: false,
@@ -58,14 +64,14 @@ static mut SLOT6_DISK2: Disk2Ctrl = Disk2Ctrl {
     cached_track0: 0xFFu8,
     cached_track1: 0xFFu8,
     active_slot0: 0u8,
-    active_slot1: 4u8,
+    active_slot1: 8u8,
     latch: 0u8,
 };
 
 pub fn slot6_reset() {
     SLOT6_DISK2 = Disk2Ctrl::new();
     let mut s: u16 = 0u16;
-    while s < 8u16 {
+    while s < 16u16 {
         CACHE_TRACK[s] = TRACK_UNLOADED;
         CACHE_DIRTY[s] = 0u8;
         CACHE_LRU[s] = 0u32;
@@ -124,7 +130,7 @@ pub fn slot6_read_c0ec(now_cycle: u32) -> u8 {
 }
 
 pub fn slot6_c0ec_track_ptr() -> u32 {
-    if !SLOT6_DISK2.motor_on || SLOT6_DISK2.q7 || SLOT6_DISK2.q6 {
+    if !SLOT6_DISK2.motor_on || SLOT6_DISK2.motor_off_pending || SLOT6_DISK2.q7 || SLOT6_DISK2.q6 {
         return 0u32;
     }
     let is_d0: bool = SLOT6_DISK2.drive_sel == 0u8;
@@ -494,6 +500,7 @@ pub fn detect_prodos_order(track0: &[u8; 4096]) -> bool {
 pub struct Disk2Ctrl {
     base_cycle: u32,
     last_read_nibble_tick: u32,
+    motor_off_deadline: u32,
     handle0: i32,
     handle1: i32,
     base_pos: u16,
@@ -501,6 +508,7 @@ pub struct Disk2Ctrl {
     half_track1: u8,
     phase_mask: u8,
     motor_on: bool,
+    motor_off_pending: bool,
     drive_sel: u8,
     q6: bool,
     q7: bool,
@@ -518,13 +526,12 @@ pub struct Disk2Ctrl {
     active_slot0: u8,
     active_slot1: u8,
     latch: u8,
-    _pad: u8,
 }
 
 fn clear_pool_cache(pool: u8) {
-    let base: u16 = (pool as u16) << 2u16;
+    let base: u16 = (pool as u16) << 3u16;
     let mut i: u16 = 0u16;
-    while i < 4u16 {
+    while i < 8u16 {
         let s: u16 = base +% i;
         CACHE_TRACK[s] = TRACK_UNLOADED;
         CACHE_DIRTY[s] = 0u8;
@@ -538,6 +545,7 @@ impl Disk2Ctrl {
         Self {
             base_cycle: 0u32,
             last_read_nibble_tick: 0u32,
+            motor_off_deadline: 0u32,
             handle0: -1i32,
             handle1: -1i32,
             base_pos: 0u16,
@@ -545,6 +553,7 @@ impl Disk2Ctrl {
             half_track1: 0u8,
             phase_mask: 0u8,
             motor_on: false,
+            motor_off_pending: false,
             drive_sel: 0u8,
             q6: false,
             q7: false,
@@ -560,9 +569,8 @@ impl Disk2Ctrl {
             cached_track0: TRACK_UNLOADED,
             cached_track1: TRACK_UNLOADED,
             active_slot0: 0u8,
-            active_slot1: 4u8,
+            active_slot1: 8u8,
             latch: 0u8,
-            _pad: 0u8,
         }
     }
 
@@ -574,7 +582,7 @@ impl Disk2Ctrl {
             self.wp0 = wp;
             self.inserted0 = handle >= 0i32;
             self.cached_track0 = TRACK_UNLOADED;
-            self.active_slot0 = self.buf0 << 2u8;
+            self.active_slot0 = self.buf0 << 3u8;
             clear_pool_cache(self.buf0);
         } else {
             self.handle1 = handle;
@@ -582,7 +590,7 @@ impl Disk2Ctrl {
             self.wp1 = wp;
             self.inserted1 = handle >= 0i32;
             self.cached_track1 = TRACK_UNLOADED;
-            self.active_slot1 = self.buf1 << 2u8;
+            self.active_slot1 = self.buf1 << 3u8;
             clear_pool_cache(self.buf1);
         }
         self.has_read = false;
@@ -592,7 +600,7 @@ impl Disk2Ctrl {
         if drive == 0u8 {
             self.inserted0 = inserted;
             if inserted && self.handle0 < 0i32 {
-                let s: u8 = self.buf0 << 2u8;
+                let s: u8 = self.buf0 << 3u8;
                 self.active_slot0 = s;
                 self.cached_track0 = 0u8;
                 CACHE_TRACK[s as u16] = 0u8;
@@ -600,7 +608,7 @@ impl Disk2Ctrl {
         } else {
             self.inserted1 = inserted;
             if inserted && self.handle1 < 0i32 {
-                let s: u8 = self.buf1 << 2u8;
+                let s: u8 = self.buf1 << 3u8;
                 self.active_slot1 = s;
                 self.cached_track1 = 0u8;
                 CACHE_TRACK[s as u16] = 0u8;
@@ -661,9 +669,9 @@ impl Disk2Ctrl {
     #[cold]
     fn flush_drive(&mut self, drive: u8) {
         let pool: u8 = if drive == 0u8 { self.buf0 } else { self.buf1 };
-        let base: u8 = pool << 2u8;
+        let base: u8 = pool << 3u8;
         let mut i: u8 = 0u8;
-        while i < 4u8 {
+        while i < 8u8 {
             let slot: u8 = base +% i;
             if CACHE_DIRTY[slot as u16] != 0u8 {
                 self.flush_slot(drive, slot);
@@ -715,11 +723,13 @@ impl Disk2Ctrl {
         self.flush_drive(1u8);
         self.base_cycle = 0u32;
         self.last_read_nibble_tick = 0u32;
+        self.motor_off_deadline = 0u32;
         self.base_pos = 0u16;
         self.half_track0 = 0u8;
         self.half_track1 = 0u8;
         self.phase_mask = 0u8;
         self.motor_on = false;
+        self.motor_off_pending = false;
         self.drive_sel = 0u8;
         self.q6 = false;
         self.q7 = false;
@@ -744,14 +754,14 @@ impl Disk2Ctrl {
         let drive: u8 = self.drive_sel;
         let is_d0: bool = drive == 0u8;
         let pool: u8 = if is_d0 { self.buf0 } else { self.buf1 };
-        let base: u8 = pool << 2u8;
+        let base: u8 = pool << 3u8;
 
-        // Check all 4 ways in this drive's cache pool for a hit
+        // Check all 8 ways in this drive's cache pool for a hit
         let mut hit: u8 = 0xFFu8;
         let mut victim: u8 = base;
         let mut min_lru: u32 = 0xFFFFFFFFu32;
         let mut w: u8 = 0u8;
-        while w < 4u8 {
+        while w < 8u8 {
             let s: u8 = base +% w;
             let su: u16 = s as u16;
             let ct: u8 = CACHE_TRACK[su];
@@ -816,6 +826,20 @@ impl Disk2Ctrl {
 
     pub fn is_motor_on(&self) -> bool {
         self.motor_on
+    }
+
+    // Complete pending 1.0s Disk II motor-off delay once `now_cycle` reaches `motor_off_deadline`.
+    #[inline(always)]
+    fn check_motor_timeout(&mut self, now_cycle: u32) {
+        if unlikely(self.motor_off_pending) {
+            if (now_cycle -% self.motor_off_deadline) < 0x8000_0000u32 {
+                if self.motor_on {
+                    self.normalize_rotation(self.motor_off_deadline);
+                    self.motor_on = false;
+                }
+                self.motor_off_pending = false;
+            }
+        }
     }
 
     // Advance lazy rotation state without 32-bit multiply/divide.
@@ -898,12 +922,19 @@ impl Disk2Ctrl {
         }
         match r {
             8u8 => {
-                self.normalize_rotation(now_cycle);
-                self.motor_on = false;
-                // Flush dirty tracks back to backing image when motor stops
+                self.check_motor_timeout(now_cycle);
+                // Flush dirty tracks immediately on $C0E8 for data safety, while honoring
+                // real Disk II hardware's ~1.0s monostable motor-off spin-down delay so
+                // DOS 3.3 / ProDOS RWTS skips redundant 0.5-1.0s motor spin-up loops.
                 self.flush_drive(self.drive_sel);
+                if self.motor_on && !self.motor_off_pending {
+                    self.motor_off_pending = true;
+                    self.motor_off_deadline = now_cycle +% MOTOR_OFF_DELAY_CYCLES;
+                }
             }
             9u8 => {
+                self.check_motor_timeout(now_cycle);
+                self.motor_off_pending = false;
                 if !self.motor_on {
                     self.base_cycle = now_cycle;
                     self.has_read = false;
@@ -921,6 +952,7 @@ impl Disk2Ctrl {
     }
 
     fn commit_write_nibble(&mut self, now_cycle: u32) {
+        self.check_motor_timeout(now_cycle);
         let is_d0: bool = self.drive_sel == 0u8;
         let ins: bool = if is_d0 { self.inserted0 } else { self.inserted1 };
         let wp: bool = if is_d0 { self.wp0 } else { self.wp1 };
@@ -935,67 +967,62 @@ impl Disk2Ctrl {
         CACHE_DIRTY[slot as u16] = 1u8;
     }
 
+    #[hot]
+    fn read_data_nibble(&mut self, now_cycle: u32) -> u8 {
+        self.check_motor_timeout(now_cycle);
+        let is_d0: bool = self.drive_sel == 0u8;
+        let ins: bool = if is_d0 { self.inserted0 } else { self.inserted1 };
+        if unlikely(!ins) {
+            return 0xFFu8;
+        }
+        if unlikely(!self.motor_on) {
+            // Platter stopped: return constant latch so DOS 3.3 CMP $C08C,X detects motor off.
+            return self.latch;
+        }
+        let track: u8 = (if is_d0 { self.half_track0 } else { self.half_track1 }) >> 1u8;
+        self.ensure_track_loaded(track);
+        let pos: u32 = self.advance_rotation(now_cycle) as u32;
+        let slot: u8 = if is_d0 { self.active_slot0 } else { self.active_slot1 };
+        let nib: u8 = DISK_CACHE[SLOT_OFFSETS[slot as u16] +% pos];
+        if self.has_read {
+            self.latch = nib & 0x7Fu8;
+        } else {
+            self.has_read = true;
+            self.latch = nib;
+        }
+        self.latch
+    }
+
     // Fast path for $C0EC (Q6L) polling loop: skips access_switch match and getter calls.
     #[hot]
     pub fn read_c0ec_fast(&mut self, now_cycle: u32) -> u8 {
         self.q6 = false;
         if likely(!self.q7) {
-            let is_d0: bool = self.drive_sel == 0u8;
-            let ins: bool = if is_d0 { self.inserted0 } else { self.inserted1 };
-            if unlikely(!ins) {
-                return 0xFFu8;
-            }
-            let track: u8 = (if is_d0 { self.half_track0 } else { self.half_track1 }) >> 1u8;
-            self.ensure_track_loaded(track);
-            let pos: u32 = self.advance_rotation(now_cycle) as u32;
-            let slot: u8 = if is_d0 { self.active_slot0 } else { self.active_slot1 };
-            let nib: u8 = DISK_CACHE[SLOT_OFFSETS[slot as u16] +% pos];
-            if self.has_read {
-                self.latch = nib & 0x7Fu8;
-            } else {
-                self.has_read = true;
-                self.latch = nib;
-            }
-            return self.latch;
+            return self.read_data_nibble(now_cycle);
         }
         self.commit_write_nibble(now_cycle);
         0u8
     }
 
     // Read from Slot 6 I/O ($C0E0-$C0EF).
+    // Only $C0EC (Q6L) reads/loads track data; stepper/motor/drive switches ($C0E0-$C0EA)
+    // must never trigger phantom track loads while seeking across intermediate tracks!
     #[hot]
     pub fn read_io(&mut self, reg: u8, now_cycle: u32) -> u8 {
         self.access_switch(reg, now_cycle);
-        if (reg & 1u8) != 0u8 {
+        let r: u8 = reg & 0x0Fu8;
+        if r == 0x0Cu8 {
+            if likely(!self.q7) {
+                return self.read_data_nibble(now_cycle);
+            }
+            self.commit_write_nibble(now_cycle);
             return 0u8;
         }
-        let is_d0: bool = self.drive_sel == 0u8;
-        if likely(!self.q7) {
-            if unlikely(self.q6) {
-                // Q6H + Q7L: sense write-protect status in bit 7
-                let wp: bool = if is_d0 { self.wp0 } else { self.wp1 };
-                return if wp { 0x80u8 } else { 0x00u8 };
-            }
-            // Q6L + Q7L: read next nibble from active drive
-            let ins: bool = if is_d0 { self.inserted0 } else { self.inserted1 };
-            if unlikely(!ins) {
-                return 0xFFu8;
-            }
-            let track: u8 = (if is_d0 { self.half_track0 } else { self.half_track1 }) >> 1u8;
-            self.ensure_track_loaded(track);
-            let pos: u32 = self.advance_rotation(now_cycle) as u32;
-            let slot: u8 = if is_d0 { self.active_slot0 } else { self.active_slot1 };
-            let nib: u8 = DISK_CACHE[SLOT_OFFSETS[slot as u16] +% pos];
-            if self.has_read {
-                self.latch = nib & 0x7Fu8;
-            } else {
-                self.has_read = true;
-                self.latch = nib;
-            }
-            return self.latch;
-        } else if !self.q6 {
-            // Q7H + Q6L: shift out latched write nibble to track
-            self.commit_write_nibble(now_cycle);
+        if r == 0x0Eu8 && self.q6 {
+            // Q6H + Q7L: sense write-protect status in bit 7
+            let is_d0: bool = self.drive_sel == 0u8;
+            let wp: bool = if is_d0 { self.wp0 } else { self.wp1 };
+            return if wp { 0x80u8 } else { 0x00u8 };
         }
         0u8
     }
@@ -1072,7 +1099,8 @@ fn disk2_6and2_roundtrip_and_lazy_rotation() {
 fn disk2_two_drives_write_and_swap() {
     slot6_reset();
     DISK_CACHE[SLOT_OFFSETS[0u16]] = 0xD5u8;
-    DISK_CACHE[SLOT_OFFSETS[4u16]] = 0xAAu8;
+    DISK_CACHE[SLOT_OFFSETS[0u16] +% 1u32] = 0xAAu8;
+    DISK_CACHE[SLOT_OFFSETS[8u16]] = 0xAAu8;
     slot6_set_inserted(0u8, true);
     slot6_set_inserted(1u8, true);
     slot6_set_write_protect(0u8, true);
@@ -1089,6 +1117,35 @@ fn disk2_two_drives_write_and_swap() {
     let r1: u8 = slot6_read_io(12u8, 0u32); // Q6L + Q7L
     assert!(r1 == 0xD5u8);
 
+    // Stepper phase OFF ($C0E0/$C0E2/$C0E4/$C0E6) must NOT trigger phantom load_track_miss!
+    let clk_before: u32 = CACHE_CLOCK;
+    let _p1on: u8 = slot6_read_io(3u8, 10u32);
+    let _p0off: u8 = slot6_read_io(0u8, 14u32);
+    let _p2on: u8 = slot6_read_io(5u8, 20u32);
+    let _p1off: u8 = slot6_read_io(2u8, 24u32);
+    assert!(CACHE_CLOCK == clk_before);
+    // Step back to Track 0
+    let _p1b: u8 = slot6_read_io(3u8, 28u32);
+    let _p0b: u8 = slot6_read_io(1u8, 32u32);
+
+    // Motor-off 1.0s hardware delay: $C0E8 keeps platter spinning until +1,020,484 cycles
+    let _moff: u8 = slot6_read_io(8u8, 16u32);
+    assert!(slot6_is_motor_on());
+    // Still spinning 16 cycles later (t=32 -> pos=1 -> 0xAA): consecutive reads see MSB toggle (0xAA -> 0x2A)
+    let d_a: u8 = slot6_read_io(12u8, 32u32);
+    let d_b: u8 = slot6_read_io(12u8, 42u32);
+    assert!(d_a == 0xAAu8 && d_b == 0x2Au8);
+    // After 1.0s deadline passes, motor stops and $C0EC returns constant latch
+    let _stop: u8 = slot6_read_io(12u8, 16u32 +% MOTOR_OFF_DELAY_CYCLES +% 64u32);
+    assert!(!slot6_is_motor_on());
+    let s_a: u8 = slot6_read_io(12u8, 16u32 +% MOTOR_OFF_DELAY_CYCLES +% 128u32);
+    let s_b: u8 = slot6_read_io(12u8, 16u32 +% MOTOR_OFF_DELAY_CYCLES +% 200u32);
+    assert!(s_a == s_b);
+
+    // Re-enable motor for swap & write test
+    let _mon2: u8 = slot6_read_io(9u8, 0u32);
+    SLOT6_DISK2.base_pos = 0u16;
+
     // Swap drives: Drive 1 now has Pool 1 (0xAA, writable), Drive 2 has Pool 0 (0xD5, WP)
     slot6_swap_drives();
     let _q6h2: u8 = slot6_read_io(13u8, 32u32);
@@ -1097,10 +1154,10 @@ fn disk2_two_drives_write_and_swap() {
     let r_after: u8 = slot6_read_io(12u8, 0u32);
     assert!(r_after == 0xAAu8);
 
-    // Write 0x96 to Drive 1 (currently Pool 1 slot 4) at cycle 0
+    // Write 0x96 to Drive 1 (currently Pool 1 slot 8) at cycle 0
     slot6_write_io(15u8, 0u8, 0u32);   // Q7H (write mode)
     slot6_write_io(13u8, 0x96u8, 0u32); // Q6H (load latch = 0x96)
     let _c: u8 = slot6_read_io(12u8, 0u32); // Q6L (shift out to track)
-    assert!(DISK_CACHE[SLOT_OFFSETS[4u16]] == 0x96u8);
+    assert!(DISK_CACHE[SLOT_OFFSETS[8u16]] == 0x96u8);
     assert!(DISK_CACHE[SLOT_OFFSETS[0u16]] == 0xD5u8); // Drive 2 untouched
 }
