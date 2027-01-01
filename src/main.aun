@@ -7,6 +7,7 @@ target x68000 : m68k {
 mod m68k {
     include!("../third_party/aun/lib/m68k/mod.aun");
 }
+mod audio_x68k;
 mod cpu6502;
 mod cpu6502_m68k;
 mod disk2;
@@ -614,6 +615,7 @@ pub fn main() -> u16 {
     video_x68k::init_video_luts();
     video_x68k::show_text_page();
     input_x68k::init_input();
+    audio_x68k::init_audio();
 
     let use_vsync_irq: bool = vsync_x68k::vsync_start();
 
@@ -689,6 +691,7 @@ pub fn main() -> u16 {
         }
 
         input_x68k::poll_input(&mut MMU);
+        audio_x68k::on_vsync(CPU.total_cycles);
 
         // OPT.1 (key matrix group 14, bit 2 = scancode $72) opens TVRAM overlay menu;
         // ESC ($1B) passes straight through to the Apple II!
@@ -697,6 +700,7 @@ pub fn main() -> u16 {
         prev_opt1 = opt1_now;
         if unlikely(open_menu) {
             cpu6502_m68k::flush_fast_c0ec();
+            audio_x68k::silence();
             let act: u8 = menu_x68k::run_menu(&mut MMU, sync_mode == SyncMode::Turbo, render_div);
             input_x68k::drain_mouse();
             prev_opt1 = (iocs::bitsns(14u8) & 0x04u8) != 0u8;
@@ -710,6 +714,7 @@ pub fn main() -> u16 {
             if act == menu_x68k::MENU_QUIT {
                 break;
             } else if act == menu_x68k::MENU_RESET {
+                audio_x68k::silence();
                 MMU.cold_reset();
                 video_x68k::show_text_page();
                 CPU.total_cycles = 0u32;
@@ -757,8 +762,9 @@ pub fn main() -> u16 {
         }
     }
 
-    // Unregister VSYNC ISR, restore PPI Pin 8 & HRL, return to user mode, flush/close disks, free DMA buf
+    // Unregister VSYNC ISR, silence OPM, restore PPI Pin 8 & HRL, return to user mode, flush/close disks, free DMA buf
     vsync_x68k::vsync_stop();
+    audio_x68k::shutdown_audio();
     input_x68k::shutdown_input();
     video_x68k::restore_crtc_hrl();
     if old_ssp >= 0i32 {

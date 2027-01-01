@@ -1,6 +1,7 @@
 // Apple II / IIe MMU (128KB physical RAM: Main 64KB + Aux 64KB), Language Card
 // ($C080-$C08F 2-read write-enable state machine), soft switches, and dirty tracking.
 
+use super::audio_x68k;
 use super::disk2;
 use super::prodos_hd;
 use super::video_dirty::{
@@ -1119,13 +1120,14 @@ __mmu_clr_ram_lp:
                 _ => 0u8,
             };
         }
+        // Speaker toggle ($C030-$C03F)
+        if (reg & 0xF0u8) == 0x30u8 {
+            self.sw.speaker_toggles = self.sw.speaker_toggles +% 1u32;
+            audio_x68k::on_c030(self.disk_cycle);
+            return 0u8;
+        }
         match reg {
             0x00u8 => self.sw.key_latch,
-            // Speaker toggle
-            0x30u8 => {
-                self.sw.speaker_toggles = self.sw.speaker_toggles +% 1u32;
-                0u8
-            }
             // Video soft switches
             0x50u8 => { self.sw.text = false; 0u8 }
             0x51u8 => { self.sw.text = true; 0u8 }
@@ -1210,8 +1212,13 @@ __mmu_clr_ram_lp:
             }
             return;
         }
+        // Speaker toggle ($C030-$C03F)
+        if (reg & 0xF0u8) == 0x30u8 {
+            self.sw.speaker_toggles = self.sw.speaker_toggles +% 1u32;
+            audio_x68k::on_c030(self.disk_cycle);
+            return;
+        }
         match reg {
-            0x30u8 => { self.sw.speaker_toggles = self.sw.speaker_toggles +% 1u32; }
             0x50u8 => { self.sw.text = false; }
             0x51u8 => { self.sw.text = true; }
             0x52u8 => { self.sw.mixed = false; }
