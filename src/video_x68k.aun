@@ -731,32 +731,61 @@ pub fn menu_close_overlay() {
     VICON_R2 = PREV_VICON_R2;
 }
 
-pub fn menu_draw_char(row: u16, col: u16, ch: u8, color: u8) {
-    if row >= 24u16 || col >= 48u16 {
+// Word-aligned scratch buffer for X68000 IOCS _FNTGET ($19, size=8):
+//   [0..2]=xl (8 or 16), [2..4]=yl (16), [4..36]=bitmap (16B ANK or 32B Kanji).
+#[align(4)]
+static mut MENU_FNTBUF: [u8; 40];
+
+#[inline(never)]
+fn iocs_fntget_8(code: u16, buf_ptr: u32) {
+    let d1_val: u32 = 0x0008_0000u32 | (code as u32);
+    unsafe {
+        asm!(
+            "moveq #$19, d0\ntrap #15",
+            in("d1") d1_val,
+            in("a1") buf_ptr,
+            clobbers(d0, d1, a1)
+        );
+    }
+}
+
+fn is_sjis_lead(b: u8) -> bool {
+    (b >= 0x81u8 && b <= 0x9Fu8) || (b >= 0xE0u8 && b <= 0xFCu8)
+}
+
+fn is_sjis_trail(b: u8) -> bool {
+    (b >= 0x40u8 && b <= 0x7Eu8) || (b >= 0x80u8 && b <= 0xFCu8)
+}
+
+// Draw a single 8x16 ANK character at packed `row_col = (row << 8) | col` (row 0..15, col 0..47).
+// Packed into 3 scalar args to satisfy aun#1058 guard.
+pub fn menu_draw_char(row_col: u16, ch: u8, color: u8) {
+    let row: u16 = row_col >> 8u16;
+    let col: u16 = row_col & 0x00FFu16;
+    if row >= 16u16 || col >= 48u16 {
         return;
     }
-    let mut c: u8 = ch;
-    if c >= b'a' && c <= b'z' {
-        c = c -% 32u8;
-    }
-    let glyph_idx: u16 = if c >= 0x20u8 && c <= 0x5Fu8 {
-        (c -% 0x20u8) as u16
-    } else if c == b'\\' {
-        (b'/' -% 0x20u8) as u16
-    } else if c == b'_' {
-        (b'-' -% 0x20u8) as u16
-    } else {
-        0u16
-    };
-    let font_off: u16 = glyph_idx << 3u16;
-    let y0: u32 = 8u32 +% (((row << 3u16) +% (row << 1u16)) as u32);
+    let y0: u32 = (row as u32) << 4u32;
     let col32: u32 = col as u32;
     let p0_on: bool = (color & 1u8) != 0u8;
     let p1_on: bool = (color & 2u8) != 0u8;
 
+    if ch == b' ' {
+        let mut dy: u32 = 0u32;
+        while dy < 16u32 {
+            let addr: u32 = ((y0 +% dy) << 7u32) +% col32;
+            TVRAM_P0[addr] = 0u8;
+            TVRAM_P1[addr] = 0u8;
+            dy = dy +% 1u32;
+        }
+        return;
+    }
+
+    let c: u8 = if ch == b'\\' { b'/' } else { ch };
+    iocs_fntget_8(c as u16, addr_of(MENU_FNTBUF[0u16]) as u32);
     let mut dy: u32 = 0u32;
-    while dy < 8u32 {
-        let bits: u8 = FONT_5X7[font_off +% (dy as u16)] << 2u8;
+    while dy < 16u32 {
+        let bits: u8 = MENU_FNTBUF[4u32 +% dy];
         let addr: u32 = ((y0 +% dy) << 7u32) +% col32;
         TVRAM_P0[addr] = if p0_on { bits } else { 0u8 };
         TVRAM_P1[addr] = if p1_on { bits } else { 0u8 };
@@ -764,27 +793,76 @@ pub fn menu_draw_char(row: u16, col: u16, ch: u8, color: u8) {
     }
 }
 
-pub fn menu_draw_str(row: u16, col: u16, ptr: u32, color: u8) {
+fn menu_draw_kanji(row_col: u16, sjis: u16, color: u8) {
+    let row: u16 = row_col >> 8u16;
+    let col: u16 = row_col & 0x00FFu16;
+    if row >= 16u16 || col +% 1u16 >= 48u16 {
+        return;
+    }
+    iocs_fntget_8(sjis, addr_of(MENU_FNTBUF[0u16]) as u32);
+    let y0: u32 = (row as u32) << 4u32;
+    let col32: u32 = col as u32;
+    let p0_on: bool = (color & 1u8) != 0u8;
+    let p1_on: bool = (color & 2u8) != 0u8;
+
+    let mut dy: u32 = 0u32;
+    while dy < 16u32 {
+        let off: u32 = 4u32 +% (dy << 1u32);
+        let b0: u8 = MENU_FNTBUF[off];
+        let b1: u8 = MENU_FNTBUF[off +% 1u32];
+        let addr: u32 = ((y0 +% dy) << 7u32) +% col32;
+        TVRAM_P0[addr] = if p0_on { b0 } else { 0u8 };
+        TVRAM_P1[addr] = if p1_on { b0 } else { 0u8 };
+        TVRAM_P0[addr +% 1u32] = if p0_on { b1 } else { 0u8 };
+        TVRAM_P1[addr +% 1u32] = if p1_on { b1 } else { 0u8 };
+        dy = dy +% 1u32;
+    }
+}
+
+// Draw NUL-terminated Shift-JIS / ANK string at `row_col = (row << 8) | col`,
+// stopping at `max_col` (exclusive). `color_end = ((color as u16) << 8) | (end_col as u16)`.
+pub fn menu_draw_str_lim(row_col: u16, ptr: u32, color_end: u16) {
+    let row: u16 = row_col >> 8u16;
+    let mut c: u16 = row_col & 0x00FFu16;
+    let color: u8 = (color_end >> 8u16) as u8;
+    let end_col: u16 = color_end & 0x00FFu16;
+    let limit: u16 = if end_col > 48u16 { 48u16 } else { end_col };
     let mut i: u32 = 0u32;
-    let mut c: u16 = col;
-    while c < 48u16 {
+    while c < limit {
         let ch: u8 = super::m68k::mem::read_u8(ptr +% i);
         if ch == 0u8 {
             break;
         }
-        menu_draw_char(row, c, ch, color);
+        if is_sjis_lead(ch) {
+            let ch2: u8 = super::m68k::mem::read_u8(ptr +% i +% 1u32);
+            if is_sjis_trail(ch2) {
+                if c +% 1u16 >= limit {
+                    break;
+                }
+                let sjis: u16 = ((ch as u16) << 8u16) | (ch2 as u16);
+                menu_draw_kanji((row << 8u16) | c, sjis, color);
+                i = i +% 2u32;
+                c = c +% 2u16;
+                continue;
+            }
+        }
+        menu_draw_char((row << 8u16) | c, ch, color);
         i = i +% 1u32;
         c = c +% 1u16;
     }
 }
 
+pub fn menu_draw_str(row_col: u16, ptr: u32, color: u8) {
+    menu_draw_str_lim(row_col, ptr, ((color as u16) << 8u16) | 48u16);
+}
+
 pub fn menu_clear_row(row: u16) {
-    if row >= 24u16 {
+    if row >= 16u16 {
         return;
     }
-    let y0: u32 = 8u32 +% (((row << 3u16) +% (row << 1u16)) as u32);
+    let y0: u32 = (row as u32) << 4u32;
     let mut dy: u32 = 0u32;
-    while dy < 8u32 {
+    while dy < 16u32 {
         let base: u32 = (y0 +% dy) << 7u32;
         let mut x: u32 = 0u32;
         while x < 48u32 {

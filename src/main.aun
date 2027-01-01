@@ -11,9 +11,9 @@ mod cpu6502;
 mod cpu6502_m68k;
 mod disk2;
 mod input_x68k;
-mod prodos_hd;
 mod menu_x68k;
 mod mmu;
+mod prodos_hd;
 mod sst_6502_test;
 mod timing;
 mod video_dirty;
@@ -41,12 +41,19 @@ const CLI_ERR: u8 = 2u8;
 
 static mut TRACK_TMP: [u8; 4096];
 static mut ARG_TMP: [u8; 64];
-static mut ARG_DISK1: [u8; 64];
-static mut ARG_DISK2: [u8; 64];
-static mut HAS_ARG_DISK1: bool = false;
-static mut HAS_ARG_DISK2: bool = false;
+static mut ARG_POS_0: [u8; 64];
+static mut ARG_POS_1: [u8; 64];
+static mut ARG_POS_2: [u8; 64];
+static mut ARG_POS_3: [u8; 64];
+static mut ARG_POS_CNT: u8 = 0u8;
+static mut ARG_HD1: [u8; 64];
+static mut ARG_HD2: [u8; 64];
+static mut HAS_ARG_HD1: bool = false;
+static mut HAS_ARG_HD2: bool = false;
 static mut WP_DRIVE1: bool = false;
 static mut WP_DRIVE2: bool = false;
+static mut WP_HD1: bool = false;
+static mut WP_HD2: bool = false;
 
 const MSG_NO_ROM: [u8; 32] = [
     b'E', b'r', b'r', b'o', b'r', b':', b' ', b'c', b'a', b'n', b'n', b'o', b't', b' ',
@@ -75,39 +82,51 @@ const MSG_TOO_MANY: [u8; 28] = [
     b'y', b' ', b'a', b'r', b'g', b'u', b'm', b'e', b'n', b't', b's', 0x0Du8, 0x0Au8, 0u8,
 ];
 
-const MSG_USAGE_1: [u8; 99] = [
+const MSG_USAGE_1: [u8; 95] = [
     b'R', b'i', b'n', b'G', b'o', b'T', b'o', b' ', b'-', b' ', b'A', b'p', b'p', b'l', b'e', b' ',
     b'I', b'I', b' ', b'/', b' ', b'I', b'I', b'e', b' ', b'E', b'm', b'u', b'l', b'a', b't', b'o',
     b'r', b' ', b'f', b'o', b'r', b' ', b'X', b'6', b'8', b'0', b'0', b'0', 0x0Du8, 0x0Au8,
     b'U', b's', b'a', b'g', b'e', b':', b' ', b'R', b'I', b'N', b'G', b'O', b'T', b'O', b' ',
-    b'[', b'o', b'p', b't', b'i', b'o', b'n', b's', b']', b' ', b'[', b'd', b'r', b'i', b'v', b'e',
-    b'1', b'.', b'd', b's', b'k', b' ', b'[', b'd', b'r', b'i', b'v', b'e', b'2', b'.', b'd', b's',
-    b'k', b']', b']', 0x0Du8, 0x0Au8, 0u8,
+    b'[', b'o', b'p', b't', b'i', b'o', b'n', b's', b']', b' ', b'[', b'i', b'm', b'a', b'g', b'e',
+    b'1', b' ', b'[', b'i', b'm', b'a', b'g', b'e', b'2', b' ', b'.', b'.', b'.', b']', b']',
+    0x0Du8, 0x0Au8, 0u8,
 ];
 
-const MSG_USAGE_2: [u8; 150] = [
-    b' ', b' ', b'-', b'h', b',', b' ', b'/', b'?', b' ', b' ', b' ', b' ', b' ', b' ', b' ',
-    b'S', b'h', b'o', b'w', b' ', b't', b'h', b'i', b's', b' ', b'h', b'e', b'l', b'p', 0x0Du8, 0x0Au8,
-    b' ', b' ', b'-', b'r', b'o', b',', b' ', b'/', b'r', b'o', b' ', b' ', b' ', b' ', b' ',
-    b'W', b'r', b'i', b't', b'e', b'-', b'p', b'r', b'o', b't', b'e', b'c', b't', b' ', b'b', b'o',
-    b't', b'h', b' ', b'd', b'r', b'i', b'v', b'e', b's', 0x0Du8, 0x0Au8,
-    b' ', b' ', b'-', b'r', b'o', b'1', b',', b' ', b'/', b'r', b'o', b'1', b' ', b' ', b' ',
-    b'W', b'r', b'i', b't', b'e', b'-', b'p', b'r', b'o', b't', b'e', b'c', b't', b' ', b'D', b'r',
-    b'i', b'v', b'e', b' ', b'1', 0x0Du8, 0x0Au8,
-    b' ', b' ', b'-', b'r', b'o', b'2', b',', b' ', b'/', b'r', b'o', b'2', b' ', b' ', b' ',
-    b'W', b'r', b'i', b't', b'e', b'-', b'p', b'r', b'o', b't', b'e', b'c', b't', b' ', b'D', b'r',
-    b'i', b'v', b'e', b' ', b'2', 0x0Du8, 0x0Au8, 0u8,
+const MSG_USAGE_2: [u8; 252] = [
+    b' ', b' ', b'-', b'h', b',', b' ', b'/', b'?', b' ', b' ', b' ', b' ', b' ', b' ', b' ', b' ',
+    b' ', b'S', b'h', b'o', b'w', b' ', b't', b'h', b'i', b's', b' ', b'h', b'e', b'l', b'p',
+    0x0Du8, 0x0Au8,
+    b' ', b' ', b'-', b'h', b'd', b'1', b'/', b'-', b'h', b'd', b'2', b' ', b'<', b'f', b'>', b' ',
+    b' ', b'M', b'o', b'u', b'n', b't', b' ', b'S', b'l', b'o', b't', b' ', b'7', b' ', b'P', b'r',
+    b'o', b'D', b'O', b'S', b' ', b'H', b'D', b'D', b' ', b'1', b'/', b'2', b' ', b'(', b'.', b'p',
+    b'o', b'/', b'.', b'h', b'd', b'v', b'/', b'.', b'2', b'm', b'g', b')', 0x0Du8, 0x0Au8,
+    b' ', b' ', b'-', b'r', b'o', b',', b' ', b'/', b'r', b'o', b' ', b' ', b' ', b' ', b' ', b' ',
+    b' ', b'W', b'r', b'i', b't', b'e', b'-', b'p', b'r', b'o', b't', b'e', b'c', b't', b' ', b'a',
+    b'l', b'l', b' ', b'd', b'r', b'i', b'v', b'e', b's', b' ', b'(', b'D', b'i', b's', b'k', b' ',
+    b'I', b'I', b' ', b'&', b' ', b'H', b'D', b'D', b')', 0x0Du8, 0x0Au8,
+    b' ', b' ', b'-', b'r', b'o', b'1', b'/', b'-', b'r', b'o', b'2', b' ', b' ', b' ', b' ', b' ',
+    b' ', b'W', b'r', b'i', b't', b'e', b'-', b'p', b'r', b'o', b't', b'e', b'c', b't', b' ', b'D',
+    b'i', b's', b'k', b' ', b'I', b'I', b' ', b'D', b'r', b'i', b'v', b'e', b' ', b'1', b'/', b'2',
+    0x0Du8, 0x0Au8,
+    b' ', b' ', b'-', b'r', b'o', b'h', b'd', b'1', b'/', b'-', b'r', b'o', b'h', b'd', b'2', b' ',
+    b' ', b'W', b'r', b'i', b't', b'e', b'-', b'p', b'r', b'o', b't', b'e', b'c', b't', b' ', b'S',
+    b'l', b'o', b't', b' ', b'7', b' ', b'H', b'D', b'D', b' ', b'1', b'/', b'2', 0x0Du8, 0x0Au8,
+    0u8,
 ];
 
-const MSG_USAGE_3: [u8; 109] = [
+const MSG_USAGE_3: [u8; 173] = [
+    b'P', b'o', b's', b'i', b't', b'i', b'o', b'n', b'a', b'l', b' ', b'a', b'r', b'g', b's', b' ',
+    b'a', b'u', b't', b'o', b'-', b'd', b'e', b't', b'e', b'c', b't', b' ', b'1', b'4', b'0', b'K',
+    b'B', b' ', b'D', b'i', b's', b'k', b' ', b'I', b'I', b' ', b'v', b's', b' ', b'P', b'r', b'o',
+    b'D', b'O', b'S', b' ', b'H', b'D', b'D', b'.', 0x0Du8, 0x0Au8,
     b'W', b'i', b't', b'h', b'o', b'u', b't', b' ', b'd', b'i', b's', b'k', b' ', b'a', b'r', b'g',
     b's', b',', b' ', b'b', b'o', b'o', b't', b's', b' ', b'd', b'i', b'r', b'e', b'c', b't', b'l',
     b'y', b' ', b'i', b'n', b't', b'o', b' ', b'R', b'O', b'M', b' ', b'B', b'A', b'S', b'I', b'C',
     b'.', 0x0Du8, 0x0Au8,
-    b'P', b'r', b'e', b's', b's', b' ', b'E', b'S', b'C', b' ', b'i', b'n', b' ', b'e', b'm', b'u',
-    b'l', b'a', b't', b'o', b'r', b' ', b'f', b'o', b'r', b' ', b'm', b'e', b'n', b'u', b' ',
-    b'(', b'd', b'i', b's', b'k', b'/', b's', b'p', b'e', b'e', b'd', b'/', b'r', b'e', b's', b'e',
-    b't', b'/', b'q', b'u', b'i', b't', b')', b'.', 0x0Du8, 0x0Au8, 0u8,
+    b'P', b'r', b'e', b's', b's', b' ', b'O', b'P', b'T', b'.', b'1', b' ', b'i', b'n', b' ', b'e',
+    b'm', b'u', b'l', b'a', b't', b'o', b'r', b' ', b'f', b'o', b'r', b' ', b'm', b'e', b'n', b'u',
+    b' ', b'(', b'd', b'i', b's', b'k', b'/', b'h', b'd', b'd', b'/', b's', b'p', b'e', b'e', b'd',
+    b'/', b'r', b'e', b's', b'e', b't', b'/', b'q', b'u', b'i', b't', b')', b'.', 0x0Du8, 0x0Au8, 0u8,
 ];
 
 const MSG_CRLF: [u8; 3] = [0x0Du8, 0x0Au8, 0u8];
@@ -201,6 +220,7 @@ fn parse_cli_args(entry_a2: u32) -> u8 {
     if total_len == 0u16 {
         total_len = 255u16;
     }
+    let mut expect_hd: u8 = 0u8; // 0=none, 1=expect -hd1 path, 2=expect -hd2 path
     let mut i: u16 = 0u16;
     while i < total_len {
         let mut ch: u8 = mem::read_u8(cmd_ptr +% 1u32 +% (i as u32));
@@ -250,7 +270,25 @@ fn parse_cli_args(entry_a2: u32) -> u8 {
         if tlen == 0u16 {
             continue;
         }
-        // Check options: -h / -? / --help / /h / /? and -ro / -ro1 / -ro2 / /ro / /ro1 / /ro2
+        if expect_hd != 0u8 {
+            let mut k: u16 = 0u16;
+            if expect_hd == 1u8 {
+                while k <= tlen {
+                    ARG_HD1[k] = ARG_TMP[k];
+                    k = k +% 1u16;
+                }
+                HAS_ARG_HD1 = true;
+            } else {
+                while k <= tlen {
+                    ARG_HD2[k] = ARG_TMP[k];
+                    k = k +% 1u16;
+                }
+                HAS_ARG_HD2 = true;
+            }
+            expect_hd = 0u8;
+            continue;
+        }
+        // Check options: -h/?/--help, -hd1/-hd2, -ro/-ro1/-ro2/-rohd1/-rohd2 (both '-' and '/')
         let is_dash: bool = !was_quoted && (ARG_TMP[0u16] == b'-' || ARG_TMP[0u16] == b'/');
         if is_dash {
             // Help flags: -h, -H, -?, /h, /H, /?, --help
@@ -269,22 +307,51 @@ fn parse_cli_args(entry_a2: u32) -> u8 {
             {
                 return CLI_HELP;
             }
-            if (tlen == 3u16 || tlen == 4u16)
-                && (ARG_TMP[1u16] == b'r' || ARG_TMP[1u16] == b'R')
+            // Explicit Slot 7 HDD flags: -hd1 / -hd2 / /hd1 / /hd2
+            if tlen == 4u16
+                && (ARG_TMP[1u16] == b'h' || ARG_TMP[1u16] == b'H')
+                && (ARG_TMP[2u16] == b'd' || ARG_TMP[2u16] == b'D')
+            {
+                if ARG_TMP[3u16] == b'1' {
+                    expect_hd = 1u8;
+                    continue;
+                }
+                if ARG_TMP[3u16] == b'2' {
+                    expect_hd = 2u8;
+                    continue;
+                }
+            }
+            // Write-protect flags: -ro, -ro1, -ro2, -rohd1, -rohd2
+            if (ARG_TMP[1u16] == b'r' || ARG_TMP[1u16] == b'R')
                 && (ARG_TMP[2u16] == b'o' || ARG_TMP[2u16] == b'O')
             {
                 if tlen == 3u16 {
                     WP_DRIVE1 = true;
                     WP_DRIVE2 = true;
+                    WP_HD1 = true;
+                    WP_HD2 = true;
                     continue;
                 }
-                if ARG_TMP[3u16] == b'1' {
+                if tlen == 4u16 && ARG_TMP[3u16] == b'1' {
                     WP_DRIVE1 = true;
                     continue;
                 }
-                if ARG_TMP[3u16] == b'2' {
+                if tlen == 4u16 && ARG_TMP[3u16] == b'2' {
                     WP_DRIVE2 = true;
                     continue;
+                }
+                if tlen == 6u16
+                    && (ARG_TMP[3u16] == b'h' || ARG_TMP[3u16] == b'H')
+                    && (ARG_TMP[4u16] == b'd' || ARG_TMP[4u16] == b'D')
+                {
+                    if ARG_TMP[5u16] == b'1' {
+                        WP_HD1 = true;
+                        continue;
+                    }
+                    if ARG_TMP[5u16] == b'2' {
+                        WP_HD2 = true;
+                        continue;
+                    }
                 }
             }
             // Reject unknown '-' options (and short '/' switches without path separators/dots)
@@ -304,25 +371,29 @@ fn parse_cli_args(entry_a2: u32) -> u8 {
                 return CLI_ERR;
             }
         }
-        // Positional disk filename
-        if !HAS_ARG_DISK1 {
+        // Positional disk/HDD image filename (auto-detected by size at mount time; up to 4)
+        if ARG_POS_CNT < 4u8 {
             let mut k: u16 = 0u16;
-            while k <= tlen {
-                ARG_DISK1[k] = ARG_TMP[k];
-                k = k +% 1u16;
+            if ARG_POS_CNT == 0u8 {
+                while k <= tlen { ARG_POS_0[k] = ARG_TMP[k]; k = k +% 1u16; }
+            } else if ARG_POS_CNT == 1u8 {
+                while k <= tlen { ARG_POS_1[k] = ARG_TMP[k]; k = k +% 1u16; }
+            } else if ARG_POS_CNT == 2u8 {
+                while k <= tlen { ARG_POS_2[k] = ARG_TMP[k]; k = k +% 1u16; }
+            } else {
+                while k <= tlen { ARG_POS_3[k] = ARG_TMP[k]; k = k +% 1u16; }
             }
-            HAS_ARG_DISK1 = true;
-        } else if !HAS_ARG_DISK2 {
-            let mut k: u16 = 0u16;
-            while k <= tlen {
-                ARG_DISK2[k] = ARG_TMP[k];
-                k = k +% 1u16;
-            }
-            HAS_ARG_DISK2 = true;
+            ARG_POS_CNT = ARG_POS_CNT +% 1u8;
         } else {
             dos::print(addr_of(MSG_TOO_MANY[0u16]) as u32);
             return CLI_ERR;
         }
+    }
+    if expect_hd != 0u8 {
+        dos::print(addr_of(MSG_BAD_OPT[0u16]) as u32);
+        dos::print(addr_of(ARG_TMP[0u16]) as u32);
+        dos::print(addr_of(MSG_CRLF[0u16]) as u32);
+        return CLI_ERR;
     }
     CLI_OK
 }
@@ -352,6 +423,108 @@ fn mount_disk_image(drive: u8, fname_ptr: u32, force_ro: bool) -> bool {
     true
 }
 
+fn mount_hd_image(drive: u8, fname_ptr: u32, force_ro: bool) -> bool {
+    let mut wp: bool = force_ro;
+    let mut handle: i32 = dos::open(fname_ptr, 2u16);
+    if handle < 0i32 {
+        handle = dos::open(fname_ptr, 0u16);
+        wp = true;
+    }
+    if handle < 0i32 {
+        return false;
+    }
+    if !MMU.mount_hd_file(drive, handle, wp) {
+        let _c: i32 = dos::close(handle as u16);
+        return false;
+    }
+    menu_x68k::set_hd_name_from_ptr(drive, fname_ptr);
+    true
+}
+
+// Auto-detect positional image: 143,360B raw -> Slot 6 Disk II; other 512B-multiple / 2IMG -> Slot 7 HDD.
+// Returns: 0 = ok, 1 = open/format error, 2 = missing DISK2.ROM.
+fn mount_auto_image(fname_ptr: u32, has_d2_rom: bool) -> u8 {
+    let mut handle: i32 = dos::open(fname_ptr, 2u16);
+    let mut opened_ro: bool = false;
+    if handle < 0i32 {
+        handle = dos::open(fname_ptr, 0u16);
+        opened_ro = true;
+    }
+    if handle < 0i32 {
+        return 1u8;
+    }
+    let h: u16 = handle as u16;
+    let fsize: i32 = dos::seek(h, 0i32, 2u16);
+    let _s0: i32 = dos::seek(h, 0i32, 0u16);
+    let tmp_ptr: u32 = addr_of(TRACK_TMP[0u16]) as u32;
+    let mut is_2mg: bool = false;
+    if fsize >= 64i32 {
+        let n4: i32 = dos::read(h, tmp_ptr, 4u32);
+        let _s1: i32 = dos::seek(h, 0i32, 0u16);
+        if n4 == 4i32
+            && TRACK_TMP[0u32] == b'2'
+            && TRACK_TMP[1u32] == b'I'
+            && TRACK_TMP[2u32] == b'M'
+            && TRACK_TMP[3u32] == b'G'
+        {
+            is_2mg = true;
+        }
+    }
+    if fsize == 143360i32 && !is_2mg {
+        // 140KB 5.25" Disk II floppy image -> next available Slot 6 drive
+        if !has_d2_rom {
+            let _c: i32 = dos::close(h);
+            return 2u8;
+        }
+        let drv: u8 = if !MMU.is_disk_inserted(0u8) {
+            0u8
+        } else if !MMU.is_disk_inserted(1u8) {
+            1u8
+        } else {
+            let _c: i32 = dos::close(h);
+            return 1u8;
+        };
+        let n: i32 = dos::read(h, tmp_ptr, 4096u32);
+        if n != 4096i32 {
+            let _c: i32 = dos::close(h);
+            return 1u8;
+        }
+        let is_po: bool = disk2::detect_prodos_order(&TRACK_TMP);
+        let wp: bool = opened_ro || (if drv == 0u8 { WP_DRIVE1 } else { WP_DRIVE2 });
+        MMU.mount_disk_file(drv, handle, is_po, wp);
+        menu_x68k::set_drive_name_from_ptr(drv, fname_ptr);
+        return 0u8;
+    }
+    // ProDOS block device (.po / .hdv / .2mg) -> next available Slot 7 HDD
+    let hdrv: u8 = if !MMU.is_hd_inserted(0u8) {
+        0u8
+    } else if !MMU.is_hd_inserted(1u8) {
+        1u8
+    } else {
+        let _c: i32 = dos::close(h);
+        return 1u8;
+    };
+    let hwp: bool = opened_ro || (if hdrv == 0u8 { WP_HD1 } else { WP_HD2 });
+    if !MMU.mount_hd_file(hdrv, handle, hwp) {
+        let _c: i32 = dos::close(h);
+        return 1u8;
+    }
+    menu_x68k::set_hd_name_from_ptr(hdrv, fname_ptr);
+    0u8
+}
+
+fn pos_arg_ptr(idx: u8) -> u32 {
+    if idx == 0u8 {
+        addr_of(ARG_POS_0[0u16]) as u32
+    } else if idx == 1u8 {
+        addr_of(ARG_POS_1[0u16]) as u32
+    } else if idx == 2u8 {
+        addr_of(ARG_POS_2[0u16]) as u32
+    } else {
+        addr_of(ARG_POS_3[0u16]) as u32
+    }
+}
+
 pub fn main() -> u16 {
     // Capture Human68k startup command-line register a2 before any function call clobbers it.
     let mut entry_a2: u32 = 0u32;
@@ -377,30 +550,46 @@ pub fn main() -> u16 {
         return 1u16;
     }
     // Load DISK2.ROM if present so disks inserted via CLI or the ESC menu can boot.
-    // Without CLI disk arguments, leave both drives empty so Apple II boots straight to ROM BASIC.
+    // Without CLI disk/HDD arguments, leave all drives empty so Apple II boots straight to ROM BASIC.
     let has_d2_rom: bool = load_disk2_rom();
-    if HAS_ARG_DISK1 {
-        if !has_d2_rom {
-            dos::print(addr_of(MSG_NO_DISK2_ROM[0u16]) as u32);
-            return 1u16;
-        }
-        let d1_ptr: u32 = addr_of(ARG_DISK1[0u16]) as u32;
-        if !mount_disk_image(0u8, d1_ptr, WP_DRIVE1) {
+    // 1. Mount explicit -hd1 / -hd2 arguments first so positional HDDs fill remaining Slot 7 units.
+    if HAS_ARG_HD1 {
+        let p: u32 = addr_of(ARG_HD1[0u16]) as u32;
+        if !mount_hd_image(0u8, p, WP_HD1) {
+            MMU.close_all_disks();
             dos::print(addr_of(MSG_NO_DISK[0u16]) as u32);
-            dos::print(d1_ptr);
+            dos::print(p);
             dos::print(addr_of(MSG_CRLF[0u16]) as u32);
             return 1u16;
         }
-        if HAS_ARG_DISK2 {
-            let d2_ptr: u32 = addr_of(ARG_DISK2[0u16]) as u32;
-            if !mount_disk_image(1u8, d2_ptr, WP_DRIVE2) {
-                MMU.close_all_disks();
-                dos::print(addr_of(MSG_NO_DISK[0u16]) as u32);
-                dos::print(d2_ptr);
-                dos::print(addr_of(MSG_CRLF[0u16]) as u32);
-                return 1u16;
-            }
+    }
+    if HAS_ARG_HD2 {
+        let p: u32 = addr_of(ARG_HD2[0u16]) as u32;
+        if !mount_hd_image(1u8, p, WP_HD2) {
+            MMU.close_all_disks();
+            dos::print(addr_of(MSG_NO_DISK[0u16]) as u32);
+            dos::print(p);
+            dos::print(addr_of(MSG_CRLF[0u16]) as u32);
+            return 1u16;
         }
+    }
+    // 2. Auto-detect positional images by size (140KB -> Disk II; 512B-multiple / 2IMG -> Slot 7 HDD).
+    let mut pi: u8 = 0u8;
+    while pi < ARG_POS_CNT {
+        let p: u32 = pos_arg_ptr(pi);
+        let rc: u8 = mount_auto_image(p, has_d2_rom);
+        if rc != 0u8 {
+            MMU.close_all_disks();
+            if rc == 2u8 {
+                dos::print(addr_of(MSG_NO_DISK2_ROM[0u16]) as u32);
+            } else {
+                dos::print(addr_of(MSG_NO_DISK[0u16]) as u32);
+                dos::print(p);
+                dos::print(addr_of(MSG_CRLF[0u16]) as u32);
+            }
+            return 1u16;
+        }
+        pi = pi +% 1u8;
     }
 
     // Save current screen mode and switch to 512x512 16-color (31kHz)
@@ -416,6 +605,7 @@ pub fn main() -> u16 {
     video_x68k::init_palette();
     video_x68k::init_video_luts();
     video_x68k::show_text_page();
+    input_x68k::init_input();
 
     let use_vsync_irq: bool = vsync_x68k::vsync_start();
 
@@ -434,6 +624,7 @@ pub fn main() -> u16 {
     let mut host_vsync_cnt: u32 = 0u32;
     let mut last_vsync: u32 = vsync_x68k::vsync_ticks();
     let mut prev_vdisp: bool = vsync_x68k::mfp_vdisp_active();
+    let mut prev_opt1: bool = (iocs::bitsns(14u8) & 0x04u8) != 0u8;
 
     loop {
         if likely(use_vsync_irq) {
@@ -473,7 +664,7 @@ pub fn main() -> u16 {
             MMU.set_host_vsync_count(host_vsync_cnt);
         }
 
-        // Host VSYNC tick: flush dirty video (1/1, 1/2, or 1/3 VSYNC), update FLASH blink, poll keys.
+        // Host VSYNC tick: flush dirty video (1/1, 1/2, or 1/3 VSYNC), update FLASH blink, poll input/keys.
         render_skip_cnt = render_skip_cnt +% 1u8;
         if render_skip_cnt >= render_div {
             render_skip_cnt = 0u8;
@@ -487,42 +678,46 @@ pub fn main() -> u16 {
             video_x68k::render_text_flash(&mut MMU, flash_on);
         }
 
+        input_x68k::poll_input(&mut MMU);
+
+        // OPT.1 (key matrix group 14, bit 2 = scancode $72) opens TVRAM overlay menu;
+        // ESC ($1B) passes straight through to the Apple II!
+        let opt1_now: bool = (iocs::bitsns(14u8) & 0x04u8) != 0u8;
+        let open_menu: bool = opt1_now && !prev_opt1;
+        prev_opt1 = opt1_now;
+        if unlikely(open_menu) {
+            cpu6502_m68k::flush_fast_c0ec();
+            let act: u8 = menu_x68k::run_menu(&mut MMU, sync_mode == SyncMode::Turbo, render_div);
+            input_x68k::drain_mouse();
+            prev_opt1 = (iocs::bitsns(14u8) & 0x04u8) != 0u8;
+            last_vsync = vsync_x68k::vsync_ticks();
+            prev_vdisp = vsync_x68k::mfp_vdisp_active();
+            tk.reset_debt();
+            SYNC_CTRL.set_turbo(menu_x68k::is_turbo_requested());
+            sync_mode = SYNC_CTRL.mode();
+            render_div = menu_x68k::render_div_requested();
+            render_skip_cnt = if render_div > 1u8 { render_div -% 1u8 } else { 0u8 };
+            if act == menu_x68k::MENU_QUIT {
+                break;
+            } else if act == menu_x68k::MENU_RESET {
+                MMU.cold_reset();
+                video_x68k::show_text_page();
+                CPU.total_cycles = 0u32;
+                CPU.reset(&mut MMU);
+                cpu6502_m68k::sync_ctx(&MMU);
+            } else {
+                // Refresh Slot 6 / Slot 7 ROM visibility if user mounted a disk/HDD in the menu
+                cpu6502_m68k::sync_ctx(&MMU);
+            }
+            continue;
+        }
+
         if unlikely(iocs::b_keysns() != 0u32) {
             let k: u16 = iocs::b_keyinp();
             let scan: u8 = (k >> 8u16) as u8;
             let mut ch: u8 = (k & 0x00FFu16) as u8;
-            if ch == 0x1Bu8 {
-                // ESC opens TVRAM overlay menu (disk browser, swap, WP, speed, VBL, video skip, reset, quit)
-                cpu6502_m68k::flush_fast_c0ec();
-                let act: u8 = menu_x68k::run_menu(&mut MMU, sync_mode == SyncMode::Turbo, render_div);
-                last_vsync = vsync_x68k::vsync_ticks();
-                prev_vdisp = vsync_x68k::mfp_vdisp_active();
-                tk.reset_debt();
-                SYNC_CTRL.set_turbo(menu_x68k::is_turbo_requested());
-                sync_mode = SYNC_CTRL.mode();
-                render_div = menu_x68k::render_div_requested();
-                render_skip_cnt = if render_div > 1u8 { render_div -% 1u8 } else { 0u8 };
-                if act == menu_x68k::MENU_QUIT {
-                    break;
-                } else if act == menu_x68k::MENU_RESET {
-                    MMU.cold_reset();
-                    video_x68k::show_text_page();
-                    CPU.total_cycles = 0u32;
-                    CPU.reset(&mut MMU);
-                    cpu6502_m68k::sync_ctx(&MMU);
-                } else {
-                    // Refresh Slot 6 ROM visibility if user inserted a disk in the menu
-                    cpu6502_m68k::sync_ctx(&MMU);
-                }
-                continue;
-            }
             if ch == 0u8 {
-                if scan == 0x63u8 {
-                    // F1: swap Drive 1 and Drive 2 disks in-place
-                    cpu6502_m68k::flush_fast_c0ec();
-                    MMU.swap_disks();
-                    menu_x68k::swap_drive_names();
-                } else if scan == 0x3Bu8 {
+                if scan == 0x3Bu8 {
                     // Left arrow -> Apple II BS ($08)
                     ch = 0x08u8;
                 } else if scan == 0x3Cu8 {
