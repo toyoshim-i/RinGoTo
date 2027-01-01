@@ -148,6 +148,9 @@ pub fn sync_ctx(mmu: &Mmu) {
     if mmu.is_disk2_rom_loaded() {
         FAST_MEM[RD_TBL_OFF +% 0xC6u16] = mmu.disk2_rom_ptr();
     }
+    if mmu.is_slot7_rom_enabled() {
+        FAST_MEM[RD_TBL_OFF +% 0xC7u16] = mmu.prodos_rom_ptr();
+    }
 
     let lc_hi: u32 = if altzp { mmu.aux_lc_hi_ptr() } else { mmu.lc_hi_ptr() };
     let lc_b1: u32 = if altzp { mmu.aux_lc_b1_ptr() } else { mmu.lc_b1_ptr() };

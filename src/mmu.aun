@@ -2,6 +2,7 @@
 // ($C080-$C08F 2-read write-enable state machine), soft switches, and dirty tracking.
 
 use super::disk2;
+use super::prodos_hd;
 use super::video_dirty::{
     HiresDirty, TextDirty, decode_hires_offset, decode_text_offset,
 };
@@ -112,10 +113,11 @@ pub const OFF_AUX_LC_HI: u32  = 114688u32;  // Aux LC Hi (12KB)
 pub const OFF_AUX_LC_B1: u32  = 126976u32;  // Aux LC B1 (4KB)
 pub const OFF_SYS_ROM: u32    = 131072u32;  // System ROM $D000-$FFFF (12KB)
 pub const OFF_DISK2_ROM: u32  = 143360u32;  // Slot 6 Disk II Boot ROM $C600-$C6FF (256B)
-pub const APPLE_SLAB_BYTES: u32 = 143616u32;
-pub const SCRATCH_PAGE_OFF: u32 = 143616u32; // 256B-aligned staging page for Pure-Aun $xxFD..$xxFF & $FCxx
+pub const OFF_PRODOS_ROM: u32 = 143616u32;  // Slot 7 ProDOS/SmartPort Boot ROM $C700-$C7FF (256B)
+pub const APPLE_SLAB_BYTES: u32 = 143872u32;
+pub const SCRATCH_PAGE_OFF: u32 = 143872u32; // 256B-aligned staging page for Pure-Aun $xxFD..$xxFF & $FCxx
 
-pub static mut APPLE_SLAB: [u8; 144132]; // 143616 + 256 align pad + 260 scratch staging
+pub static mut APPLE_SLAB: [u8; 144388]; // 143872 + 256 align pad + 260 scratch staging
 pub static mut SLAB_ALIGN_OFF: u32 = 0u32;
 pub static mut SLAB_ALIGN_LO: u8 = 0u8;
 static mut SLAB_BASE_PTR: u32 = 0u32;
@@ -179,7 +181,7 @@ pub struct Mmu {
     any_aux_write: bool,
     vbl_mode: u8,
     has_std_wait_rom: bool,
-    _pad2: u8,
+    slot7_rom_enabled: bool,
 }
 
 impl Mmu {
@@ -192,6 +194,13 @@ impl Mmu {
         PAGE_TABLES_DIRTY = true;
         self.sw = SoftSwitches::new();
         disk2::slot6_reset();
+        prodos_hd::slot7_reset();
+        // Copy built-in 256B Slot 7 ProDOS/SmartPort ROM into the slab
+        let mut i: u32 = 0u32;
+        while i < 256u32 {
+            slab_write(OFF_PRODOS_ROM +% i, prodos_hd::SLOT7_ROM[i]);
+            i = i +% 1u32;
+        }
         self.disk_cycle = 0u32;
         self.vbl_frame_base = 0u32;
         self.flash_rows = 0u32;
@@ -203,6 +212,7 @@ impl Mmu {
         self.any_aux_write = false;
         self.vbl_mode = VBL_MODE_CYCLE;
         self.has_std_wait_rom = false;
+        self.slot7_rom_enabled = false;
         DIRTY_TEXT_MAIN.clear();
         DIRTY_TEXT_AUX.clear();
         DIRTY_HIRES1_MAIN.clear();
@@ -230,9 +240,11 @@ __mmu_clr_ram_lp:
         }
         self.sw = SoftSwitches::new();
         disk2::slot6_soft_reset();
-        // Hide Slot 6 Boot ROM at Cold Reset if both drives are empty so ROM BASIC boots cleanly
+        prodos_hd::slot7_soft_reset();
+        // Hide Slot 6 / Slot 7 Boot ROMs at Cold Reset if their drives are empty so ROM BASIC boots cleanly
         self.slot6_rom_enabled = self.disk2_rom_loaded
             && (disk2::slot6_is_inserted(0u8) || disk2::slot6_is_inserted(1u8));
+        self.slot7_rom_enabled = prodos_hd::slot7_any_mounted();
         self.disk_cycle = 0u32;
         self.vbl_frame_base = 0u32;
         self.flash_rows = 0u32;
@@ -290,6 +302,8 @@ __mmu_clr_ram_lp:
         while pg < 0xD0u16 {
             if pg == 0xC6u16 && self.slot6_rom_enabled {
                 RD_PAGE_OFF[pg] = (base +% OFF_DISK2_ROM) as i32;
+            } else if pg == 0xC7u16 && self.slot7_rom_enabled {
+                RD_PAGE_OFF[pg] = (base +% OFF_PRODOS_ROM) as i32;
             } else {
                 RD_PAGE_OFF[pg] = -1i32;
             }
@@ -419,6 +433,47 @@ __mmu_clr_ram_lp:
         slab_base_ptr() +% OFF_DISK2_ROM
     }
 
+    pub fn prodos_rom_ptr(&self) -> u32 {
+        slab_base_ptr() +% OFF_PRODOS_ROM
+    }
+
+    pub fn is_slot7_rom_enabled(&self) -> bool {
+        self.slot7_rom_enabled
+    }
+
+    #[cold]
+    pub fn mount_hd_file(&mut self, drive: u8, handle: i32, wp: bool) -> bool {
+        if prodos_hd::slot7_mount_file(drive, handle, wp) {
+            self.slot7_rom_enabled = true;
+            PAGE_TABLES_DIRTY = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn mount_hd_test_mem(&mut self, drive: u8, blocks: u32, wp: bool) {
+        prodos_hd::slot7_mount_test_mem(drive, blocks, wp);
+        self.slot7_rom_enabled = true;
+        PAGE_TABLES_DIRTY = true;
+    }
+
+    #[cold]
+    pub fn unmount_hd(&mut self, drive: u8) {
+        prodos_hd::slot7_unmount(drive);
+    }
+
+    pub fn is_hd_inserted(&self, drive: u8) -> bool {
+        prodos_hd::slot7_is_inserted(drive)
+    }
+
+    pub fn is_hd_wp(&self, drive: u8) -> bool {
+        prodos_hd::slot7_is_wp(drive)
+    }
+
+    pub fn set_hd_write_protect(&mut self, drive: u8, wp: bool) {
+        prodos_hd::slot7_set_wp(drive, wp);
+    }
+
     pub fn set_disk2_rom_loaded(&mut self, loaded: bool) {
         self.disk2_rom_loaded = loaded;
         PAGE_TABLES_DIRTY = true;
@@ -458,6 +513,7 @@ __mmu_clr_ram_lp:
     #[cold]
     pub fn close_all_disks(&mut self) {
         disk2::slot6_flush_and_close_all();
+        prodos_hd::slot7_close_all();
     }
 
     #[cold]
@@ -743,9 +799,242 @@ __mmu_clr_ram_lp:
         self.sw.ramwrt
     }
 
+    // Non-I/O RAM/ROM read helper for DMA/block transfers (avoids re-entering read_u8/write_u8).
+    #[cold]
+    fn read_dma_u8(&self, addr: u16) -> u8 {
+        if addr < 0xC000u16 {
+            if self.any_aux_read && self.use_aux_for_read(addr) {
+                return slab_read(OFF_AUX_RAM +% (addr as u32));
+            }
+            return slab_read(OFF_MAIN_RAM +% (addr as u32));
+        }
+        if addr >= 0xD000u16 {
+            let off: u32 = (addr -% 0xD000u16) as u32;
+            if self.sw.lc_read_ram {
+                if addr < 0xE000u16 && !self.sw.lc_bank2 {
+                    return slab_read((if self.sw.altzp { OFF_AUX_LC_B1 } else { OFF_MAIN_LC_B1 }) +% off);
+                }
+                return slab_read((if self.sw.altzp { OFF_AUX_LC_HI } else { OFF_MAIN_LC_HI }) +% off);
+            }
+            return slab_read(OFF_SYS_ROM +% off);
+        }
+        0u8
+    }
+
+    // Non-I/O RAM write helper for DMA/block transfers (keeps video dirty flags coherent without re-entering write_u8).
+    #[cold]
+    fn write_dma_u8(&mut self, addr: u16, val: u8) {
+        if addr < 0xC000u16 {
+            if self.any_aux_write && self.use_aux_for_write(addr) {
+                let off: u32 = SLAB_ALIGN_OFF +% OFF_AUX_RAM +% (addr as u32);
+                if APPLE_SLAB[off] == val {
+                    return;
+                }
+                APPLE_SLAB[off] = val;
+                if addr >= 0x0400u16 && addr < 0x4000u16 {
+                    Mmu::mark_aux_video_dirty(addr);
+                }
+                return;
+            }
+            let off: u32 = SLAB_ALIGN_OFF +% OFF_MAIN_RAM +% (addr as u32);
+            if APPLE_SLAB[off] == val {
+                return;
+            }
+            APPLE_SLAB[off] = val;
+            if addr >= 0x0400u16 && addr < 0x6000u16 {
+                self.mark_main_video_dirty(addr, val);
+            }
+            return;
+        }
+        if addr >= 0xD000u16 && self.sw.lc_write_ram {
+            let off: u32 = (addr -% 0xD000u16) as u32;
+            if addr < 0xE000u16 && !self.sw.lc_bank2 {
+                slab_write((if self.sw.altzp { OFF_AUX_LC_B1 } else { OFF_MAIN_LC_B1 }) +% off, val);
+            } else {
+                slab_write((if self.sw.altzp { OFF_AUX_LC_HI } else { OFF_MAIN_LC_HI }) +% off, val);
+            }
+        }
+    }
+
+    #[cold]
+    fn exec_prodos_cmd(&mut self) {
+        let cmd: u8 = self.read_dma_u8(0x0042u16);
+        let unit: u8 = self.read_dma_u8(0x0043u16);
+        let buf_lo: u8 = self.read_dma_u8(0x0044u16);
+        let buf_hi: u8 = self.read_dma_u8(0x0045u16);
+        let blk_lo: u8 = self.read_dma_u8(0x0046u16);
+        let blk_hi: u8 = self.read_dma_u8(0x0047u16);
+        let drive: u8 = if (unit & 0x80u8) != 0u8 { 1u8 } else { 0u8 };
+        let buf: u16 = {buf_hi, buf_lo};
+        let blk: u32 = ({blk_hi, blk_lo}) as u32;
+
+        if cmd == 0u8 {
+            // STATUS: return total blocks in X (lo), Y (hi)
+            if !prodos_hd::slot7_is_inserted(drive) {
+                prodos_hd::set_result(prodos_hd::ERR_NODEV, 0u8, 0u8);
+                return;
+            }
+            let blks: u32 = prodos_hd::slot7_block_count(drive);
+            prodos_hd::set_result(prodos_hd::ERR_OK, blks as u8, (blks >> 8u32) as u8);
+        } else if cmd == 1u8 {
+            // READ: 512 bytes from block -> Apple II RAM at `buf`
+            let err: u8 = prodos_hd::read_block_to_buf(drive, blk);
+            if err == prodos_hd::ERR_OK {
+                let mut i: u16 = 0u16;
+                while i < 512u16 {
+                    self.write_dma_u8(buf +% i, prodos_hd::BLOCK_BUF[i as u32]);
+                    i = i +% 1u16;
+                }
+            }
+            prodos_hd::set_result(err, 0u8, 0u8);
+        } else if cmd == 2u8 {
+            // WRITE: 512 bytes from Apple II RAM at `buf` -> block
+            let mut i: u16 = 0u16;
+            while i < 512u16 {
+                prodos_hd::BLOCK_BUF[i as u32] = self.read_dma_u8(buf +% i);
+                i = i +% 1u16;
+            }
+            let err: u8 = prodos_hd::write_block_from_buf(drive, blk);
+            prodos_hd::set_result(err, 0u8, 0u8);
+        } else if cmd == 3u8 {
+            // FORMAT
+            let err: u8 = prodos_hd::format_drive(drive);
+            prodos_hd::set_result(err, 0u8, 0u8);
+        } else {
+            prodos_hd::set_result(prodos_hd::ERR_BADCMD, 0u8, 0u8);
+        }
+    }
+
+    #[cold]
+    fn exec_smartport_cmd(&mut self) {
+        let ret: u16 = prodos_hd::get_sp_ret();
+        let cmd: u8 = self.read_dma_u8(ret +% 1u16) & 0x3Fu8;
+        let p_lo: u8 = self.read_dma_u8(ret +% 2u16);
+        let p_hi: u8 = self.read_dma_u8(ret +% 3u16);
+        let plist: u16 = {p_hi, p_lo};
+        let unit: u8 = self.read_dma_u8(plist +% 1u16);
+        let buf_lo: u8 = self.read_dma_u8(plist +% 2u16);
+        let buf_hi: u8 = self.read_dma_u8(plist +% 3u16);
+        let buf: u16 = {buf_hi, buf_lo};
+
+        if cmd == 0u8 {
+            // STATUS
+            let code: u8 = self.read_dma_u8(plist +% 4u16);
+            if unit == 0u8 {
+                if code == 0u8 {
+                    // Controller status: 8 bytes (byte 0 = 2 devices)
+                    self.write_dma_u8(buf, 2u8);
+                    let mut i: u16 = 1u16;
+                    while i < 8u16 {
+                        self.write_dma_u8(buf +% i, 0u8);
+                        i = i +% 1u16;
+                    }
+                    prodos_hd::set_result(prodos_hd::ERR_OK, 8u8, 0u8);
+                } else {
+                    prodos_hd::set_result(prodos_hd::ERR_BADCMD, 0u8, 0u8);
+                }
+                return;
+            }
+            if unit > 2u8 {
+                prodos_hd::set_result(prodos_hd::ERR_NODEV, 0u8, 0u8);
+                return;
+            }
+            let drv: u8 = unit -% 1u8;
+            let ins: bool = prodos_hd::slot7_is_inserted(drv);
+            let wp: bool = prodos_hd::slot7_is_wp(drv);
+            let blks: u32 = prodos_hd::slot7_block_count(drv);
+            let st: u8 = 0xE8u8
+                | (if ins { 0x10u8 } else { 0u8 })
+                | (if wp { 0x04u8 } else { 0u8 });
+            self.write_dma_u8(buf, st);
+            self.write_dma_u8(buf +% 1u16, blks as u8);
+            self.write_dma_u8(buf +% 2u16, (blks >> 8u32) as u8);
+            self.write_dma_u8(buf +% 3u16, (blks >> 16u32) as u8);
+            if code == 0u8 {
+                prodos_hd::set_result(prodos_hd::ERR_OK, 4u8, 0u8);
+            } else if code == 3u8 {
+                // Device Information Block (25 bytes total)
+                self.write_dma_u8(buf +% 4u16, 11u8); // ID length
+                self.write_dma_u8(buf +% 5u16, b'R');
+                self.write_dma_u8(buf +% 6u16, b'I');
+                self.write_dma_u8(buf +% 7u16, b'N');
+                self.write_dma_u8(buf +% 8u16, b'G');
+                self.write_dma_u8(buf +% 9u16, b'O');
+                self.write_dma_u8(buf +% 10u16, b'T');
+                self.write_dma_u8(buf +% 11u16, b'O');
+                self.write_dma_u8(buf +% 12u16, b' ');
+                self.write_dma_u8(buf +% 13u16, b'H');
+                self.write_dma_u8(buf +% 14u16, b'D');
+                self.write_dma_u8(buf +% 15u16, if drv == 0u8 { b'1' } else { b'2' });
+                let mut sp: u16 = 16u16;
+                while sp < 21u16 {
+                    self.write_dma_u8(buf +% sp, b' ');
+                    sp = sp +% 1u16;
+                }
+                self.write_dma_u8(buf +% 21u16, 0x02u8); // Hard disk
+                self.write_dma_u8(buf +% 22u16, 0x20u8); // Removable / extended
+                self.write_dma_u8(buf +% 23u16, 0x00u8); // Version lo
+                self.write_dma_u8(buf +% 24u16, 0x01u8); // Version hi
+                prodos_hd::set_result(prodos_hd::ERR_OK, 25u8, 0u8);
+            } else {
+                prodos_hd::set_result(prodos_hd::ERR_BADCMD, 0u8, 0u8);
+            }
+        } else if cmd == 1u8 || cmd == 2u8 {
+            if unit == 0u8 || unit > 2u8 {
+                prodos_hd::set_result(prodos_hd::ERR_NODEV, 0u8, 0u8);
+                return;
+            }
+            let drv: u8 = unit -% 1u8;
+            let b0: u32 = self.read_dma_u8(plist +% 4u16) as u32;
+            let b1: u32 = self.read_dma_u8(plist +% 5u16) as u32;
+            let b2: u32 = self.read_dma_u8(plist +% 6u16) as u32;
+            let blk: u32 = b0 | (b1 << 8u32) | (b2 << 16u32);
+            if cmd == 1u8 {
+                let err: u8 = prodos_hd::read_block_to_buf(drv, blk);
+                if err == prodos_hd::ERR_OK {
+                    let mut i: u16 = 0u16;
+                    while i < 512u16 {
+                        self.write_dma_u8(buf +% i, prodos_hd::BLOCK_BUF[i as u32]);
+                        i = i +% 1u16;
+                    }
+                    prodos_hd::set_result(prodos_hd::ERR_OK, 0u8, 2u8);
+                } else {
+                    prodos_hd::set_result(err, 0u8, 0u8);
+                }
+            } else {
+                let mut i: u16 = 0u16;
+                while i < 512u16 {
+                    prodos_hd::BLOCK_BUF[i as u32] = self.read_dma_u8(buf +% i);
+                    i = i +% 1u16;
+                }
+                let err: u8 = prodos_hd::write_block_from_buf(drv, blk);
+                prodos_hd::set_result(err, 0u8, if err == prodos_hd::ERR_OK { 2u8 } else { 0u8 });
+            }
+        } else if cmd == 3u8 {
+            if unit == 0u8 || unit > 2u8 {
+                prodos_hd::set_result(prodos_hd::ERR_NODEV, 0u8, 0u8);
+                return;
+            }
+            let err: u8 = prodos_hd::format_drive(unit -% 1u8);
+            prodos_hd::set_result(err, 0u8, 0u8);
+        } else if cmd == 4u8 || cmd == 5u8 {
+            prodos_hd::set_result(prodos_hd::ERR_OK, 0u8, 0u8);
+        } else {
+            prodos_hd::set_result(prodos_hd::ERR_BADCMD, 0u8, 0u8);
+        }
+    }
+
     fn read_io(&mut self, reg: u8) -> u8 {
         if reg >= 0xE0u8 && reg <= 0xEFu8 {
             return disk2::slot6_read_io(reg -% 0xE0u8, self.disk_cycle);
+        }
+        if reg >= 0xF0u8 && reg <= 0xF2u8 {
+            if reg == 0xF0u8 {
+                return prodos_hd::get_res_err();
+            } else if reg == 0xF1u8 {
+                return prodos_hd::get_res_x();
+            }
+            return prodos_hd::get_res_y();
         }
         if reg >= 0x80u8 && reg <= 0x8Fu8 {
             self.sw.access_lc(reg, false);
@@ -832,6 +1121,18 @@ __mmu_clr_ram_lp:
     fn write_io(&mut self, reg: u8, val: u8) {
         if reg >= 0xE0u8 && reg <= 0xEFu8 {
             disk2::slot6_write_io(reg -% 0xE0u8, val, self.disk_cycle);
+            return;
+        }
+        if reg >= 0xF0u8 && reg <= 0xF3u8 {
+            if reg == 0xF0u8 {
+                self.exec_prodos_cmd();
+            } else if reg == 0xF1u8 {
+                self.exec_smartport_cmd();
+            } else if reg == 0xF2u8 {
+                prodos_hd::set_sp_ret_lo(val);
+            } else {
+                prodos_hd::set_sp_ret_hi(val);
+            }
             return;
         }
         if reg >= 0x80u8 && reg <= 0x8Fu8 {
@@ -999,6 +1300,10 @@ __mmu_clr_ram_lp:
         // Slot 6 Disk II Boot ROM ($C600-$C6FF)
         if addr >= 0xC600u16 && addr < 0xC700u16 && self.is_disk2_rom_loaded() {
             return slab_read(OFF_DISK2_ROM +% ((addr -% 0xC600u16) as u32));
+        }
+        // Slot 7 ProDOS / SmartPort Boot ROM ($C700-$C7FF)
+        if addr >= 0xC700u16 && addr < 0xC800u16 && self.slot7_rom_enabled {
+            return slab_read(OFF_PRODOS_ROM +% ((addr -% 0xC700u16) as u32));
         }
         // $C100-$CFFF: Slot / internal CX ROM (placeholder: 0x00 until ROMs mounted)
         if addr == 0xCFFFu16 {

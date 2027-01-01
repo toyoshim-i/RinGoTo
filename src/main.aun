@@ -10,6 +10,7 @@ mod m68k {
 mod cpu6502;
 mod cpu6502_m68k;
 mod disk2;
+mod prodos_hd;
 mod menu_x68k;
 mod mmu;
 mod sst_6502_test;

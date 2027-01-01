@@ -1048,3 +1048,101 @@ fn cpu6502_bcd_stack_branch_and_jmp_wrap() {
     assert!(u5g == 401u16 && f5g.pc == 0x0710u16 && f5g.a == 0u8);
     assert!(f5g.p == (FLAG_U | FLAG_I | FLAG_C | FLAG_Z));
 }
+
+#[test]
+fn slot7_prodos_and_smartport_6502() {
+    CPU_TEST_MMU.reset();
+    // Before mounting any HDD, $C701 is hidden (0x00)
+    assert!(CPU_TEST_MMU.read_u8(0xC701u16) == 0u8);
+
+    // Mount 2-block in-memory test HDDs on S7D1 (RW) and S7D2 (RO)
+    CPU_TEST_MMU.mount_hd_test_mem(0u8, 2u32, false);
+    CPU_TEST_MMU.mount_hd_test_mem(1u8, 2u32, true);
+    // Verify Apple II+ & IIe Autostart + ProDOS ROM signature bytes
+    assert!(CPU_TEST_MMU.read_u8(0xC701u16) == 0x20u8);
+    assert!(CPU_TEST_MMU.read_u8(0xC703u16) == 0x00u8);
+    assert!(CPU_TEST_MMU.read_u8(0xC705u16) == 0x03u8);
+    assert!(CPU_TEST_MMU.read_u8(0xC707u16) == 0x3Cu8);
+    assert!(CPU_TEST_MMU.read_u8(0xC7FEu16) == 0x9Fu8);
+    assert!(CPU_TEST_MMU.read_u8(0xC7FFu16) == 0x80u8);
+
+    // Populate S7D1 Block 0 with a tiny 6502 boot payload at $0801: LDA #$5A; STA $0300; JMP $0806
+    super::prodos_hd::slot7_test_mem_write(0u8, 0u32, 0x01u8);
+    super::prodos_hd::slot7_test_mem_write(0u8, 1u32, 0xA9u8);
+    super::prodos_hd::slot7_test_mem_write(0u8, 2u32, 0x5Au8);
+    super::prodos_hd::slot7_test_mem_write(0u8, 3u32, 0x8Du8);
+    super::prodos_hd::slot7_test_mem_write(0u8, 4u32, 0x00u8);
+    super::prodos_hd::slot7_test_mem_write(0u8, 5u32, 0x03u8);
+    super::prodos_hd::slot7_test_mem_write(0u8, 6u32, 0x4Cu8);
+    super::prodos_hd::slot7_test_mem_write(0u8, 7u32, 0x06u8);
+    super::prodos_hd::slot7_test_mem_write(0u8, 8u32, 0x08u8);
+    // Populate S7D1 Block 1 byte 0 = $C3
+    super::prodos_hd::slot7_test_mem_write(0u8, 512u32, 0xC3u8);
+
+    // Test 1: Boot directly from $C700 -> reads Block 0 to $0800, sets X=$70, runs $0801
+    let mut cpu: Cpu6502 = Cpu6502::new();
+    cpu.pc = 0xC700u16;
+    let _u1: u16 = cpu.run_slice(&mut CPU_TEST_MMU, 120i16);
+    assert!(cpu.pc == 0x0806u16);
+    assert!(cpu.x == 0x70u8);
+    assert!(CPU_TEST_MMU.read_u8(0x0300u16) == 0x5Au8);
+
+    // Test 2: ProDOS STATUS (cmd=0, unit=$70) via JSR $C780 -> C=0, A=0, X=2, Y=0
+    CPU_TEST_MMU.write_zp(0x42u8, 0x00u8);
+    CPU_TEST_MMU.write_zp(0x43u8, 0x70u8);
+    // $0310: JSR $C780; JMP $0313
+    CPU_TEST_MMU.write_u8(0x0310u16, 0x20u8);
+    CPU_TEST_MMU.write_u8(0x0311u16, 0x80u8);
+    CPU_TEST_MMU.write_u8(0x0312u16, 0xC7u8);
+    CPU_TEST_MMU.write_u8(0x0313u16, 0x4Cu8);
+    CPU_TEST_MMU.write_u8(0x0314u16, 0x13u8);
+    CPU_TEST_MMU.write_u8(0x0315u16, 0x03u8);
+    cpu.pc = 0x0310u16;
+    let _u2: u16 = cpu.run_slice(&mut CPU_TEST_MMU, 80i16);
+    assert!(cpu.pc == 0x0313u16 && cpu.a == 0u8 && cpu.x == 2u8 && cpu.y == 0u8);
+    assert!((cpu.p & FLAG_C) == 0u8);
+
+    // Test 3: ProDOS WRITE to S7D1 (RW) Block 1 succeeds, WRITE to S7D2 (RO) returns $2B + C=1
+    CPU_TEST_MMU.write_u8(0x1000u16, 0x77u8);
+    CPU_TEST_MMU.write_zp(0x42u8, 0x02u8); // WRITE
+    CPU_TEST_MMU.write_zp(0x43u8, 0x70u8); // S7D1
+    CPU_TEST_MMU.write_zp(0x44u8, 0x00u8);
+    CPU_TEST_MMU.write_zp(0x45u8, 0x10u8); // $1000
+    CPU_TEST_MMU.write_zp(0x46u8, 0x01u8); // block 1
+    CPU_TEST_MMU.write_zp(0x47u8, 0x00u8);
+    cpu.pc = 0x0310u16;
+    let _u3: u16 = cpu.run_slice(&mut CPU_TEST_MMU, 80i16);
+    assert!(cpu.a == 0u8 && (cpu.p & FLAG_C) == 0u8);
+    assert!(super::prodos_hd::slot7_test_mem_read(0u8, 512u32) == 0x77u8);
+
+    CPU_TEST_MMU.write_zp(0x43u8, 0xF0u8); // S7D2 (write-protected)
+    cpu.pc = 0x0310u16;
+    let _u4: u16 = cpu.run_slice(&mut CPU_TEST_MMU, 80i16);
+    assert!(cpu.a == 0x2Bu8 && (cpu.p & FLAG_C) != 0u8);
+
+    // Test 4: SmartPort READBLOCK via JSR $C783 + 3 inline bytes -> skips inline bytes & reads 512B
+    // Param list at $0340: [3, unit=1, buf=$1200, blk=1 (24-bit)]
+    CPU_TEST_MMU.write_u8(0x0340u16, 0x03u8);
+    CPU_TEST_MMU.write_u8(0x0341u16, 0x01u8);
+    CPU_TEST_MMU.write_u8(0x0342u16, 0x00u8);
+    CPU_TEST_MMU.write_u8(0x0343u16, 0x12u8);
+    CPU_TEST_MMU.write_u8(0x0344u16, 0x01u8);
+    CPU_TEST_MMU.write_u8(0x0345u16, 0x00u8);
+    CPU_TEST_MMU.write_u8(0x0346u16, 0x00u8);
+    // $0320: JSR $C783; .byte $01; .word $0340; ($0326) JMP $0326
+    CPU_TEST_MMU.write_u8(0x0320u16, 0x20u8);
+    CPU_TEST_MMU.write_u8(0x0321u16, 0x83u8);
+    CPU_TEST_MMU.write_u8(0x0322u16, 0xC7u8);
+    CPU_TEST_MMU.write_u8(0x0323u16, 0x01u8); // READBLOCK
+    CPU_TEST_MMU.write_u8(0x0324u16, 0x40u8);
+    CPU_TEST_MMU.write_u8(0x0325u16, 0x03u8);
+    CPU_TEST_MMU.write_u8(0x0326u16, 0x4Cu8);
+    CPU_TEST_MMU.write_u8(0x0327u16, 0x26u8);
+    CPU_TEST_MMU.write_u8(0x0328u16, 0x03u8);
+    cpu.pc = 0x0320u16;
+    let _u5: u16 = cpu.run_slice(&mut CPU_TEST_MMU, 120i16);
+    assert!(cpu.pc == 0x0326u16 && cpu.a == 0u8 && (cpu.p & FLAG_C) == 0u8);
+    assert!(cpu.x == 0x00u8 && cpu.y == 0x02u8);
+    assert!(CPU_TEST_MMU.read_u8(0x1200u16) == 0x77u8);
+}
+

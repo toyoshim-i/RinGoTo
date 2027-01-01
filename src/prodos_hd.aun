@@ -1,0 +1,513 @@
+// Slot 7 ProDOS Block Device & SmartPort Hard Disk Controller (2 drives: S7D1 / S7D2).
+// Backed by direct Human68k DOS file passthrough (512B block seek/read/write),
+// supporting raw .po/.hdv images up to 32MB (65535 blocks) and .2mg ProDOS images
+// with near-zero host RAM overhead.
+
+use super::m68k::x68k::dos;
+
+pub const BLOCK_BYTES: u32 = 512u32;
+pub const MAX_PRODOS_BLOCKS: u32 = 65535u32;
+
+// ProDOS / SmartPort error codes
+pub const ERR_OK: u8      = 0x00u8;
+pub const ERR_BADCMD: u8  = 0x01u8;
+pub const ERR_BADPCNT: u8 = 0x04u8;
+pub const ERR_IOERR: u8   = 0x27u8;
+pub const ERR_NODEV: u8   = 0x28u8;
+pub const ERR_WP: u8      = 0x2Bu8;
+pub const ERR_BADBLK: u8  = 0x2Du8;
+
+// Special handle value used by host unit tests backed by TEST_MEM_BLOCKS (2 blocks/drive).
+const HANDLE_TEST_MEM: i32 = -2i32;
+
+// Shared 512B block staging buffer (also accessed by Mmu when transferring to/from Apple II RAM).
+pub static mut BLOCK_BUF: [u8; 512];
+
+// 4KB (8-block) cluster-aligned read-ahead cache (cuts Human68k DOS / BlueSCSI seeks by up to 8x).
+static mut HD_CACHE: [u8; 4096];
+static mut HD_CACHE_BASE: u32 = 0u32;
+static mut HD_CACHE_COUNT: u32 = 0u32;
+static mut HD_CACHE_DRIVE: u8 = 0u8;
+static mut HD_CACHE_VALID: bool = false;
+
+// In-memory backing store for `aun test` (2 drives * 2 blocks * 512B = 2048B).
+static mut TEST_MEM_BLOCKS: [u8; 2048];
+
+// Built-in 256-byte Slot 7 ROM ($C700-$C7FF):
+//   $C700..$C707: Apple II+ & IIe Autostart + ProDOS ID bytes:
+//                   $C701=$20, $C703=$00, $C705=$03, $C707=$3C (boots on Apple II+ & IIe!)
+//   $C708..$C73D: Auto-boot Block 0 from S7D1 ($70), fallback S7D2 ($F0), else Slot 6 / BASIC
+//   $C780..$C782: ProDOS Block Device entry ($C7FF = $80): JMP $C7B0
+//   $C783..$C79D: SmartPort entry ($C780 + 3): captures inline return addr -> $C0F2/$C0F3,
+//                 advances return addr by +3, triggers $C0F1, jumps to shared return stub $C79E
+//   $C79E..$C7AC: Shared return stub: LDX $C0F1; LDY $C0F2; LDA $C0F0; BEQ ok; SEC; RTS; ok: CLC; RTS
+//   $C7B0..$C7B5: ProDOS trigger: STA $C0F0; JMP $C79E
+//   $C7FC..$C7FF: ProDOS driver descriptor: blocks=$0000 (query STATUS), flags=$9F, entry=$80
+pub const SLOT7_ROM: [u8; 256] = [
+    // $C700: LDA #$20; LDA #$00; LDA #$03; LDA #$3C  (ID bytes at $01, $03, $05, $07)
+    0xA9u8, 0x20u8, 0xA9u8, 0x00u8, 0xA9u8, 0x03u8, 0xA9u8, 0x3Cu8,
+    // $C708: LDA #$01; STA $42 (READ); LDA #$70; STA $43 (S7D1)
+    0xA9u8, 0x01u8, 0x85u8, 0x42u8, 0xA9u8, 0x70u8, 0x85u8, 0x43u8,
+    // $C710: LDA #$00; STA $44; STA $46; STA $47; LDA #$08; STA $45 ($0800, block 0)
+    0xA9u8, 0x00u8, 0x85u8, 0x44u8, 0x85u8, 0x46u8, 0x85u8, 0x47u8,
+    0xA9u8, 0x08u8, 0x85u8, 0x45u8,
+    // $C71C: JSR $C780; BCC $C739 (+$18)
+    0x20u8, 0x80u8, 0xC7u8, 0x90u8, 0x18u8,
+    // $C721: S7D1 failed -> try S7D2 ($F0): LDA #$F0; STA $43; LDA #$01; STA $42; JSR $C780; BCC $C739 (+$0B)
+    0xA9u8, 0xF0u8, 0x85u8, 0x43u8, 0xA9u8, 0x01u8, 0x85u8, 0x42u8,
+    0x20u8, 0x80u8, 0xC7u8, 0x90u8, 0x0Bu8,
+    // $C72E: Both failed -> LDA $C600; BEQ $C736 (+$03); JMP $C600; ($C736) JMP $E000
+    0xADu8, 0x00u8, 0xC6u8, 0xF0u8, 0x03u8, 0x4Cu8, 0x00u8, 0xC6u8,
+    0x4Cu8, 0x00u8, 0xE0u8,
+    // $C739: Boot block loaded at $0800 -> LDX $43; JMP $0801
+    0xA6u8, 0x43u8, 0x4Cu8, 0x01u8, 0x08u8,
+    // $C73E..$C77F: padding (66 bytes)
+    0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    // $C780: ProDOS Block Device entry -> JMP $C7B0
+    0x4Cu8, 0xB0u8, 0xC7u8,
+    // $C783: SmartPort entry ($C780 + 3):
+    //   PLA; STA $C0F2; CLC; ADC #$03; TAY; PLA; STA $C0F3; ADC #$00; PHA; TYA; PHA; STA $C0F1; JMP $C79E
+    0x68u8, 0x8Du8, 0xF2u8, 0xC0u8, 0x18u8, 0x69u8, 0x03u8, 0xA8u8,
+    0x68u8, 0x8Du8, 0xF3u8, 0xC0u8, 0x69u8, 0x00u8, 0x48u8, 0x98u8,
+    0x48u8, 0x8Du8, 0xF1u8, 0xC0u8, 0x4Cu8, 0x9Eu8, 0xC7u8,
+    // $C79A..$C79D: padding (4 bytes)
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    // $C79E: Shared return stub:
+    //   LDX $C0F1; LDY $C0F2; LDA $C0F0; BEQ $C7AB (+$02); SEC; RTS; ($C7AB) CLC; RTS
+    0xAEu8, 0xF1u8, 0xC0u8, 0xACu8, 0xF2u8, 0xC0u8, 0xADu8, 0xF0u8,
+    0xC0u8, 0xF0u8, 0x02u8, 0x38u8, 0x60u8, 0x18u8, 0x60u8,
+    // $C7AD..$C7AF: padding (3 bytes)
+    0x00u8, 0x00u8, 0x00u8,
+    // $C7B0: ProDOS trigger: STA $C0F0; JMP $C79E
+    0x8Du8, 0xF0u8, 0xC0u8, 0x4Cu8, 0x9Eu8, 0xC7u8,
+    // $C7B6..$C7FB: padding (70 bytes)
+    0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    // $C7FC..$C7FF: ProDOS block driver descriptor
+    //   $C7FC..$C7FD = $0000 (dynamic block count via STATUS)
+    //   $C7FE        = $9F   (removable | 2 volumes | format | write | read | status)
+    //   $C7FF        = $80   (ProDOS entry at $C780; SmartPort entry at $C783)
+    0x00u8, 0x00u8, 0x9Fu8, 0x80u8,
+];
+
+#[align(4)]
+struct HdCtrl {
+    handle0: i32,
+    handle1: i32,
+    data_off0: u32,
+    data_off1: u32,
+    blocks0: u32,
+    blocks1: u32,
+    inserted0: bool,
+    inserted1: bool,
+    wp0: bool,
+    wp1: bool,
+    res_err: u8,
+    res_x: u8,
+    res_y: u8,
+    sp_ret_lo: u8,
+    sp_ret_hi: u8,
+    _pad0: u8,
+    _pad1: u8,
+    _pad2: u8,
+}
+
+static mut SLOT7_HD: HdCtrl = HdCtrl {
+    handle0: -1i32,
+    handle1: -1i32,
+    data_off0: 0u32,
+    data_off1: 0u32,
+    blocks0: 0u32,
+    blocks1: 0u32,
+    inserted0: false,
+    inserted1: false,
+    wp0: false,
+    wp1: false,
+    res_err: 0u8,
+    res_x: 0u8,
+    res_y: 0u8,
+    sp_ret_lo: 0u8,
+    sp_ret_hi: 0u8,
+    _pad0: 0u8,
+    _pad1: 0u8,
+    _pad2: 0u8,
+};
+
+fn read_le32_buf(off: u32) -> u32 {
+    (BLOCK_BUF[off] as u32)
+        | ((BLOCK_BUF[off +% 1u32] as u32) << 8u32)
+        | ((BLOCK_BUF[off +% 2u32] as u32) << 16u32)
+        | ((BLOCK_BUF[off +% 3u32] as u32) << 24u32)
+}
+
+pub fn slot7_reset() {
+    SLOT7_HD.handle0 = -1i32;
+    SLOT7_HD.handle1 = -1i32;
+    SLOT7_HD.data_off0 = 0u32;
+    SLOT7_HD.data_off1 = 0u32;
+    SLOT7_HD.blocks0 = 0u32;
+    SLOT7_HD.blocks1 = 0u32;
+    SLOT7_HD.inserted0 = false;
+    SLOT7_HD.inserted1 = false;
+    SLOT7_HD.wp0 = false;
+    SLOT7_HD.wp1 = false;
+    SLOT7_HD.res_err = ERR_OK;
+    SLOT7_HD.res_x = 0u8;
+    SLOT7_HD.res_y = 0u8;
+    SLOT7_HD.sp_ret_lo = 0u8;
+    SLOT7_HD.sp_ret_hi = 0u8;
+    HD_CACHE_VALID = false;
+}
+
+pub fn slot7_soft_reset() {
+    SLOT7_HD.res_err = ERR_OK;
+    SLOT7_HD.res_x = 0u8;
+    SLOT7_HD.res_y = 0u8;
+}
+
+pub fn slot7_any_mounted() -> bool {
+    SLOT7_HD.inserted0 || SLOT7_HD.inserted1
+}
+
+pub fn slot7_is_inserted(drive: u8) -> bool {
+    if drive == 0u8 { SLOT7_HD.inserted0 } else { SLOT7_HD.inserted1 }
+}
+
+pub fn slot7_is_wp(drive: u8) -> bool {
+    if drive == 0u8 { SLOT7_HD.wp0 } else { SLOT7_HD.wp1 }
+}
+
+pub fn slot7_set_wp(drive: u8, wp: bool) {
+    if drive == 0u8 {
+        SLOT7_HD.wp0 = wp;
+    } else {
+        SLOT7_HD.wp1 = wp;
+    }
+}
+
+pub fn slot7_block_count(drive: u8) -> u32 {
+    if drive == 0u8 { SLOT7_HD.blocks0 } else { SLOT7_HD.blocks1 }
+}
+
+pub fn slot7_unmount(drive: u8) {
+    HD_CACHE_VALID = false;
+    if drive == 0u8 {
+        if SLOT7_HD.handle0 >= 0i32 {
+            let _c: i32 = dos::close(SLOT7_HD.handle0 as u16);
+        }
+        SLOT7_HD.handle0 = -1i32;
+        SLOT7_HD.data_off0 = 0u32;
+        SLOT7_HD.blocks0 = 0u32;
+        SLOT7_HD.inserted0 = false;
+    } else {
+        if SLOT7_HD.handle1 >= 0i32 {
+            let _c: i32 = dos::close(SLOT7_HD.handle1 as u16);
+        }
+        SLOT7_HD.handle1 = -1i32;
+        SLOT7_HD.data_off1 = 0u32;
+        SLOT7_HD.blocks1 = 0u32;
+        SLOT7_HD.inserted1 = false;
+    }
+}
+
+pub fn slot7_close_all() {
+    slot7_unmount(0u8);
+    slot7_unmount(1u8);
+}
+
+// Probe an opened Human68k DOS file handle (.po / .hdv / .2mg ProDOS image) and mount on Slot 7.
+// Returns true on success (taking ownership of `handle`), or false (leaving caller to close `handle`).
+// Kept at 3 scalar params to avoid aun#1058 4-arg prologue clobber.
+#[cold]
+pub fn slot7_mount_file(drive: u8, handle: i32, force_wp: bool) -> bool {
+    if handle < 0i32 {
+        return false;
+    }
+    let h: u16 = handle as u16;
+    let fsize: i32 = dos::seek(h, 0i32, 2u16);
+    if fsize < 512i32 {
+        return false;
+    }
+    let _s0: i32 = dos::seek(h, 0i32, 0u16);
+    let buf_ptr: u32 = addr_of(BLOCK_BUF[0u16]) as u32;
+    let n: i32 = dos::read(h, buf_ptr, 64u32);
+    if n != 64i32 {
+        return false;
+    }
+    let fsize_u: u32 = fsize as u32;
+    let mut data_off: u32 = 0u32;
+    let mut data_len: u32 = fsize_u;
+    let mut wp: bool = force_wp;
+
+    // Detect 2IMG (.2mg) header ("2IMG", 64 bytes)
+    if BLOCK_BUF[0u32] == b'2'
+        && BLOCK_BUF[1u32] == b'I'
+        && BLOCK_BUF[2u32] == b'M'
+        && BLOCK_BUF[3u32] == b'G'
+    {
+        let fmt: u32 = read_le32_buf(12u32);
+        if fmt != 1u32 {
+            // Only ProDOS-order (format 1) 2IMG images are valid block devices
+            return false;
+        }
+        let flags: u32 = read_le32_buf(16u32);
+        if (flags & 0x80000000u32) != 0u32 {
+            wp = true;
+        }
+        data_off = read_le32_buf(24u32);
+        data_len = read_le32_buf(28u32);
+        if data_len == 0u32 && fsize_u > data_off {
+            data_len = fsize_u -% data_off;
+        }
+        if data_off >= fsize_u || data_len < BLOCK_BYTES || (data_off +% data_len) > fsize_u {
+            return false;
+        }
+    } else if (fsize_u & 511u32) != 0u32 {
+        return false;
+    }
+
+    let mut blocks: u32 = data_len >> 9u32;
+    if blocks == 0u32 {
+        return false;
+    }
+    if blocks > MAX_PRODOS_BLOCKS {
+        blocks = MAX_PRODOS_BLOCKS;
+    }
+
+    slot7_unmount(drive);
+    if drive == 0u8 {
+        SLOT7_HD.handle0 = handle;
+        SLOT7_HD.data_off0 = data_off;
+        SLOT7_HD.blocks0 = blocks;
+        SLOT7_HD.inserted0 = true;
+        SLOT7_HD.wp0 = wp;
+    } else {
+        SLOT7_HD.handle1 = handle;
+        SLOT7_HD.data_off1 = data_off;
+        SLOT7_HD.blocks1 = blocks;
+        SLOT7_HD.inserted1 = true;
+        SLOT7_HD.wp1 = wp;
+    }
+    true
+}
+
+// Mount an in-memory 2-block test volume on `drive` (for host unit tests without DOS).
+pub fn slot7_mount_test_mem(drive: u8, blocks: u32, wp: bool) {
+    let b: u32 = if blocks > 2u32 { 2u32 } else { blocks };
+    let base: u32 = if drive == 0u8 { 0u32 } else { 1024u32 };
+    let mut i: u32 = 0u32;
+    while i < 1024u32 {
+        TEST_MEM_BLOCKS[base +% i] = 0u8;
+        i = i +% 1u32;
+    }
+    if drive == 0u8 {
+        SLOT7_HD.handle0 = HANDLE_TEST_MEM;
+        SLOT7_HD.data_off0 = 0u32;
+        SLOT7_HD.blocks0 = b;
+        SLOT7_HD.inserted0 = true;
+        SLOT7_HD.wp0 = wp;
+    } else {
+        SLOT7_HD.handle1 = HANDLE_TEST_MEM;
+        SLOT7_HD.data_off1 = 0u32;
+        SLOT7_HD.blocks1 = b;
+        SLOT7_HD.inserted1 = true;
+        SLOT7_HD.wp1 = wp;
+    }
+}
+
+pub fn slot7_test_mem_write(drive: u8, off: u32, val: u8) {
+    let base: u32 = if drive == 0u8 { 0u32 } else { 1024u32 };
+    if off < 1024u32 {
+        TEST_MEM_BLOCKS[base +% off] = val;
+    }
+}
+
+pub fn slot7_test_mem_read(drive: u8, off: u32) -> u8 {
+    let base: u32 = if drive == 0u8 { 0u32 } else { 1024u32 };
+    if off < 1024u32 {
+        return TEST_MEM_BLOCKS[base +% off];
+    }
+    0u8
+}
+
+// Latch result registers returned to 6502 via $C0F0/$C0F1/$C0F2.
+pub fn set_result(err: u8, x: u8, y: u8) {
+    SLOT7_HD.res_err = err;
+    SLOT7_HD.res_x = x;
+    SLOT7_HD.res_y = y;
+}
+
+pub fn get_res_err() -> u8 {
+    SLOT7_HD.res_err
+}
+
+pub fn get_res_x() -> u8 {
+    SLOT7_HD.res_x
+}
+
+pub fn get_res_y() -> u8 {
+    SLOT7_HD.res_y
+}
+
+pub fn set_sp_ret_lo(v: u8) {
+    SLOT7_HD.sp_ret_lo = v;
+}
+
+pub fn set_sp_ret_hi(v: u8) {
+    SLOT7_HD.sp_ret_hi = v;
+}
+
+pub fn get_sp_ret() -> u16 {
+    {SLOT7_HD.sp_ret_hi, SLOT7_HD.sp_ret_lo}
+}
+
+// Read one 512-byte block into BLOCK_BUF; returns ProDOS/SmartPort error code.
+pub fn read_block_to_buf(drive: u8, block: u32) -> u8 {
+    let inserted: bool = if drive == 0u8 { SLOT7_HD.inserted0 } else { SLOT7_HD.inserted1 };
+    if !inserted {
+        return ERR_NODEV;
+    }
+    let blocks: u32 = if drive == 0u8 { SLOT7_HD.blocks0 } else { SLOT7_HD.blocks1 };
+    if block >= blocks {
+        return ERR_BADBLK;
+    }
+    let handle: i32 = if drive == 0u8 { SLOT7_HD.handle0 } else { SLOT7_HD.handle1 };
+    if handle == HANDLE_TEST_MEM {
+        let base: u32 = (if drive == 0u8 { 0u32 } else { 1024u32 }) +% (block << 9u32);
+        let mut i: u32 = 0u32;
+        while i < BLOCK_BYTES {
+            BLOCK_BUF[i] = TEST_MEM_BLOCKS[base +% i];
+            i = i +% 1u32;
+        }
+        return ERR_OK;
+    }
+    if handle < 0i32 {
+        return ERR_IOERR;
+    }
+    if HD_CACHE_VALID && HD_CACHE_DRIVE == drive && block >= HD_CACHE_BASE {
+        let rel: u32 = block -% HD_CACHE_BASE;
+        if rel < HD_CACHE_COUNT {
+            let src_base: u32 = rel << 9u32;
+            let mut i: u32 = 0u32;
+            while i < BLOCK_BYTES {
+                BLOCK_BUF[i] = HD_CACHE[src_base +% i];
+                i = i +% 1u32;
+            }
+            return ERR_OK;
+        }
+    }
+    let data_off: u32 = if drive == 0u8 { SLOT7_HD.data_off0 } else { SLOT7_HD.data_off1 };
+    let h: u16 = handle as u16;
+    let base: u32 = block & 0xFFFF_FFF8u32;
+    let mut cnt: u32 = blocks -% base;
+    if cnt > 8u32 {
+        cnt = 8u32;
+    }
+    let req_bytes: u32 = cnt << 9u32;
+    let base_off: i32 = (data_off +% (base << 9u32)) as i32;
+    if dos::seek(h, base_off, 0u16) >= 0i32 {
+        let nr: i32 = dos::read(h, addr_of(HD_CACHE[0u16]) as u32, req_bytes);
+        if nr == (req_bytes as i32) {
+            HD_CACHE_VALID = true;
+            HD_CACHE_DRIVE = drive;
+            HD_CACHE_BASE = base;
+            HD_CACHE_COUNT = cnt;
+            let src_base: u32 = (block -% base) << 9u32;
+            let mut i: u32 = 0u32;
+            while i < BLOCK_BYTES {
+                BLOCK_BUF[i] = HD_CACHE[src_base +% i];
+                i = i +% 1u32;
+            }
+            return ERR_OK;
+        }
+    }
+    HD_CACHE_VALID = false;
+    let file_off: i32 = (data_off +% (block << 9u32)) as i32;
+    if dos::seek(h, file_off, 0u16) < 0i32 {
+        return ERR_IOERR;
+    }
+    let n: i32 = dos::read(h, addr_of(BLOCK_BUF[0u16]) as u32, BLOCK_BYTES);
+    if n != (BLOCK_BYTES as i32) {
+        return ERR_IOERR;
+    }
+    ERR_OK
+}
+
+// Write one 512-byte block from BLOCK_BUF; returns ProDOS/SmartPort error code.
+pub fn write_block_from_buf(drive: u8, block: u32) -> u8 {
+    let inserted: bool = if drive == 0u8 { SLOT7_HD.inserted0 } else { SLOT7_HD.inserted1 };
+    if !inserted {
+        return ERR_NODEV;
+    }
+    let wp: bool = if drive == 0u8 { SLOT7_HD.wp0 } else { SLOT7_HD.wp1 };
+    if wp {
+        return ERR_WP;
+    }
+    let blocks: u32 = if drive == 0u8 { SLOT7_HD.blocks0 } else { SLOT7_HD.blocks1 };
+    if block >= blocks {
+        return ERR_BADBLK;
+    }
+    let handle: i32 = if drive == 0u8 { SLOT7_HD.handle0 } else { SLOT7_HD.handle1 };
+    if handle == HANDLE_TEST_MEM {
+        let base: u32 = (if drive == 0u8 { 0u32 } else { 1024u32 }) +% (block << 9u32);
+        let mut i: u32 = 0u32;
+        while i < BLOCK_BYTES {
+            TEST_MEM_BLOCKS[base +% i] = BLOCK_BUF[i];
+            i = i +% 1u32;
+        }
+        return ERR_OK;
+    }
+    if handle < 0i32 {
+        return ERR_IOERR;
+    }
+    let data_off: u32 = if drive == 0u8 { SLOT7_HD.data_off0 } else { SLOT7_HD.data_off1 };
+    let file_off: i32 = (data_off +% (block << 9u32)) as i32;
+    let h: u16 = handle as u16;
+    if dos::seek(h, file_off, 0u16) < 0i32 {
+        return ERR_IOERR;
+    }
+    let n: i32 = dos::write(h, addr_of(BLOCK_BUF[0u16]) as u32, BLOCK_BYTES);
+    if n != (BLOCK_BYTES as i32) {
+        return ERR_IOERR;
+    }
+    if HD_CACHE_VALID && HD_CACHE_DRIVE == drive && block >= HD_CACHE_BASE {
+        let rel: u32 = block -% HD_CACHE_BASE;
+        if rel < HD_CACHE_COUNT {
+            let dst_base: u32 = rel << 9u32;
+            let mut i: u32 = 0u32;
+            while i < BLOCK_BYTES {
+                HD_CACHE[dst_base +% i] = BLOCK_BUF[i];
+                i = i +% 1u32;
+            }
+        }
+    }
+    ERR_OK
+}
+
+pub fn format_drive(drive: u8) -> u8 {
+    let inserted: bool = if drive == 0u8 { SLOT7_HD.inserted0 } else { SLOT7_HD.inserted1 };
+    if !inserted {
+        return ERR_NODEV;
+    }
+    let wp: bool = if drive == 0u8 { SLOT7_HD.wp0 } else { SLOT7_HD.wp1 };
+    if wp {
+        return ERR_WP;
+    }
+    ERR_OK
+}
