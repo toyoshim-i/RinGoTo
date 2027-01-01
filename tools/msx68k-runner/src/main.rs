@@ -61,6 +61,13 @@ fn x68k_scancode(ch: u8) -> Option<(u8, bool)> {
     }
 }
 
+fn press_scancode(vm: &mut X68kVm, code: u8, hold_steps: usize) {
+    vm.bus.mfp.push_keyboard_byte(code);
+    vm.run_steps(hold_steps);
+    vm.bus.mfp.push_keyboard_byte(code | 0x80);
+    vm.run_steps(hold_steps);
+}
+
 fn type_text(vm: &mut X68kVm, s: &str, steps_per_key: usize) {
     for &b in s.as_bytes() {
         if let Some((code, shift)) = x68k_scancode(b) {
@@ -400,10 +407,10 @@ fn main() {
         vm.run_steps(2_000_000);
         type_text(&mut vm, "RINGOTO\r", 400_000);
         vm.run_steps(8_000_000);
-        // Open ESC menu, move cursor down 5 times (to SPEED), toggle SYNC -> TURBO
-        type_text(&mut vm, "\x1b", 400_000);
+        // Open OPT.1 ($72) menu, move cursor down & toggle SYNC -> TURBO via 'T' hotkey
+        press_scancode(&mut vm, 0x72, 1_500_000);
         vm.run_steps(4_000_000);
-        type_text(&mut vm, "jjjjj ", 400_000);
+        type_text(&mut vm, "jjt", 400_000);
         vm.run_steps(2_000_000);
         let px1 = dump_gvram_page2_ppm(&mut vm, &PathBuf::from("build/menu_main.ppm"));
         eprintln!("[menu] Main menu (after cursor move + TURBO toggle) px={px1}");
@@ -422,11 +429,135 @@ fn main() {
         return;
     }
 
+    if args.get(1).map(String::as_str) == Some("--diag-disk") {
+        let share_dir = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("build"));
+        let launch_cmd = args.get(3).map(String::as_str).unwrap_or("RINGOTO DISK1.DSK");
+        let max_ms = args.get(4).and_then(|s| s.parse::<u64>().ok()).unwrap_or(150);
+        let ipl = std::fs::read("roms/IPLROM.DAT").expect("read IPLROM.DAT");
+        let cgrom = std::fs::read("roms/CGROM.DAT").expect("read CGROM.DAT");
+        let human = std::fs::read("disks/HUMAN302.XDF").expect("read HUMAN302.XDF");
+        let mut vm = X68kVm::new(
+            VmConfig::app_vm()
+                .with_speed_mode(CpuSpeedMode::Burst)
+                .with_ram_mb(4),
+        );
+        vm.bus.load_ipl_rom(&ipl);
+        vm.bus.load_cgrom(&cgrom);
+        assert!(vm.bus.insert_floppy(0, human, false));
+        vm.bus.install_host_remote_drives(vec![share_dir]);
+        vm.reset().unwrap();
+        vm.run_steps(18_000_000);
+        type_text(&mut vm, "C:\r", 400_000);
+        vm.run_steps(2_000_000);
+        type_text(&mut vm, &format!("{launch_cmd}\r"), 400_000);
+        vm.run_steps(4_000_000);
+
+        let rd_u32 = |vm: &mut X68kVm, a: u32| -> u32 {
+            ((vm.bus.read_u8(a, true).unwrap_or(0) as u32) << 24)
+                | ((vm.bus.read_u8(a + 1, true).unwrap_or(0) as u32) << 16)
+                | ((vm.bus.read_u8(a + 2, true).unwrap_or(0) as u32) << 8)
+                | (vm.bus.read_u8(a + 3, true).unwrap_or(0) as u32)
+        };
+        let mut aun_a5 = 0u32;
+        for _ in 0..4000 {
+            let pc = vm.cpu_state.pc;
+            let a4 = vm.cpu_state.a[4];
+            let a5 = vm.cpu_state.a[5];
+            if pc < 0x00C0_0000 {
+                let cand = if a5 == a4.wrapping_add(1024)
+                    && (0x0001_0000..0x003F_0000).contains(&a4)
+                {
+                    rd_u32(&mut vm, a4.wrapping_sub(64))
+                } else {
+                    a5
+                };
+                if (0x0001_8000..0x003F_0000).contains(&cand) {
+                    aun_a5 = cand;
+                    break;
+                }
+            }
+            vm.run_steps(2_000);
+        }
+        let d2_base = aun_a5.wrapping_sub(32768);
+        let cpu_base = aun_a5.wrapping_sub(32688);
+        let clk_addr = aun_a5.wrapping_sub(32650);
+        let vsync_addr = aun_a5.wrapping_sub(32012);
+        let mut prev_clk = rd_u32(&mut vm, clk_addr);
+        let mut prev_acyc = rd_u32(&mut vm, cpu_base);
+        let mut prev_trk = vm.bus.read_u8(d2_base + 22, true).unwrap_or(0) >> 1;
+        let mut hist = Vec::new();
+        let mut trk_counts = [0u32; 35];
+        let mut pc_samples = Vec::new();
+        let mut idle_streak = 0u32;
+        for step in 0..max_ms {
+            vm.run_steps(1_000_000);
+            let clk = rd_u32(&mut vm, clk_addr);
+            let acyc = rd_u32(&mut vm, cpu_base);
+            let pc = ((vm.bus.read_u8(cpu_base + 4, true).unwrap_or(0) as u16) << 8)
+                | (vm.bus.read_u8(cpu_base + 5, true).unwrap_or(0) as u16);
+            let htrk = vm.bus.read_u8(d2_base + 22, true).unwrap_or(0);
+            let mot = vm.bus.read_u8(d2_base + 25, true).unwrap_or(0);
+            let pend = vm.bus.read_u8(d2_base + 26, true).unwrap_or(0);
+            let trk = htrk >> 1;
+            if pc_samples.len() < 30 {
+                pc_samples.push((step, pc, trk, mot, acyc));
+            }
+            if clk != prev_clk {
+                let d_acyc = acyc.wrapping_sub(prev_acyc);
+                let d_clk = clk.wrapping_sub(prev_clk);
+                if (trk as usize) < 35 {
+                    trk_counts[trk as usize] += d_clk;
+                }
+                if hist.len() < 40 {
+                    hist.push((step, prev_trk, trk, d_clk, d_acyc, acyc));
+                }
+                prev_clk = clk;
+                prev_acyc = acyc;
+                prev_trk = trk;
+            }
+            if step > 10 && (mot == 0 || pend != 0) && acyc > 1_000_000 {
+                idle_streak += 1;
+                if idle_streak >= 3 {
+                    let vs = rd_u32(&mut vm, vsync_addr);
+                    eprintln!(
+                        "[diag] {launch_cmd}: motor idle at step={step} a_cyc={acyc} ({:.2}s Apple II) vsync={vs} ({:.2}s host) total_trk_sw={clk}",
+                        acyc as f64 / 1_020_484.0,
+                        vs as f64 / 55.537
+                    );
+                    break;
+                }
+            } else {
+                idle_streak = 0;
+            }
+        }
+        let acyc = rd_u32(&mut vm, cpu_base);
+        let clk = rd_u32(&mut vm, clk_addr);
+        let vs = rd_u32(&mut vm, vsync_addr);
+        eprintln!(
+            "[diag] FINAL {launch_cmd}: a_cyc={acyc} ({:.2}s Apple II) vsync={vs} ({:.2}s host) trk_sw={clk}",
+            acyc as f64 / 1_020_484.0,
+            vs as f64 / 55.537
+        );
+        eprintln!("[diag] First 30 track switches (step, old->new, d_sw, d_acyc, revs):");
+        for (st, ot, nt, dc, da, ac) in hist.iter().take(30) {
+            eprintln!("  step={st:3} T{ot:02}->T{nt:02} (+{dc} sw) d_acyc={da:7} ({:.2} revs) total={:.2}s", *da as f64 / 212992.0, *ac as f64 / 1_020_484.0);
+        }
+        let unique: usize = trk_counts.iter().filter(|&&c| c > 0).count();
+        eprintln!("[diag] Unique tracks touched={unique}, top tracks: {:?}",
+            trk_counts.iter().enumerate().filter(|&(_, &c)| c > 0).collect::<Vec<_>>());
+        eprintln!("[diag] PC samples:");
+        for (st, pc, trk, mot, ac) in &pc_samples {
+            eprintln!("  step={st:2} PC=${pc:04X} T{trk:02} mot={mot} t={:.2}s", *ac as f64 / 1_020_484.0);
+        }
+        return;
+    }
+
     if args.get(1).map(String::as_str) == Some("--boot-prodos") {
         let msx68k_dir = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("."));
         let share_dir = PathBuf::from(args.get(3).map(String::as_str).unwrap_or("build"));
         let out_ppm = PathBuf::from(args.get(4).map(String::as_str).unwrap_or("build/prodos_screen.ppm"));
         let rounds: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(15);
+        let launch_cmd = args.get(6).map(String::as_str).unwrap_or("RINGOTO DISK1.DSK");
 
         let ipl = std::fs::read(msx68k_dir.join("roms/IPLROM.DAT")).expect("read IPLROM.DAT");
         let cgrom = std::fs::read(msx68k_dir.join("roms/CGROM.DAT")).expect("read CGROM.DAT");
@@ -446,22 +577,12 @@ fn main() {
         vm.run_steps(18_000_000);
         type_text(&mut vm, "C:\r", 400_000);
         vm.run_steps(2_000_000);
-        type_text(&mut vm, "RINGOTO DISK1.DSK\r", 400_000);
+        type_text(&mut vm, &format!("{launch_cmd}\r"), 400_000);
 
         let mut idle_hits = 0usize;
+        let mut aun_a5 = 0u32;
         for r in 0..rounds {
             vm.run_steps(20_000_000);
-            let bss_base = if vm.cpu_state.a[5] == vm.cpu_state.a[4].wrapping_add(1024) {
-                let a = vm.cpu_state.a[4].wrapping_sub(64);
-                let b0 = vm.bus.read_u8(a, true).unwrap_or(0) as u32;
-                let b1 = vm.bus.read_u8(a + 1, true).unwrap_or(0) as u32;
-                let b2 = vm.bus.read_u8(a + 2, true).unwrap_or(0) as u32;
-                let b3 = vm.bus.read_u8(a + 3, true).unwrap_or(0) as u32;
-                ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3).wrapping_sub(32768)
-            } else {
-                vm.cpu_state.a[5].wrapping_sub(32768)
-            };
-            let data_base = bss_base.wrapping_sub(68); // CPU(16B) + CACHE_TRACK/CLOCK(12B) + SLOT6_DISK2(40B)
             let rd_u32 = |vm: &mut X68kVm, a: u32| -> u32 {
                 let b0 = vm.bus.read_u8(a, true).unwrap_or(0) as u32;
                 let b1 = vm.bus.read_u8(a + 1, true).unwrap_or(0) as u32;
@@ -474,23 +595,52 @@ fn main() {
                 let b1 = vm.bus.read_u8(a + 1, true).unwrap_or(0) as u16;
                 (b0 << 8) | b1
             };
-            let a_cyc = rd_u32(&mut vm, data_base);
-            let a_pc = rd_u16(&mut vm, data_base + 4);
-            let d2_htrk = vm.bus.read_u8(data_base + 28 + 10, true).unwrap_or(0);
-            let d2_mot = vm.bus.read_u8(data_base + 28 + 13, true).unwrap_or(0);
-            let d2_ins = vm.bus.read_u8(data_base + 28 + 20, true).unwrap_or(0);
-            let d2_lat = vm.bus.read_u8(data_base + 28 + 24, true).unwrap_or(0);
+            if aun_a5 == 0 {
+                for _ in 0..4000 {
+                    let pc = vm.cpu_state.pc;
+                    let a4 = vm.cpu_state.a[4];
+                    let a5 = vm.cpu_state.a[5];
+                    if pc < 0x00C0_0000 {
+                        let cand = if a5 == a4.wrapping_add(1024)
+                            && (0x0001_0000..0x003F_0000).contains(&a4)
+                        {
+                            rd_u32(&mut vm, a4.wrapping_sub(64))
+                        } else {
+                            a5
+                        };
+                        if (0x0001_8000..0x003F_0000).contains(&cand) {
+                            aun_a5 = cand;
+                            break;
+                        }
+                    }
+                    vm.run_steps(2_000);
+                }
+            }
+            let d2_base = aun_a5.wrapping_sub(32768);
+            let cpu_base = aun_a5.wrapping_sub(32688);
+            let clk_addr = aun_a5.wrapping_sub(32650);
+            let vsync_addr = aun_a5.wrapping_sub(32012);
+            let a_cyc = rd_u32(&mut vm, cpu_base);
+            let a_pc = rd_u16(&mut vm, cpu_base + 4);
+            let d2_htrk = vm.bus.read_u8(d2_base + 22, true).unwrap_or(0);
+            let d2_mot = vm.bus.read_u8(d2_base + 25, true).unwrap_or(0);
+            let d2_pos = rd_u16(&mut vm, d2_base + 20);
+            let cache_clk = rd_u32(&mut vm, clk_addr);
+            let vsyncs = rd_u32(&mut vm, vsync_addr);
             let px = dump_gvram_page2_ppm(&mut vm, &out_ppm);
             eprintln!(
-                "[prodos] round {:2}/{}: 6502_PC=${:04X} cyc={} htrk={} mot={} ins={} latch=${:02X} Page2_px={}",
+                "[prodos] round {:2}/{}: PC=${:04X} a_cyc={} ({:.2}s) vsync={} ({:.2}s) htrk={} mot={} pos={} trk_sw={} px={}",
                 r + 1,
                 rounds,
                 a_pc,
                 a_cyc,
+                a_cyc as f64 / 1_020_484.0,
+                vsyncs,
+                vsyncs as f64 / 55.537,
                 d2_htrk,
                 d2_mot,
-                d2_ins,
-                d2_lat,
+                d2_pos,
+                cache_clk,
                 px
             );
             if r >= 40 && d2_mot == 0 && px > 500 {
@@ -622,10 +772,10 @@ fn main() {
         let c1 = read_apple_cyc(&mut vm);
         eprintln!("[bench] a5=${aun_a5:06X} off={cpu_a5_off} CPU=${cpu_base:06X} PC=${:04X}, sanity total_cycles: {c0} -> {c1} (+{})", read_apple_pc(&mut vm), c1.wrapping_sub(c0));
 
-        // Switch to TURBO via ESC menu so TimeKeeper does not throttle fast builds
-        type_text(&mut vm, "\x1b", 400_000);
+        // Switch to TURBO via OPT.1 ($72) menu 'T' hotkey so TimeKeeper does not throttle fast builds
+        press_scancode(&mut vm, 0x72, 1_500_000);
         vm.run_steps(3_000_000);
-        type_text(&mut vm, "jjjjj \x1b", 400_000);
+        type_text(&mut vm, "t\x1b", 400_000);
         vm.run_steps(3_000_000);
 
         // Start an infinite Applesoft BASIC loop so CPU never finishes into the $C000 key-wait loop
