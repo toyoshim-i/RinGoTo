@@ -24,6 +24,10 @@ volatile static mut TVRAM_P0: [u8; 32768] @ 0x00E00000;
 volatile static mut TVRAM_P1: [u8; 32768] @ 0x00E20000;
 volatile static mut TPAL: [u16; 16] @ 0x00E82200;
 
+pub const CRT_MODE_COLOR: u8 = 0u8;
+pub const CRT_MODE_WHITE: u8 = 1u8;
+pub const CRT_MODE_GREEN: u8 = 2u8;
+
 static mut PREV_LORES_MODE: bool = false;
 static mut PREV_MIXED_MODE: bool = false;
 static mut PREV_ALTCHARSET: bool = false;
@@ -31,6 +35,8 @@ static mut PREV_TEXT_PAGE2: bool = false;
 static mut PREV_VICON_R2: u16 = 0u16;
 static mut HIRES_768_ACTIVE: bool = false;
 static mut PREV_768_MODE_KEY: u8 = 0xFFu8;
+static mut CRT_MODE: u8 = 0u8;
+static mut HIRES_LUT_IS_MONO: bool = false;
 
 // Precomputed 16B-aligned GVRAM pixel LUTs (docs/DESIGN.md):
 //   HIRES_LUT: 2,048 entries x 8 words (32 KB), indexed by
@@ -96,6 +102,46 @@ const APPLE2_PALETTE: [u16; 16] = [
     0xFFE2u16, // 13: Yellow
     0xF974u16, // 14: Aquamarine
     0xFFFEu16, // 15: White
+];
+
+// Luminance-mapped White monochrome palette (preserves LORES/DLGR shading; index 15 = crisp white)
+const APPLE2_PALETTE_WHITE: [u16; 16] = [
+    0x0000u16, // 0: Black
+    0x5AD6u16, // 1: Magenta (Y~0.35)
+    0x4210u16, // 2: Dark Blue (Y~0.25)
+    0x7BDEu16, // 3: Purple (Y~0.50)
+    0x6318u16, // 4: Dark Green (Y~0.40)
+    0x7BDEu16, // 5: Dark Gray (Y~0.50)
+    0x8420u16, // 6: Medium Blue (Y~0.52)
+    0xBDEEu16, // 7: Light Blue (Y~0.74)
+    0x5AD6u16, // 8: Brown (Y~0.35)
+    0x9CE6u16, // 9: Orange (Y~0.61)
+    0xB5ACu16, // 10: Light Gray (Y~0.71)
+    0xC630u16, // 11: Pink (Y~0.77)
+    0xAD6Au16, // 12: Light Green (Y~0.68)
+    0xE738u16, // 13: Yellow (Y~0.90)
+    0xCE72u16, // 14: Aquamarine (Y~0.81)
+    0xFFFEu16, // 15: White (Y=1.00)
+];
+
+// Classic Apple Monitor II P31 phosphor green palette (index 15 = vivid P31 green)
+const APPLE2_PALETTE_GREEN: [u16; 16] = [
+    0x0000u16, // 0: Black
+    0x5884u16, // 1: Magenta
+    0x4044u16, // 2: Dark Blue
+    0x78C6u16, // 3: Purple
+    0x6086u16, // 4: Dark Green
+    0x78C6u16, // 5: Dark Gray
+    0x80C8u16, // 6: Medium Blue
+    0xB90Au16, // 7: Light Blue
+    0x5884u16, // 8: Brown
+    0x98C8u16, // 9: Orange
+    0xB10Au16, // 10: Light Gray
+    0xC10Cu16, // 11: Pink
+    0xA90Au16, // 12: Light Green
+    0xE14Eu16, // 13: Yellow
+    0xC94Cu16, // 14: Aquamarine
+    0xF990u16, // 15: P31 Green
 ];
 
 const TEXT_ROW_BASE: [u16; 24] = [
@@ -473,48 +519,126 @@ pub fn restore_crtc_hrl() {
     SYSPORT_HRL = 0x00u8;
 }
 
+pub fn crt_mode() -> u8 {
+    CRT_MODE
+}
+
+pub fn crt_palette_color(mode: u8, idx: u16) -> u16 {
+    if mode == CRT_MODE_WHITE {
+        APPLE2_PALETTE_WHITE[idx]
+    } else if mode == CRT_MODE_GREEN {
+        APPLE2_PALETTE_GREEN[idx]
+    } else {
+        APPLE2_PALETTE[idx]
+    }
+}
+
 pub fn init_palette() {
+    let mode: u8 = CRT_MODE;
     let mut i: u16 = 0u16;
     while i < 16u16 {
-        GPAL[i] = APPLE2_PALETTE[i];
+        GPAL[i] = crt_palette_color(mode, i);
         i = i +% 1u16;
     }
 }
 
-// Precompute 32KB HIRES LUT and 16KB TEXT LUT once at startup so GVRAM blits
-// perform direct 32-bit move.l x3 + move.w x1 transfers with zero pixel math.
-pub fn init_video_luts() {
-    // 1. Build 2,048-entry HIRES LUT (each entry = 8 words = 16 bytes)
+// Build 2,048-entry HIRES LUT (32 KB): artifact-color in COLOR mode, razor-sharp
+// 1-dot monochrome (zero NTSC fringing) in WHITE/GREEN modes.
+fn rebuild_hires_lut(mono: bool) {
+    HIRES_LUT_IS_MONO = mono;
     let mut idx: u16 = 0u16;
     while idx < 2048u16 {
-        let left_bit: u16 = idx & 1u16;
-        let cur_b: u16 = (idx >> 1u16) & 0xFFu16;
-        let right_bit: u16 = (idx >> 9u16) & 1u16;
-        let mut x_odd: bool = (idx & 0x0400u16) != 0u16;
-        let mut win: u16 = left_bit | ((cur_b & 0x7Fu16) << 1u16) | (right_bit << 8u16);
-        let hi_pal: bool = (cur_b & 0x80u16) != 0u16;
-        let even_c: u16 = if hi_pal { 6u16 } else { 3u16 };
-        let odd_c: u16 = if hi_pal { 9u16 } else { 12u16 };
         let base: u16 = idx << 3u16;
-        let mut k: u16 = 0u16;
-        while k < 7u16 {
-            let px: u16 = if (win & 2u16) == 0u16 {
-                0u16
-            } else if (win & 5u16) != 0u16 {
-                15u16
-            } else if x_odd {
-                odd_c
-            } else {
-                even_c
-            };
-            HIRES_LUT[base +% k] = px;
-            win = win >> 1u16;
-            x_odd = !x_odd;
-            k = k +% 1u16;
+        if mono {
+            let mut bits: u16 = (idx >> 1u16) & 0x7Fu16;
+            let mut k: u16 = 0u16;
+            while k < 7u16 {
+                HIRES_LUT[base +% k] = if (bits & 1u16) != 0u16 { 15u16 } else { 0u16 };
+                bits = bits >> 1u16;
+                k = k +% 1u16;
+            }
+        } else {
+            let left_bit: u16 = idx & 1u16;
+            let cur_b: u16 = (idx >> 1u16) & 0xFFu16;
+            let right_bit: u16 = (idx >> 9u16) & 1u16;
+            let mut x_odd: bool = (idx & 0x0400u16) != 0u16;
+            let mut win: u16 = left_bit | ((cur_b & 0x7Fu16) << 1u16) | (right_bit << 8u16);
+            let hi_pal: bool = (cur_b & 0x80u16) != 0u16;
+            let even_c: u16 = if hi_pal { 6u16 } else { 3u16 };
+            let odd_c: u16 = if hi_pal { 9u16 } else { 12u16 };
+            let mut k: u16 = 0u16;
+            while k < 7u16 {
+                let px: u16 = if (win & 2u16) == 0u16 {
+                    0u16
+                } else if (win & 5u16) != 0u16 {
+                    15u16
+                } else if x_odd {
+                    odd_c
+                } else {
+                    even_c
+                };
+                HIRES_LUT[base +% k] = px;
+                win = win >> 1u16;
+                x_odd = !x_odd;
+                k = k +% 1u16;
+            }
         }
         HIRES_LUT[base +% 7u16] = 0u16;
         idx = idx +% 1u16;
     }
+}
+
+pub fn set_crt_mode(mmu: &mut Mmu, mode: u8) {
+    let m: u8 = if mode <= CRT_MODE_GREEN { mode } else { CRT_MODE_COLOR };
+    CRT_MODE = m;
+    init_palette();
+    let want_mono: bool = m != CRT_MODE_COLOR;
+    if want_mono != HIRES_LUT_IS_MONO {
+        rebuild_hires_lut(want_mono);
+        mmu.mark_hires1_main_all();
+        mmu.mark_hires2_main_all();
+        mmu.mark_hires1_aux_all();
+        mmu.mark_hires2_aux_all();
+    }
+}
+
+pub fn cycle_crt_mode(mmu: &mut Mmu, dir: i8) -> u8 {
+    let cur: u8 = CRT_MODE;
+    let next: u8 = if dir >= 0i8 {
+        if cur == CRT_MODE_COLOR {
+            CRT_MODE_WHITE
+        } else if cur == CRT_MODE_WHITE {
+            CRT_MODE_GREEN
+        } else {
+            CRT_MODE_COLOR
+        }
+    } else {
+        if cur == CRT_MODE_COLOR {
+            CRT_MODE_GREEN
+        } else if cur == CRT_MODE_GREEN {
+            CRT_MODE_WHITE
+        } else {
+            CRT_MODE_COLOR
+        }
+    };
+    set_crt_mode(mmu, next);
+    next
+}
+
+pub fn apply_osd_vicon() {
+    if HIRES_768_ACTIVE {
+        return;
+    }
+    let r2: u16 = (PREV_VICON_R2 & 0x000Fu16) | osd_x68k::vicon_sp_bit();
+    PREV_VICON_R2 = r2;
+    VICON_R2 = r2;
+}
+
+// Precompute 32KB HIRES LUT and 32KB TEXT LUT once at startup so GVRAM blits
+// perform direct 32-bit move.l x3 + move.w x1 transfers with zero pixel math.
+pub fn init_video_luts() {
+    // 1. Build 2,048-entry HIRES LUT (each entry = 8 words = 16 bytes)
+    rebuild_hires_lut(CRT_MODE != CRT_MODE_COLOR);
 
     // 2. Build 256-glyph TEXT LUT (0..127 normal, 128..255 inverse; 8 scanlines x 8 words each)
     //    g 0..63 = ASCII $20..$5F, g 64..95 = lowercase $60..$7F, g 96..127 = MouseText $40..$5F
@@ -630,6 +754,57 @@ __bt7_lp:
             in("d0") src_ptr,
             in("d1") dst_ptr,
             clobbers(d0, d1, a0, a1)
+        );
+    }
+}
+
+// Fast 1bpp 560x192 monochrome DHGR span blit in 768x512 mode (2048 B/line, vertically doubled).
+// Renders (grp_cnt_m1 + 1) 4-byte groups -> 28 crisp monochrome dots each (zero NTSC color bleed).
+fn blit_dhgr_mono_span_768(aux_ptr: u32, main_ptr: u32, gvram_ptr: u32, grp_cnt_m1: u32) {
+    unsafe {
+        asm!(
+            "
+            movem.l d3-d5/a3, -(sp)
+            movea.l a1, a3
+            lea     2048(a3), a3
+            move.w  d0, d4
+__bdm_grp:
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            andi.w  #$007F, d0
+            moveq   #0, d1
+            move.b  (a2)+, d1
+            andi.w  #$007F, d1
+            lsl.w   #7, d1
+            or.w    d1, d0
+            moveq   #0, d1
+            move.b  (a0)+, d1
+            andi.w  #$007F, d1
+            swap    d1
+            lsr.l   #2, d1
+            or.l    d1, d0
+            moveq   #0, d1
+            move.b  (a2)+, d1
+            andi.w  #$007F, d1
+            swap    d1
+            lsl.l   #5, d1
+            or.l    d1, d0
+            moveq   #27, d5
+__bdm_px:
+            lsr.l   #1, d0
+            scs     d1
+            andi.w  #$000F, d1
+            move.w  d1, (a1)+
+            move.w  d1, (a3)+
+            dbra    d5, __bdm_px
+            dbra    d4, __bdm_grp
+            movem.l (sp)+, d3-d5/a3
+            ",
+            in("a0") aux_ptr,
+            in("a2") main_ptr,
+            in("a1") gvram_ptr,
+            in("d0") grp_cnt_m1,
+            clobbers(d0, d1, a0, a1, a2)
         );
     }
 }
@@ -1215,7 +1390,11 @@ fn render_video_768(mmu: &mut Mmu, flash_on: bool) {
                     let gx: u32 = (HIRES_ORIGIN_X +% (start_g *% 28u16)) as u32;
                     let gy: u32 = (HIRES_ORIGIN_Y +% (y << 1u16)) as u32;
                     let dst: u32 = GVRAM_PAGE0 +% (gy << 11u32) +% (gx << 1u32);
-                    blit_dhgr_span_768(a_base +% row_off +% col0, m_base +% row_off +% col0, dst, (end_g -% start_g) as u32);
+                    if CRT_MODE != CRT_MODE_COLOR {
+                        blit_dhgr_mono_span_768(a_base +% row_off +% col0, m_base +% row_off +% col0, dst, (end_g -% start_g) as u32);
+                    } else {
+                        blit_dhgr_span_768(a_base +% row_off +% col0, m_base +% row_off +% col0, dst, (end_g -% start_g) as u32);
+                    }
                 } else {
                     draw_hires40_row_768(m_base +% row_off, y);
                 }
@@ -1641,4 +1820,33 @@ fn video_iie_mousetext_and_dhgr_color_decode() {
     assert!(rol4_aux_color(0x0Fu8) == 15u16);
     assert!(DHGR_COL_PAIR[8u16] == 0x0001_0001u32);
     assert!(DHGR_COL_PAIR[12u16] == 0x0009_0009u32);
+}
+
+#[test]
+fn video_crt_modes_and_mono_hires_lut() {
+    // Palette lookup: COLOR index 9 = Orange ($6FC0), WHITE index 15 = $FFFE, GREEN index 15 = $F990
+    assert!(crt_palette_color(CRT_MODE_COLOR, 9u16) == 0x6FC0u16);
+    assert!(crt_palette_color(CRT_MODE_WHITE, 15u16) == 0xFFFEu16);
+    assert!(crt_palette_color(CRT_MODE_GREEN, 15u16) == 0xF990u16);
+    assert!(crt_palette_color(CRT_MODE_GREEN, 0u16) == 0x0000u16);
+
+    // Artifact color LUT: isolated single bit 0 in even column -> Purple (3)
+    rebuild_hires_lut(false);
+    let idx_iso: u16 = 0x01u16 << 1u16; // cur_b=0x01, left=0, right=0, col_odd=0
+    assert!(HIRES_LUT[idx_iso << 3u16] == 3u16);
+    assert!(HIRES_LUT[(idx_iso << 3u16) +% 1u16] == 0u16);
+
+    // Mono LUT: isolated single bit 0 -> crisp lit color 15 (zero artifact color), bit 1 -> 0
+    rebuild_hires_lut(true);
+    assert!(HIRES_LUT[idx_iso << 3u16] == 15u16);
+    assert!(HIRES_LUT[(idx_iso << 3u16) +% 1u16] == 0u16);
+    // Bit 7 (high-bit palette shift) ignored in mono: cur_b=$85 (bits 0,2) -> 15,0,15,0,0,0,0
+    let idx_hi: u16 = 0x85u16 << 1u16;
+    assert!(HIRES_LUT[idx_hi << 3u16] == 15u16);
+    assert!(HIRES_LUT[(idx_hi << 3u16) +% 1u16] == 0u16);
+    assert!(HIRES_LUT[(idx_hi << 3u16) +% 2u16] == 15u16);
+    assert!(HIRES_LUT[(idx_hi << 3u16) +% 3u16] == 0u16);
+
+    // Restore default color LUT
+    rebuild_hires_lut(false);
 }
