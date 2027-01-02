@@ -616,17 +616,53 @@ fn pos_arg_ptr(idx: u8) -> u32 {
     }
 }
 
+// Dedicated 16 KB private stack in .bss so RINGOTO.X can unconditionally shrink its
+// Human68k memory block via _SETBLOCK under COMMAND.X, mint, and background SMB TSRs,
+// while also providing ample supervisor-mode IRQ headroom for network/storage handlers.
+#[align(4)]
+static mut APP_STACK: [u8; 16384];
+
+#[export("__fn_app_stack_top")]
+pub fn app_stack_top() -> u32 {
+    ((addr_of(APP_STACK[0u16]) as u32) +% 16384u32) & 0xFFFF_FFFCu32
+}
+
 pub fn main() -> u16 {
-    // Capture Human68k startup command-line register a2 before any function call clobbers it.
-    let mut entry_a2: u32 = 0u32;
+    // Capture Human68k startup registers (a0=MCB, a1=bss_end, a2=cmdline) at instruction 0
+    // before any compiler scratch uses a0, switch SP to our private 16 KB .bss stack,
+    // invoke run_app(a0, a1, a2), and exit directly via DOS _EXIT2 ($FF4C).
     unsafe {
         asm!(
-            "move.l a2, d0",
-            out("d0") entry_a2,
-            clobbers()
+            "
+            movem.l a0-a2, -(sp)
+            bsr     __fn_app_stack_top
+            movea.l d0, a3
+            movem.l (sp)+, d0-d2
+            movea.l a3, sp
+            bsr     __fn_run_app
+            move.w  d0, -(sp)
+            .word   $FF4C
+            ",
+            clobbers(d0, d1, d2, a0, a1, a2, a3)
         );
     }
+    0u16
+}
 
+fn sync_osd_settings(is_turbo: bool, render_div: u8) {
+    let mut p: u16 = if is_turbo { 1u16 } else { 0u16 };
+    p = p | (((MMU.vbl_mode() & 3u8) as u16) << 1u16);
+    p = p | (((render_div & 3u8) as u16) << 3u16);
+    p = p | (((input_x68k::input_mode() & 3u8) as u16) << 5u16);
+    if audio_x68k::audio_mode() == audio_x68k::AUDIO_MODE_OPM {
+        p = p | 0x0080u16;
+    }
+    p = p | (((video_x68k::crt_mode() & 3u8) as u16) << 8u16);
+    osd_x68k::sync_settings(p);
+}
+
+#[export("__fn_run_app")]
+pub fn run_app(entry_a0: u32, entry_a1: u32, entry_a2: u32) -> u16 {
     MMU.reset();
     let cli_rc: u8 = parse_cli_args(entry_a2);
     if cli_rc == CLI_HELP {
@@ -637,9 +673,9 @@ pub fn main() -> u16 {
         print_usage();
         return 1u16;
     }
-    // Allocate isolated top-of-memory 4KB DMA buffer before any dos::read so
-    // PhantomX Write-Back cache is never demoted on .bss or APPLE_SLAB.
-    dma_io::init();
+    // Unconditionally shrink process block past .bss/APP_STACK and allocate an isolated
+    // top-of-memory 4 KB DMA bounce buffer before any dos::read.
+    dma_io::init(entry_a0, entry_a1, app_stack_top());
     if !load_rom() {
         dma_io::shutdown();
         return 1u16;
@@ -706,6 +742,7 @@ pub fn main() -> u16 {
     video_x68k::show_text_page();
     input_x68k::init_input();
     audio_x68k::init_audio();
+    sync_osd_settings(false, 1u8);
 
     let use_vsync_irq: bool = vsync_x68k::vsync_start();
 
@@ -726,6 +763,7 @@ pub fn main() -> u16 {
     let mut last_vsync: u32 = vsync_x68k::vsync_ticks();
     let mut prev_vdisp: bool = vsync_x68k::mfp_vdisp_active();
     let mut prev_opt1: bool = (iocs::bitsns(14u8) & 0x04u8) != 0u8;
+    let mut prev_opt2_mask: u8 = 0u8;
     osd_x68k::reset_speed_sample(0u32, if use_vsync_irq { last_vsync } else { 0u32 });
 
     loop {
@@ -792,9 +830,10 @@ pub fn main() -> u16 {
             disk2::slot6_osd_state(CPU.total_cycles),
         );
 
-        // OPT.1 (key matrix group 14, bit 2 = scancode $72) opens TVRAM overlay menu;
-        // ESC ($1B) passes straight through to the Apple II!
-        let opt1_now: bool = (iocs::bitsns(14u8) & 0x04u8) != 0u8;
+        // OPT.1 (group 14 bit 2 = $72) opens TVRAM overlay menu;
+        // OPT.2 (group 14 bit 3 = $73) + T/V/F/I/A/C/O toggles settings live without pausing!
+        let grp14: u8 = iocs::bitsns(14u8);
+        let opt1_now: bool = (grp14 & 0x04u8) != 0u8;
         let open_menu: bool = opt1_now && !prev_opt1;
         prev_opt1 = opt1_now;
         if unlikely(open_menu) {
@@ -803,6 +842,7 @@ pub fn main() -> u16 {
             let act: u8 = menu_x68k::run_menu(&mut MMU, sync_mode == SyncMode::Turbo, render_div);
             input_x68k::drain_mouse();
             prev_opt1 = (iocs::bitsns(14u8) & 0x04u8) != 0u8;
+            prev_opt2_mask = 0u8;
             last_vsync = vsync_x68k::vsync_ticks();
             prev_vdisp = vsync_x68k::mfp_vdisp_active();
             tk.reset_debt();
@@ -810,6 +850,7 @@ pub fn main() -> u16 {
             sync_mode = SYNC_CTRL.mode();
             render_div = menu_x68k::render_div_requested();
             render_skip_cnt = if render_div > 1u8 { render_div -% 1u8 } else { 0u8 };
+            sync_osd_settings(sync_mode == SyncMode::Turbo, render_div);
             if act == menu_x68k::MENU_QUIT {
                 break;
             } else if act == menu_x68k::MENU_RESET {
@@ -830,6 +871,68 @@ pub fn main() -> u16 {
                 );
             }
             continue;
+        }
+
+        let opt2_now: bool = (grp14 & 0x08u8) != 0u8;
+        if unlikely(opt2_now) {
+            let g2: u8 = iocs::bitsns(2u8);
+            let g3: u8 = iocs::bitsns(3u8);
+            let g4: u8 = iocs::bitsns(4u8);
+            let g5: u8 = iocs::bitsns(5u8);
+            let mut cur_mask: u8 = 0u8;
+            if (g2 & 0x20u8) != 0u8 { cur_mask = cur_mask | 0x01u8; } // T ($15)
+            if (g5 & 0x20u8) != 0u8 { cur_mask = cur_mask | 0x02u8; } // V ($2D)
+            if (g4 & 0x02u8) != 0u8 { cur_mask = cur_mask | 0x04u8; } // F ($21)
+            if (g3 & 0x01u8) != 0u8 { cur_mask = cur_mask | 0x08u8; } // I ($18)
+            if (g3 & 0x40u8) != 0u8 { cur_mask = cur_mask | 0x10u8; } // A ($1E)
+            if (g5 & 0x10u8) != 0u8 { cur_mask = cur_mask | 0x20u8; } // C ($2C)
+            if (g3 & 0x02u8) != 0u8 { cur_mask = cur_mask | 0x40u8; } // O ($19)
+            let edge: u8 = cur_mask & !prev_opt2_mask;
+            prev_opt2_mask = cur_mask;
+            if edge != 0u8 {
+                if (edge & 0x01u8) != 0u8 {
+                    let next_t: bool = sync_mode != SyncMode::Turbo;
+                    SYNC_CTRL.set_turbo(next_t);
+                    sync_mode = SYNC_CTRL.mode();
+                    tk.reset_debt();
+                }
+                if (edge & 0x02u8) != 0u8 {
+                    let cur_v: u8 = MMU.vbl_mode();
+                    let next_v: u8 = if cur_v == mmu::VBL_MODE_CYCLE {
+                        mmu::VBL_MODE_HOST_1
+                    } else if cur_v == mmu::VBL_MODE_HOST_1 {
+                        mmu::VBL_MODE_HOST_2
+                    } else {
+                        mmu::VBL_MODE_CYCLE
+                    };
+                    MMU.set_vbl_mode(next_v);
+                }
+                if (edge & 0x04u8) != 0u8 {
+                    render_div = if render_div >= 3u8 { 1u8 } else { render_div +% 1u8 };
+                    render_skip_cnt = if render_div > 1u8 { render_div -% 1u8 } else { 0u8 };
+                }
+                if (edge & 0x08u8) != 0u8 {
+                    let _im: u8 = input_x68k::cycle_input_mode(1i8);
+                }
+                if (edge & 0x10u8) != 0u8 {
+                    let _am: u8 = audio_x68k::toggle_audio_mode();
+                }
+                if (edge & 0x20u8) != 0u8 {
+                    let _cm: u8 = video_x68k::cycle_crt_mode(&mut MMU, 1i8);
+                    render_skip_cnt = render_div;
+                }
+                if (edge & 0x40u8) != 0u8 {
+                    let _oe: bool = osd_x68k::toggle_enabled();
+                    video_x68k::apply_osd_vicon();
+                }
+                sync_osd_settings(sync_mode == SyncMode::Turbo, render_div);
+            }
+            // Drain any buffered keys while OPT.2 is held so shortcuts never leak to Apple II.
+            while iocs::b_keysns() != 0u32 {
+                let _d: u16 = iocs::b_keyinp();
+            }
+        } else {
+            prev_opt2_mask = 0u8;
         }
 
         if unlikely(iocs::b_keysns() != 0u32) {

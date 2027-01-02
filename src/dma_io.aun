@@ -128,11 +128,26 @@ __dcpy_done:
     }
 }
 
-// Call once at the very start of main() (in user mode, before any dos::read).
-// Shrinks our Human68k process memory block just past our stack and allocates a
-// 4 KB DMA bounce buffer from the top of free main memory (_MALLOC2 mode=2).
+// Compute shrunk process end address (16B-aligned) past static .bss and APP_STACK.
+// Returns 0 if no safe shrink is possible.
+pub fn compute_shrink_end(pdb: u32, block_end: u32, keep_end: u32) -> u32 {
+    if pdb < 0x0000_0100u32 || keep_end <= pdb || keep_end >= block_end {
+        return 0u32;
+    }
+    let new_end: u32 = (keep_end +% 256u32) & 0xFFFF_FFF0u32;
+    if new_end <= keep_end || new_end +% 8192u32 >= block_end {
+        return 0u32;
+    }
+    new_end
+}
+
+// Call once at the start of run_app() (in user mode, already running on APP_STACK inside .bss,
+// before any dos::read). Unconditionally shrinks our Human68k process memory block just past
+// static .bss / APP_STACK via _SETBLOCK so all remaining conventional RAM is immediately freed
+// back to Human68k (required for background SMB/TCP/IP TSRs and mint), then allocates a 4 KB
+// DMA bounce buffer at the top of free memory (_MALLOC2 mode=2).
 #[cold]
-pub fn init() {
+pub fn init(entry_a0: u32, entry_a1: u32, stack_top: u32) {
     DMA_BUF_OWNED = false;
     DMA_BUF_PTR = addr_of(DMA_FALLBACK_BUF[0u16]) as u32;
 
@@ -140,17 +155,27 @@ pub fn init() {
     if pdb >= 0x0000_0100u32 {
         // Human68k MCB sits at pdb - 0x10:
         //   *(pdb - 0x08) = block_end (exclusive end of our allocated process block)
-        //   *(pdb + 0x28) = bss_end (end of program text + data + bss)
+        //   entry a0 + 0x10 == pdb, entry a1 == exact bss_end set by Human68k _EXEC
+        //   *(pdb + 0x24) = heap start (bss_end), *(pdb + 0x28) = initial stack boundary
         let block_end: u32 = mem::read_u32(pdb -% 8u32);
-        let bss_end: u32 = mem::read_u32(pdb +% 0x28u32);
-        let sp_now: u32 = current_sp();
-        let mut keep_end: u32 = if bss_end > pdb && bss_end < block_end { bss_end } else { 0u32 };
-        // If user SP lies inside our own process block, keep headroom above SP too.
-        if sp_now > keep_end && sp_now < block_end {
-            keep_end = sp_now;
+        let mut keep_end: u32 = 0u32;
+        if entry_a0 +% 16u32 == pdb && entry_a1 > pdb && entry_a1 < block_end {
+            keep_end = entry_a1;
+        } else {
+            let pdb_heap: u32 = mem::read_u32(pdb +% 0x24u32);
+            let pdb_stk: u32 = mem::read_u32(pdb +% 0x28u32);
+            if pdb_heap > pdb && pdb_heap < block_end {
+                keep_end = pdb_heap;
+            } else if pdb_stk > pdb && pdb_stk < block_end {
+                keep_end = pdb_stk;
+            }
         }
-        if keep_end > pdb && keep_end +% 12288u32 < block_end {
-            let new_end: u32 = (keep_end +% 4096u32) & 0xFFFF_FFF0u32;
+        // Always retain our private APP_STACK inside .bss.
+        if stack_top > keep_end && stack_top < block_end {
+            keep_end = stack_top;
+        }
+        let new_end: u32 = compute_shrink_end(pdb, block_end, keep_end);
+        if new_end != 0u32 {
             let _rc: i32 = dos_setblock(pdb, new_end -% pdb);
         }
     }
@@ -224,4 +249,16 @@ pub fn write_from(handle: u16, src_ptr: u32, len: u32) -> i32 {
         }
     }
     total as i32
+}
+
+#[test]
+fn dma_io_shrink_end_calculation() {
+    // Typical 12 MB machine launched from mint/COMMAND.X: shrinks right past bss_end (~440 KB).
+    let ne: u32 = compute_shrink_end(0x0026_8960u32, 0x00AA_C000u32, 0x002D_5004u32);
+    assert!(ne == 0x002D_5100u32);
+    // Tiny headroom (< 8 KB): skips shrink safely.
+    assert!(compute_shrink_end(0x0026_8960u32, 0x002D_6000u32, 0x002D_5000u32) == 0u32);
+    // Invalid keep_end <= pdb or >= block_end: skips safely.
+    assert!(compute_shrink_end(0x0026_8960u32, 0x00AA_C000u32, 0x0026_8960u32) == 0u32);
+    assert!(compute_shrink_end(0x0026_8960u32, 0x00AA_C000u32, 0x00AA_C000u32) == 0u32);
 }
