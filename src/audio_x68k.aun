@@ -1,26 +1,28 @@
 // X68000 YM2151 (OPM) Realtime Frequency-Tracking Speaker Driver for Apple II ($C030).
 //
-// Each $C030 speaker flip computes the 6502 cycle delta `dt = now_cycle - last_cycle`
-// and maps f = 1,020,484 / (2 * dt) Hz directly to X68000 4.000 MHz YM2151 (KC, KF)
-// using a division-free 64-entry log2 LUT. OPM registers are written only when (KC, KF)
-// actually changes or on silence->tone transitions (zero BUSY overhead on steady tones).
-// VSYNC silences the channel when no $C030 flips occurred.
+// Estimates the full waveform period every 2 speaker flips (`period = dt1 + dt2`,
+// rising-to-rising) and maps f = 1,020,484 / period Hz directly to X68000 4.000 MHz
+// YM2151 (KC, KF) via a division-free 64-entry log2 LUT. Measuring full 2-flip periods
+// keeps pitch rock-solid on non-50% duty-cycle pulses and asymmetric tone loops while
+// halving OPM update traffic during pitch sweeps. VSYNC silences the channel when no
+// $C030 flips occurred.
 // Uses OPM channel 7 (Algorithm 4: M1[MUL=2] -> C1[MUL=1] square-wave approximation)
 // and never touches OPM register $1B (CT2 / FDC Ready).
 
 pub const AUDIO_MODE_OFF: u8 = 0u8;
 pub const AUDIO_MODE_OPM: u8 = 1u8;
 
-// Audible 6502 half-period range:
-//   dt = 32 (~15.9 kHz) .. 20000 (~25.5 Hz). Larger gaps start a new tone without sound.
-const MIN_VALID_DT: u32 = 32u32;
-const MAX_VALID_DT: u32 = 20000u32;
+// Audible 6502 full-period range (2 flips = 1 full wave cycle):
+//   period = 64 (~15.9 kHz) .. 40000 (~25.5 Hz). Larger gaps reset phase for a new tone.
+const MIN_VALID_PERIOD: u32 = 64u32;
+const MAX_VALID_PERIOD: u32 = 40000u32;
 const SILENCE_CYCLE_GAP: u32 = 12000u32;
 
-// semi64(dt) = 11279 - 768 * msb(dt) - LOG2_LUT[idx], for X68000 4.000 MHz YM2151:
+// semi64(period) = 12047 - 768 * msb(period) - LOG2_LUT[idx], for X68000 4.000 MHz YM2151:
+//   f = 1,020,484 / period Hz; +768 over half-period constant (11279 + 768 = 12047).
 //   Reference: KC=$4A (oct 4, note A, semi=56) = 440 * (4,000,000 / 3,579,545) = 491.6826 Hz.
 //   LOG2_LUT[i] = round(768 * log2(1 + (i + 0.5) / 64)).
-const BASE_SEMI64: i32 = 11279i32;
+const BASE_SEMI64: i32 = 12047i32;
 const MAX_SEMI64: i32 = 6143i32; // 95 * 64 + 63 (oct 7, note C, KF=$FC)
 
 const LOG2_LUT: [u16; 64] = [
@@ -49,9 +51,10 @@ const KC_LUT: [u8; 96] = [
 static mut AUDIO_MODE: u8 = 1u8;      // Default: AUDIO_MODE_OPM
 static mut HW_READY: bool = false;    // True only after init_audio() in supervisor mode
 static mut KEY_ON: bool = false;
-static mut HAS_PREV_FLIP: bool = false;
+static mut FLIP_PHASE: u8 = 0u8;      // 0 = idle, 1 = have start edge, 2 = have half 1 (waiting for half 2)
 static mut LAST_FLIP_CYC: u32 = 0u32;
-static mut LAST_DT: u32 = 0u32;
+static mut HALF_DT: u32 = 0u32;
+static mut LAST_PERIOD: u32 = 0u32;
 static mut LAST_KCKF: u16 = 0xFFFFu16;
 static mut FLIPS_IN_FRAME: u16 = 0u16;
 static mut SILENT_VSYNCS: u8 = 0u8;
@@ -140,9 +143,10 @@ pub fn init_audio() {
     HW_READY = true;
     AUDIO_MODE = AUDIO_MODE_OPM;
     KEY_ON = false;
-    HAS_PREV_FLIP = false;
+    FLIP_PHASE = 0u8;
     LAST_FLIP_CYC = 0u32;
-    LAST_DT = 0u32;
+    HALF_DT = 0u32;
+    LAST_PERIOD = 0u32;
     LAST_KCKF = 0xFFFFu16;
     FLIPS_IN_FRAME = 0u16;
     SILENT_VSYNCS = 0u8;
@@ -154,8 +158,9 @@ pub fn silence() {
         opm_write(0x08u8, 0x07u8); // Key OFF ch.7
         KEY_ON = false;
     }
-    HAS_PREV_FLIP = false;
-    LAST_DT = 0u32;
+    FLIP_PHASE = 0u8;
+    HALF_DT = 0u32;
+    LAST_PERIOD = 0u32;
     LAST_KCKF = 0xFFFFu16;
     FLIPS_IN_FRAME = 0u16;
     SILENT_VSYNCS = 0u8;
@@ -168,8 +173,9 @@ pub fn shutdown_audio() {
         HW_READY = false;
     }
     KEY_ON = false;
-    HAS_PREV_FLIP = false;
-    LAST_DT = 0u32;
+    FLIP_PHASE = 0u8;
+    HALF_DT = 0u32;
+    LAST_PERIOD = 0u32;
     LAST_KCKF = 0xFFFFu16;
     FLIPS_IN_FRAME = 0u16;
     SILENT_VSYNCS = 0u8;
@@ -198,10 +204,10 @@ pub fn toggle_audio_mode() -> u8 {
     next
 }
 
-// Convert Apple II half-period `dt` (in 6502 cycles, 32..=20000) into packed (KC << 8) | KF
-// for X68000 4.000 MHz YM2151 with zero divisions.
-pub fn dt_to_kc_kf(dt: u32) -> u16 {
-    let mut x: u32 = dt;
+// Convert Apple II full wave period `period = dt1 + dt2` (in 6502 cycles, 64..=40000)
+// into packed (KC << 8) | KF for X68000 4.000 MHz YM2151 with zero divisions.
+pub fn period_to_kc_kf(period: u32) -> u16 {
+    let mut x: u32 = period;
     let mut msb: u32 = 0u32;
     if x >= 0x0100u32 { x = x >> 8u32; msb = msb +% 8u32; }
     if x >= 0x0010u32 { x = x >> 4u32; msb = msb +% 4u32; }
@@ -209,9 +215,9 @@ pub fn dt_to_kc_kf(dt: u32) -> u16 {
     if x >= 0x0002u32 { msb = msb +% 1u32; }
 
     let idx: u32 = if msb >= 6u32 {
-        (dt >> (msb -% 6u32)) & 63u32
+        (period >> (msb -% 6u32)) & 63u32
     } else {
-        (dt << (6u32 -% msb)) & 63u32
+        (period << (6u32 -% msb)) & 63u32
     };
     // 768 * msb = (msb << 9) + (msb << 8)
     let oct_semi64: i32 = ((msb << 9u32) +% (msb << 8u32)) as i32;
@@ -228,6 +234,7 @@ pub fn dt_to_kc_kf(dt: u32) -> u16 {
 }
 
 // Realtime $C030 speaker toggle hook (called directly from m68k fast path and Mmu).
+// Tracks full 2-flip periods (`dt1 + dt2`) so asymmetric duty-cycle pulses stay pitch-stable.
 #[export("__fn_audio_x68k__on_c030")]
 pub fn on_c030(now_cycle: u32) {
     if AUDIO_MODE == AUDIO_MODE_OFF {
@@ -235,22 +242,35 @@ pub fn on_c030(now_cycle: u32) {
     }
     FLIPS_IN_FRAME = FLIPS_IN_FRAME +% 1u16;
     SILENT_VSYNCS = 0u8;
-    if !HAS_PREV_FLIP {
-        HAS_PREV_FLIP = true;
+    if FLIP_PHASE == 0u8 {
+        FLIP_PHASE = 1u8;
         LAST_FLIP_CYC = now_cycle;
         return;
     }
     let dt: u32 = now_cycle -% LAST_FLIP_CYC;
     LAST_FLIP_CYC = now_cycle;
-    if dt < MIN_VALID_DT || dt > MAX_VALID_DT {
+    if dt > MAX_VALID_PERIOD {
+        // Long silence gap: re-arm this edge as the start of a fresh tone.
+        FLIP_PHASE = 1u8;
         return;
     }
-    // Fast skip when steady tone repeats the exact same half-period while already sounding.
-    if KEY_ON && dt == LAST_DT {
+    if FLIP_PHASE == 1u8 {
+        HALF_DT = dt;
+        FLIP_PHASE = 2u8;
         return;
     }
-    LAST_DT = dt;
-    let kckf: u16 = dt_to_kc_kf(dt);
+    // FLIP_PHASE == 2: full 2-flip wave cycle completed; this edge starts the next cycle.
+    FLIP_PHASE = 1u8;
+    let period: u32 = HALF_DT +% dt;
+    if period < MIN_VALID_PERIOD || period > MAX_VALID_PERIOD {
+        return;
+    }
+    // Fast skip when steady tone repeats the exact same full period while already sounding.
+    if KEY_ON && period == LAST_PERIOD {
+        return;
+    }
+    LAST_PERIOD = period;
+    let kckf: u16 = period_to_kc_kf(period);
     if kckf != LAST_KCKF {
         LAST_KCKF = kckf;
         opm_write(0x2Fu8, (kckf >> 8u16) as u8); // KC ch.7
@@ -281,47 +301,69 @@ pub fn on_vsync(cur_apple_cycle: u32) {
         if gap >= SILENCE_CYCLE_GAP || SILENT_VSYNCS >= 2u8 {
             opm_write(0x08u8, 0x07u8); // Key OFF ch.7
             KEY_ON = false;
-            HAS_PREV_FLIP = false;
-            LAST_DT = 0u32;
+            FLIP_PHASE = 0u8;
+            HALF_DT = 0u32;
+            LAST_PERIOD = 0u32;
             LAST_KCKF = 0xFFFFu16;
             SILENT_VSYNCS = 0u8;
         }
-    } else if HAS_PREV_FLIP {
+    } else if FLIP_PHASE != 0u8 {
         let gap: u32 = cur_apple_cycle -% LAST_FLIP_CYC;
-        if gap > MAX_VALID_DT {
-            HAS_PREV_FLIP = false;
+        if gap > MAX_VALID_PERIOD {
+            FLIP_PHASE = 0u8;
         }
     }
 }
 
 #[test]
 fn audio_opm_pitch_lut_and_lifecycle() {
-    // 1. Verify X68000 4.000 MHz OPM pitch LUT:
-    //    A4 (440 Hz): dt = 1160 -> KC=$48, KF=$14 (+0.08 cents)
-    assert!(dt_to_kc_kf(1160u32) == 0x4814u16);
-    //    Apple II Monitor 1000 Hz beep: dt = 510 -> KC=$5A, KF=$4C (+0.65 cents)
-    assert!(dt_to_kc_kf(510u32) == 0x5A4Cu16);
-    //    2000 Hz (1 octave higher): dt = 255 -> KC=$6A, KF=$4C
-    assert!(dt_to_kc_kf(255u32) == 0x6A4Cu16);
-    //    C4 (261.63 Hz): dt = 1950 -> KC=$3C, KF=$24
-    assert!(dt_to_kc_kf(1950u32) == 0x3C24u16);
+    // 1. Verify X68000 4.000 MHz OPM full-period pitch LUT:
+    //    A4 (440 Hz): period = 2320 -> KC=$48, KF=$14 (+0.08 cents)
+    assert!(period_to_kc_kf(2320u32) == 0x4814u16);
+    //    Apple II Monitor 1000 Hz beep: period = 1020 -> KC=$5A, KF=$4C (+0.65 cents)
+    assert!(period_to_kc_kf(1020u32) == 0x5A4Cu16);
+    //    2000 Hz (1 octave higher): period = 510 -> KC=$6A, KF=$4C
+    assert!(period_to_kc_kf(510u32) == 0x6A4Cu16);
+    //    C4 (261.63 Hz): period = 3900 -> KC=$3C, KF=$24
+    assert!(period_to_kc_kf(3900u32) == 0x3C24u16);
 
-    // 2. Verify realtime flip -> KEY ON -> VSYNC silence -> KEY OFF state machine (HW_READY=false)
+    // 2. Verify 2-flip full-period tracking on 50% duty square wave (HW_READY=false)
     HW_READY = false;
     AUDIO_MODE = AUDIO_MODE_OPM;
     silence();
     assert!(!KEY_ON);
-    // First flip arms baseline without sounding
-    on_c030(1000u32);
+    on_c030(1000u32); // Edge 0: arms start
     assert!(!KEY_ON);
-    // Second flip 510 cycles later triggers 1000 Hz tone
-    on_c030(1510u32);
+    on_c030(1510u32); // Edge 1: records half 1 (510)
+    assert!(!KEY_ON);
+    on_c030(2020u32); // Edge 2: completes period (510 + 510 = 1020 -> 1000 Hz)
     assert!(KEY_ON);
     assert!(LAST_KCKF == 0x5A4Cu16);
-    // VSYNC right after flips keeps tone ON
-    on_vsync(2000u32);
+    on_vsync(2500u32);
     assert!(KEY_ON);
-    // Silent VSYNC after >= 12000 cycles silences tone
-    on_vsync(15000u32);
+    on_vsync(15000u32); // Silent VSYNC >= 12000 cycles silences tone
     assert!(!KEY_ON);
+
+    // 3. Verify asymmetric narrow-pulse & sweeping-PWM stability (dt1=12 < 32 must NOT drop octave!)
+    on_c030(20000u32);
+    on_c030(20012u32); // Narrow 12-cycle pulse
+    assert!(!KEY_ON);
+    on_c030(21512u32); // Full period = 12 + 1500 = 1512 (~675 Hz)
+    assert!(KEY_ON);
+    let expected_kckf: u16 = period_to_kc_kf(1512u32);
+    assert!(LAST_KCKF == expected_kckf);
+    assert!(LAST_PERIOD == 1512u32);
+    // Sweeping PWM (constant period 1512 with changing duty: 60 + 1452) stays rock-solid
+    on_c030(21572u32);
+    on_c030(23024u32);
+    assert!(LAST_KCKF == expected_kckf);
+    assert!(LAST_PERIOD == 1512u32);
+
+    // 4. Verify silence gap (> MAX_VALID_PERIOD) resets phase without corrupting the next tone
+    on_c030(80000u32); // Gap 56976 > 40000: re-arms as edge 0
+    assert!(FLIP_PHASE == 1u8);
+    on_c030(80510u32); // Edge 1 (510)
+    assert!(FLIP_PHASE == 2u8);
+    on_c030(81020u32); // Edge 2 (510 + 510 = 1020 -> 1000 Hz)
+    assert!(LAST_KCKF == 0x5A4Cu16);
 }

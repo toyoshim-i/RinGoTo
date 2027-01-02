@@ -216,7 +216,7 @@ Displays the `280×192` Apple II screen centered at `(52, 32)` inside `384×256`
 ## Audio, Keyboard, and Game I/O
 
 ### Realtime YM2151 (OPM) Speaker Driver (`src/audio_x68k.aun`)
-- Each `$C030–$C03F` toggle computes the 6502 cycle delta `dt` and converts `f = 1,020,484 / (2 * dt)` directly into X68000 4.000 MHz YM2151 `(KC, KF)` via a division-free 64-entry `log2` LUT.
+- Every 2 `$C030–$C03F` toggles computes the full wave period `T = dt1 + dt2` (keeping pitch stable on non-50% duty-cycle pulses and asymmetric tone loops) and converts `f = 1,020,484 / T` directly into X68000 4.000 MHz YM2151 `(KC, KF)` via a division-free 64-entry `log2` LUT.
 - Uses OPM channel 7 (`CON=4`, `M1 MUL=2 -> C1 MUL=1` odd-harmonic square-wave patch; never writes register `$1B` CT2 / FDC Ready).
 - Writes OPM registers only when `(KC, KF)` changes or on silence-to-tone transitions; VSYNC silences the channel when no toggles occurred. Musical pitch stays accurate even when running below 100% speed (`LAG`).
 
