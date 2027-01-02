@@ -1,15 +1,17 @@
 // Sharp X68000 Cynthia Hardware Sprite OSD (Disk Access Lamps & Speed Indicator).
 //
-// Renders 8 hardware 16x16 sprites in the unused bottom margin (Y = 234..249)
+// Renders 14 hardware 16x16 sprites in the unused bottom margin (Y = 234..249)
 // of the 384x256 display (Apple II active area is X = 52..331, Y = 32..223):
-//   Sprites 0..3 (left,  X = 52, 72, 96, 116): [D1] [D2] [H1] [H2] drive lamps
-//   Sprites 4..7 (right, X = 300, 308, 316, 324): effective speed ("100%", up to 999%)
+//   Sprites 0..3  (left,   X = 52, 72, 96, 116): [D1] [D2] [H1] [H2] drive lamps
+//   Sprites 4..7  (right,  X = 300, 308, 316, 324): effective speed ("100%", up to 999%)
+//   Sprites 8..13 (center, X = 158, 178, 198, 218, 238, 258):
+//     [SPEED] [VBL] [FRAME] [INPUT] [AUDIO] [CRT] live setting icons
 //
 // Runtime overhead is effectively zero:
-// - PCG patterns (15 tiles) and sprite palettes (blocks 1..6, leaving TVRAM
+// - PCG patterns (30 tiles) and sprite palettes (blocks 1..10, leaving TVRAM
 //   palette block 0 untouched) are uploaded once at startup.
-// - Drive lamp transitions write a single 16-bit word to Sprite Attribute RAM
-//   ($EB0000) only when state changes (and immediately before blocking DOS I/O).
+// - Drive lamp and setting icon transitions write a single 16-bit word to Sprite
+//   Attribute RAM ($EB0000) only when state changes.
 // - Speed percentage is computed every 32 VSYNCs (~0.58s) via a single division-
 //   free multiply-shift and updates sprite attribute words only when changed.
 // - OPT.1 menu overlay sets VICON_R2 = $0020 (Text only, bit 6 SP OFF), so the
@@ -39,15 +41,35 @@ const PAL_WRITE: u16 = 3u16;
 const PAL_SPD_NORM: u16 = 4u16;
 const PAL_SPD_LAG: u16 = 5u16;
 const PAL_SPD_TURBO: u16 = 6u16;
+const PAL_ICON_NORM: u16 = 7u16;
+const PAL_ICON_ACCENT: u16 = 8u16;
+const PAL_CRT_COLOR: u16 = 9u16;
+const PAL_CRT_GREEN: u16 = 10u16;
 
-// PCG pattern codes: 0..9 = digits, 10 = '%', 11..14 = D1/D2/H1/H2 pills
+// PCG pattern codes: 0..9 = digits, 10 = '%', 11..14 = D1/D2/H1/H2 pills, 15..29 = setting icons
 const PCG_PCT: u16 = 10u16;
 const PCG_DRIVE_BASE: u16 = 11u16;
+const PCG_SPD_SYNC: u16 = 15u16;
+const PCG_SPD_TURBO: u16 = 16u16;
+const PCG_VBL_CYCLE: u16 = 17u16;
+const PCG_VBL_H1: u16 = 18u16;
+const PCG_VBL_H2: u16 = 19u16;
+const PCG_FRM_1: u16 = 20u16;
+const PCG_FRM_2: u16 = 21u16;
+const PCG_FRM_3: u16 = 22u16;
+const PCG_INP_JOY: u16 = 23u16;
+const PCG_INP_MOUSE: u16 = 24u16;
+const PCG_INP_CYBER: u16 = 25u16;
+const PCG_AUD_ON: u16 = 26u16;
+const PCG_AUD_OFF: u16 = 27u16;
+const PCG_CRT_COLOR: u16 = 28u16;
+const PCG_CRT_MONO: u16 = 29u16;
 
 // Screen positions (+16 hardware sprite origin offset)
 const OSD_SPR_Y: u16 = 250u16; // screen Y = 234 (centered in bottom 32px margin 224..255)
 const DRIVE_SPR_X: [u16; 4] = [68u16, 88u16, 112u16, 132u16]; // X = 52, 72, 96, 116
 const SPEED_SPR_X: [u16; 4] = [316u16, 324u16, 332u16, 340u16]; // X = 300, 308, 316, 324
+const SET_SPR_X: [u16; 6] = [174u16, 194u16, 214u16, 234u16, 254u16, 274u16]; // X = 158..258 (27px symmetric margins)
 
 const HOLD_VSYNCS: u8 = 10u8;       // ~0.18s visibility hold for block I/O pulses
 const SPEED_WINDOW_VSYNCS: u8 = 32u8; // ~0.576s averaging window @ 55.537 Hz
@@ -78,16 +100,27 @@ const DIGITS_5X7: [u8; 77] = [
     0x19u8, 0x19u8, 0x02u8, 0x04u8, 0x08u8, 0x13u8, 0x13u8,
 ];
 
-// Compact 4x5 glyphs for drive labels: 0='D', 1='H', 2='1', 3='2' (bit 3 = leftmost).
-const LABEL_4X5: [u8; 20] = [
-    // 'D'
+// Compact 4x5 glyphs for badge labels (bit 3 = leftmost):
+//   0='D', 1='H', 2='1', 3='2', 4='3', 5='X', 6='V', 7='C', 8='F'
+const LABEL_4X5: [u8; 45] = [
+    // 0: 'D'
     0x0Eu8, 0x09u8, 0x09u8, 0x09u8, 0x0Eu8,
-    // 'H'
+    // 1: 'H'
     0x09u8, 0x09u8, 0x0Fu8, 0x09u8, 0x09u8,
-    // '1'
+    // 2: '1'
     0x06u8, 0x02u8, 0x02u8, 0x02u8, 0x07u8,
-    // '2'
+    // 3: '2'
     0x0Eu8, 0x01u8, 0x06u8, 0x08u8, 0x0Fu8,
+    // 4: '3'
+    0x0Eu8, 0x01u8, 0x06u8, 0x01u8, 0x0Eu8,
+    // 5: 'X'
+    0x09u8, 0x09u8, 0x06u8, 0x09u8, 0x09u8,
+    // 6: 'V'
+    0x09u8, 0x09u8, 0x09u8, 0x06u8, 0x06u8,
+    // 7: 'C'
+    0x07u8, 0x08u8, 0x08u8, 0x08u8, 0x07u8,
+    // 8: 'F'
+    0x0Fu8, 0x08u8, 0x0Eu8, 0x08u8, 0x08u8,
 ];
 
 static mut HW_READY: bool = false;
@@ -98,6 +131,8 @@ static mut PREV_D2_STATE: u8 = 0xFFu8;
 static mut HOLD_CNT: [u8; 4] = [0u8, 0u8, 0u8, 0u8];
 static mut HOLD_WR: [u8; 4] = [0u8, 0u8, 0u8, 0u8];
 static mut SHOWN_LAMP: [u8; 4] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8];
+static mut LAST_SETTINGS_PACKED: u16 = 0xFFFFu16;
+static mut SHOWN_SET_ATTR: [u16; 6] = [0u16, 0u16, 0u16, 0u16, 0u16, 0u16];
 
 static mut PREV_VSYNC: u32 = 0u32;
 static mut EARLY_SAMPLE_DONE: bool = false;
@@ -171,50 +206,63 @@ fn build_digit_pcg(code: u16) {
 }
 
 #[cold]
-fn build_drive_pcg(drive: u8) {
-    let pat: u16 = PCG_DRIVE_BASE +% (drive as u16);
+fn draw_pill_bezel(pat: u16) {
     pcg_clear(pat);
-
-    // 16x12 rounded bezel (y = 2..13): border color 1, dark fill color 4
-    let mut x: u16 = 1u16;
-    while x < 15u16 {
-        pcg_set_px(pat, (2u16 << 8u16) | x, 1u16);
-        pcg_set_px(pat, (13u16 << 8u16) | x, 1u16);
-        x = x +% 1u16;
-    }
+    // 16x12 rounded bezel (y = 2..13): border color 1, dark fill color 4 (4 pixels/word direct)
+    let base: u16 = pat << 6u16;
+    // Top border y = 2 and bottom border y = 13 (x = 1..14 color 1)
+    PCG_RAM[base +% 4u16] = 0x0111u16;
+    PCG_RAM[base +% 5u16] = 0x1111u16;
+    PCG_RAM[base +% 36u16] = 0x1111u16;
+    PCG_RAM[base +% 37u16] = 0x1110u16;
+    PCG_RAM[base +% 26u16] = 0x0111u16;
+    PCG_RAM[base +% 27u16] = 0x1111u16;
+    PCG_RAM[base +% 58u16] = 0x1111u16;
+    PCG_RAM[base +% 59u16] = 0x1110u16;
+    // Interior rows y = 3..12 (x = 0,15 color 1; x = 1..14 color 4)
     let mut y: u16 = 3u16;
     while y <= 12u16 {
-        pcg_set_px(pat, (y << 8u16) | 0u16, 1u16);
-        pcg_set_px(pat, (y << 8u16) | 15u16, 1u16);
-        let mut fx: u16 = 1u16;
-        while fx < 15u16 {
-            pcg_set_px(pat, (y << 8u16) | fx, 4u16);
-            fx = fx +% 1u16;
-        }
+        let l: u16 = base +% (y << 1u16);
+        let r: u16 = l +% 32u16;
+        PCG_RAM[l] = 0x1444u16;
+        PCG_RAM[l +% 1u16] = 0x4444u16;
+        PCG_RAM[r] = 0x4444u16;
+        PCG_RAM[r +% 1u16] = 0x4441u16;
         y = y +% 1u16;
     }
+}
 
-    // 4x5 drive label ("D1"/"D2"/"H1"/"H2") at y = 4..8, x = 3..6 and 9..12 (color 2)
-    let l_idx: u16 = if drive < 2u8 { 0u16 } else { 5u16 }; // 'D' or 'H'
-    let d_idx: u16 = if (drive & 1u8) == 0u8 { 10u16 } else { 15u16 }; // '1' or '2'
+#[cold]
+fn draw_pill_2chars(pat: u16, g_pair: u16, y_top: u16) {
+    let l_idx: u16 = (g_pair >> 8u16) *% 5u16;
+    let r_idx: u16 = (g_pair & 0x00FFu16) *% 5u16;
     let mut r: u16 = 0u16;
     while r < 5u16 {
         let lb: u8 = LABEL_4X5[l_idx +% r];
-        let db: u8 = LABEL_4X5[d_idx +% r];
-        let ly: u16 = (4u16 +% r) << 8u16;
+        let rb: u8 = LABEL_4X5[r_idx +% r];
+        let ly: u16 = (y_top +% r) << 8u16;
         let mut c: u16 = 0u16;
         while c < 4u16 {
             let m: u8 = 0x08u8 >> (c as u8);
             if (lb & m) != 0u8 {
                 pcg_set_px(pat, ly | (3u16 +% c), 2u16);
             }
-            if (db & m) != 0u8 {
+            if (rb & m) != 0u8 {
                 pcg_set_px(pat, ly | (9u16 +% c), 2u16);
             }
             c = c +% 1u16;
         }
         r = r +% 1u16;
     }
+}
+
+#[cold]
+fn build_drive_pcg(drive: u8) {
+    let pat: u16 = PCG_DRIVE_BASE +% (drive as u16);
+    draw_pill_bezel(pat);
+    let l_g: u16 = if drive < 2u8 { 0u16 } else { 1u16 }; // 'D' or 'H'
+    let r_g: u16 = if (drive & 1u8) == 0u8 { 2u16 } else { 3u16 }; // '1' or '2'
+    draw_pill_2chars(pat, (l_g << 8u16) | r_g, 4u16);
 
     // 10x2 LED bar at y = 10..11, x = 3..12 (color 3)
     let mut lx: u16 = 3u16;
@@ -222,6 +270,209 @@ fn build_drive_pcg(drive: u8) {
         pcg_set_px(pat, (10u16 << 8u16) | lx, 3u16);
         pcg_set_px(pat, (11u16 << 8u16) | lx, 3u16);
         lx = lx +% 1u16;
+    }
+}
+
+#[cold]
+fn build_setting_pcgs() {
+    // 15: SPEED SYNC ("1X")
+    draw_pill_bezel(PCG_SPD_SYNC);
+    draw_pill_2chars(PCG_SPD_SYNC, (2u16 << 8u16) | 5u16, 5u16);
+
+    // 16: SPEED TURBO (">>" double chevron)
+    draw_pill_bezel(PCG_SPD_TURBO);
+    let mut i: u16 = 0u16;
+    while i < 2u16 {
+        let ox: u16 = 3u16 +% (i *% 5u16);
+        pcg_set_px(PCG_SPD_TURBO, (5u16 << 8u16) | ox, 2u16);
+        pcg_set_px(PCG_SPD_TURBO, (5u16 << 8u16) | (ox +% 1u16), 2u16);
+        pcg_set_px(PCG_SPD_TURBO, (6u16 << 8u16) | (ox +% 1u16), 2u16);
+        pcg_set_px(PCG_SPD_TURBO, (6u16 << 8u16) | (ox +% 2u16), 3u16);
+        pcg_set_px(PCG_SPD_TURBO, (7u16 << 8u16) | (ox +% 2u16), 3u16);
+        pcg_set_px(PCG_SPD_TURBO, (7u16 << 8u16) | (ox +% 3u16), 3u16);
+        pcg_set_px(PCG_SPD_TURBO, (8u16 << 8u16) | (ox +% 2u16), 3u16);
+        pcg_set_px(PCG_SPD_TURBO, (8u16 << 8u16) | (ox +% 3u16), 3u16);
+        pcg_set_px(PCG_SPD_TURBO, (9u16 << 8u16) | (ox +% 1u16), 2u16);
+        pcg_set_px(PCG_SPD_TURBO, (9u16 << 8u16) | (ox +% 2u16), 3u16);
+        pcg_set_px(PCG_SPD_TURBO, (10u16 << 8u16) | ox, 2u16);
+        pcg_set_px(PCG_SPD_TURBO, (10u16 << 8u16) | (ox +% 1u16), 2u16);
+        i = i +% 1u16;
+    }
+
+    // 17..19: VBL ("VC" / "V1" / "V2")
+    draw_pill_bezel(PCG_VBL_CYCLE);
+    draw_pill_2chars(PCG_VBL_CYCLE, (6u16 << 8u16) | 7u16, 5u16);
+    draw_pill_bezel(PCG_VBL_H1);
+    draw_pill_2chars(PCG_VBL_H1, (6u16 << 8u16) | 2u16, 5u16);
+    draw_pill_bezel(PCG_VBL_H2);
+    draw_pill_2chars(PCG_VBL_H2, (6u16 << 8u16) | 3u16, 5u16);
+
+    // 20..22: FRAME ("F1" / "F2" / "F3")
+    draw_pill_bezel(PCG_FRM_1);
+    draw_pill_2chars(PCG_FRM_1, (8u16 << 8u16) | 2u16, 5u16);
+    draw_pill_bezel(PCG_FRM_2);
+    draw_pill_2chars(PCG_FRM_2, (8u16 << 8u16) | 3u16, 5u16);
+    draw_pill_bezel(PCG_FRM_3);
+    draw_pill_2chars(PCG_FRM_3, (8u16 << 8u16) | 4u16, 5u16);
+
+    // 23: INPUT JOYPAD (5x5 D-pad + 2 action buttons)
+    draw_pill_bezel(PCG_INP_JOY);
+    let mut y: u16 = 5u16;
+    while y <= 9u16 {
+        pcg_set_px(PCG_INP_JOY, (y << 8u16) | 5u16, 2u16);
+        y = y +% 1u16;
+    }
+    let mut x: u16 = 3u16;
+    while x <= 7u16 {
+        pcg_set_px(PCG_INP_JOY, (7u16 << 8u16) | x, 2u16);
+        x = x +% 1u16;
+    }
+    pcg_set_px(PCG_INP_JOY, (8u16 << 8u16) | 9u16, 3u16);
+    pcg_set_px(PCG_INP_JOY, (8u16 << 8u16) | 10u16, 3u16);
+    pcg_set_px(PCG_INP_JOY, (9u16 << 8u16) | 9u16, 3u16);
+    pcg_set_px(PCG_INP_JOY, (9u16 << 8u16) | 10u16, 3u16);
+    pcg_set_px(PCG_INP_JOY, (6u16 << 8u16) | 11u16, 3u16);
+    pcg_set_px(PCG_INP_JOY, (6u16 << 8u16) | 12u16, 3u16);
+    pcg_set_px(PCG_INP_JOY, (7u16 << 8u16) | 11u16, 3u16);
+    pcg_set_px(PCG_INP_JOY, (7u16 << 8u16) | 12u16, 3u16);
+
+    // 24: INPUT MOUSE (2-button X68000 mouse)
+    draw_pill_bezel(PCG_INP_MOUSE);
+    x = 6u16;
+    while x <= 9u16 {
+        pcg_set_px(PCG_INP_MOUSE, (4u16 << 8u16) | x, 2u16);
+        pcg_set_px(PCG_INP_MOUSE, (11u16 << 8u16) | x, 2u16);
+        x = x +% 1u16;
+    }
+    pcg_set_px(PCG_INP_MOUSE, (5u16 << 8u16) | 5u16, 3u16);
+    pcg_set_px(PCG_INP_MOUSE, (5u16 << 8u16) | 6u16, 3u16);
+    pcg_set_px(PCG_INP_MOUSE, (6u16 << 8u16) | 5u16, 3u16);
+    pcg_set_px(PCG_INP_MOUSE, (6u16 << 8u16) | 6u16, 3u16);
+    pcg_set_px(PCG_INP_MOUSE, (5u16 << 8u16) | 9u16, 3u16);
+    pcg_set_px(PCG_INP_MOUSE, (5u16 << 8u16) | 10u16, 3u16);
+    pcg_set_px(PCG_INP_MOUSE, (6u16 << 8u16) | 9u16, 3u16);
+    pcg_set_px(PCG_INP_MOUSE, (6u16 << 8u16) | 10u16, 3u16);
+    y = 7u16;
+    while y <= 10u16 {
+        x = 5u16;
+        while x <= 10u16 {
+            pcg_set_px(PCG_INP_MOUSE, (y << 8u16) | x, 2u16);
+            x = x +% 1u16;
+        }
+        y = y +% 1u16;
+    }
+
+    // 25: INPUT CYBERSTICK (flight stick + wide base)
+    draw_pill_bezel(PCG_INP_CYBER);
+    x = 6u16;
+    while x <= 9u16 {
+        pcg_set_px(PCG_INP_CYBER, (4u16 << 8u16) | x, 3u16);
+        x = x +% 1u16;
+    }
+    pcg_set_px(PCG_INP_CYBER, (5u16 << 8u16) | 6u16, 3u16);
+    y = 5u16;
+    while y <= 8u16 {
+        pcg_set_px(PCG_INP_CYBER, (y << 8u16) | 7u16, 2u16);
+        pcg_set_px(PCG_INP_CYBER, (y << 8u16) | 8u16, 2u16);
+        y = y +% 1u16;
+    }
+    x = 5u16;
+    while x <= 10u16 {
+        pcg_set_px(PCG_INP_CYBER, (9u16 << 8u16) | x, 2u16);
+        x = x +% 1u16;
+    }
+    x = 3u16;
+    while x <= 12u16 {
+        pcg_set_px(PCG_INP_CYBER, (10u16 << 8u16) | x, 2u16);
+        pcg_set_px(PCG_INP_CYBER, (11u16 << 8u16) | x, 2u16);
+        x = x +% 1u16;
+    }
+    pcg_set_px(PCG_INP_CYBER, (10u16 << 8u16) | 5u16, 3u16);
+
+    // 26 & 27: AUDIO ON (speaker + waves) and AUDIO OFF (speaker + X)
+    let mut a: u16 = 0u16;
+    while a < 2u16 {
+        let pat: u16 = if a == 0u16 { PCG_AUD_ON } else { PCG_AUD_OFF };
+        draw_pill_bezel(pat);
+        y = 6u16;
+        while y <= 9u16 {
+            pcg_set_px(pat, (y << 8u16) | 3u16, 2u16);
+            pcg_set_px(pat, (y << 8u16) | 4u16, 2u16);
+            y = y +% 1u16;
+        }
+        y = 5u16;
+        while y <= 10u16 {
+            pcg_set_px(pat, (y << 8u16) | 5u16, 2u16);
+            y = y +% 1u16;
+        }
+        y = 4u16;
+        while y <= 11u16 {
+            pcg_set_px(pat, (y << 8u16) | 6u16, 2u16);
+            pcg_set_px(pat, (y << 8u16) | 7u16, 2u16);
+            y = y +% 1u16;
+        }
+        if a == 0u16 {
+            pcg_set_px(pat, (6u16 << 8u16) | 9u16, 3u16);
+            pcg_set_px(pat, (7u16 << 8u16) | 10u16, 3u16);
+            pcg_set_px(pat, (8u16 << 8u16) | 10u16, 3u16);
+            pcg_set_px(pat, (9u16 << 8u16) | 9u16, 3u16);
+            pcg_set_px(pat, (5u16 << 8u16) | 11u16, 3u16);
+            pcg_set_px(pat, (6u16 << 8u16) | 12u16, 3u16);
+            pcg_set_px(pat, (7u16 << 8u16) | 12u16, 3u16);
+            pcg_set_px(pat, (8u16 << 8u16) | 12u16, 3u16);
+            pcg_set_px(pat, (9u16 << 8u16) | 12u16, 3u16);
+            pcg_set_px(pat, (10u16 << 8u16) | 11u16, 3u16);
+        } else {
+            pcg_set_px(pat, (6u16 << 8u16) | 9u16, 3u16);
+            pcg_set_px(pat, (6u16 << 8u16) | 12u16, 3u16);
+            pcg_set_px(pat, (7u16 << 8u16) | 10u16, 3u16);
+            pcg_set_px(pat, (7u16 << 8u16) | 11u16, 3u16);
+            pcg_set_px(pat, (8u16 << 8u16) | 10u16, 3u16);
+            pcg_set_px(pat, (8u16 << 8u16) | 11u16, 3u16);
+            pcg_set_px(pat, (9u16 << 8u16) | 9u16, 3u16);
+            pcg_set_px(pat, (9u16 << 8u16) | 12u16, 3u16);
+        }
+        a = a +% 1u16;
+    }
+
+    // 28: CRT COLOR (mini CRT with R/G/B vertical bars + stand)
+    draw_pill_bezel(PCG_CRT_COLOR);
+    y = 4u16;
+    while y <= 9u16 {
+        x = 3u16;
+        while x <= 12u16 {
+            let col: u16 = if x <= 5u16 { 3u16 } else if x <= 9u16 { 5u16 } else { 6u16 };
+            pcg_set_px(PCG_CRT_COLOR, (y << 8u16) | x, col);
+            x = x +% 1u16;
+        }
+        y = y +% 1u16;
+    }
+    x = 6u16;
+    while x <= 9u16 {
+        pcg_set_px(PCG_CRT_COLOR, (11u16 << 8u16) | x, 2u16);
+        x = x +% 1u16;
+    }
+
+    // 29: CRT MONO (mini glowing screen in WHITE with PAL_ICON_NORM or P31 GREEN with PAL_CRT_GREEN)
+    draw_pill_bezel(PCG_CRT_MONO);
+    y = 4u16;
+    while y <= 9u16 {
+        x = 3u16;
+        while x <= 12u16 {
+            pcg_set_px(PCG_CRT_MONO, (y << 8u16) | x, 3u16);
+            x = x +% 1u16;
+        }
+        y = y +% 1u16;
+    }
+    // Round the 4 CRT tube corners
+    pcg_set_px(PCG_CRT_MONO, (4u16 << 8u16) | 3u16, 4u16);
+    pcg_set_px(PCG_CRT_MONO, (4u16 << 8u16) | 12u16, 4u16);
+    pcg_set_px(PCG_CRT_MONO, (9u16 << 8u16) | 3u16, 4u16);
+    pcg_set_px(PCG_CRT_MONO, (9u16 << 8u16) | 12u16, 4u16);
+    x = 6u16;
+    while x <= 9u16 {
+        pcg_set_px(PCG_CRT_MONO, (11u16 << 8u16) | x, 2u16);
+        x = x +% 1u16;
     }
 }
 
@@ -269,6 +520,113 @@ fn load_palettes() {
     SPAL[b6 +% 0u16] = 0x0000u16;
     SPAL[b6 +% 2u16] = 0xF23Eu16;
     SPAL[b6 +% 4u16] = 0x3050u16;
+
+    // Block 7: Setting icon NORMAL (subtle cool gray border, crisp white foreground)
+    let b7: u16 = PAL_ICON_NORM << 4u16;
+    SPAL[b7 +% 0u16] = 0x0000u16;
+    SPAL[b7 +% 1u16] = 0x5294u16;
+    SPAL[b7 +% 2u16] = 0xDEFAu16;
+    SPAL[b7 +% 3u16] = 0xFFFEu16;
+    SPAL[b7 +% 4u16] = 0x1084u16;
+
+    // Block 8: Setting icon ACCENT (cyan highlight for TURBO / HOST VBL / SKIP / CYBER)
+    let b8: u16 = PAL_ICON_ACCENT << 4u16;
+    SPAL[b8 +% 0u16] = 0x0000u16;
+    SPAL[b8 +% 1u16] = 0x837Eu16;
+    SPAL[b8 +% 2u16] = 0xF3BEu16;
+    SPAL[b8 +% 3u16] = 0xFFFEu16;
+    SPAL[b8 +% 4u16] = 0x1854u16;
+
+    // Block 9: CRT COLOR badge (vivid R/G/B bars)
+    let b9: u16 = PAL_CRT_COLOR << 4u16;
+    SPAL[b9 +% 0u16] = 0x0000u16;
+    SPAL[b9 +% 1u16] = 0x6B5Au16;
+    SPAL[b9 +% 2u16] = 0xDEFAu16;
+    SPAL[b9 +% 3u16] = 0x2FC8u16; // Red
+    SPAL[b9 +% 4u16] = 0x1084u16;
+    SPAL[b9 +% 5u16] = 0xF910u16; // Green
+    SPAL[b9 +% 6u16] = 0x493Eu16; // Blue
+
+    // Block 10: CRT GREEN badge (Apple Monitor II P31 phosphor green)
+    let b10: u16 = PAL_CRT_GREEN << 4u16;
+    SPAL[b10 +% 0u16] = 0x0000u16;
+    SPAL[b10 +% 1u16] = 0x7988u16;
+    SPAL[b10 +% 2u16] = 0xA298u16;
+    SPAL[b10 +% 3u16] = 0xF990u16;
+    SPAL[b10 +% 4u16] = 0x1084u16;
+}
+
+// Bitfield packing for sync_settings(packed: u16):
+//   bit 0:     turbo (0=SYNC, 1=TURBO)
+//   bits 1..2: vbl_mode (0=CYCLE, 1=HOST_1, 2=HOST_2)
+//   bits 3..4: render_div (1=1/1, 2=1/2, 3=1/3)
+//   bits 5..6: input_mode (0=JOYPAD, 1=MOUSE, 2=CYBER)
+//   bit 7:     audio_on (0=OFF, 1=OPM)
+//   bits 8..9: crt_mode (0=COLOR, 1=WHITE, 2=GREEN)
+pub fn sync_settings(packed: u16) {
+    if packed == LAST_SETTINGS_PACKED {
+        return;
+    }
+    LAST_SETTINGS_PACKED = packed;
+    let turbo: bool = (packed & 0x0001u16) != 0u16;
+    let vbl: u16 = (packed >> 1u16) & 3u16;
+    let frm: u16 = (packed >> 3u16) & 3u16;
+    let inp: u16 = (packed >> 5u16) & 3u16;
+    let aud: bool = (packed & 0x0080u16) != 0u16;
+    let crt: u16 = (packed >> 8u16) & 3u16;
+
+    let a_spd: u16 = if turbo { (PAL_ICON_ACCENT << 8u16) | PCG_SPD_TURBO } else { (PAL_ICON_NORM << 8u16) | PCG_SPD_SYNC };
+    let a_vbl: u16 = if vbl == 1u16 {
+        (PAL_ICON_ACCENT << 8u16) | PCG_VBL_H1
+    } else if vbl == 2u16 {
+        (PAL_ICON_ACCENT << 8u16) | PCG_VBL_H2
+    } else {
+        (PAL_ICON_NORM << 8u16) | PCG_VBL_CYCLE
+    };
+    let a_frm: u16 = if frm == 2u16 {
+        (PAL_ICON_ACCENT << 8u16) | PCG_FRM_2
+    } else if frm == 3u16 {
+        (PAL_ICON_ACCENT << 8u16) | PCG_FRM_3
+    } else {
+        (PAL_ICON_NORM << 8u16) | PCG_FRM_1
+    };
+    let a_inp: u16 = if inp == 1u16 {
+        (PAL_ICON_NORM << 8u16) | PCG_INP_MOUSE
+    } else if inp == 2u16 {
+        (PAL_ICON_ACCENT << 8u16) | PCG_INP_CYBER
+    } else {
+        (PAL_ICON_NORM << 8u16) | PCG_INP_JOY
+    };
+    let a_aud: u16 = if aud {
+        (PAL_ICON_NORM << 8u16) | PCG_AUD_ON
+    } else {
+        (PAL_IDLE << 8u16) | PCG_AUD_OFF
+    };
+    let a_crt: u16 = if crt == 1u16 {
+        (PAL_ICON_NORM << 8u16) | PCG_CRT_MONO
+    } else if crt == 2u16 {
+        (PAL_CRT_GREEN << 8u16) | PCG_CRT_MONO
+    } else {
+        (PAL_CRT_COLOR << 8u16) | PCG_CRT_COLOR
+    };
+
+    SHOWN_SET_ATTR[0u16] = a_spd;
+    SHOWN_SET_ATTR[1u16] = a_vbl;
+    SHOWN_SET_ATTR[2u16] = a_frm;
+    SHOWN_SET_ATTR[3u16] = a_inp;
+    SHOWN_SET_ATTR[4u16] = a_aud;
+    SHOWN_SET_ATTR[5u16] = a_crt;
+
+    if !HW_READY {
+        return;
+    }
+    let mut k: u16 = 0u16;
+    while k < 6u16 {
+        let base: u16 = (8u16 +% k) << 2u16;
+        SP_ATTR[base +% 2u16] = SHOWN_SET_ATTR[k];
+        SP_ATTR[base +% 3u16] = 0x0003u16;
+        k = k +% 1u16;
+    }
 }
 
 fn apply_drive_sprite(drive: u8, lamp: u8) {
@@ -384,7 +742,7 @@ pub fn init_osd() {
         i = i +% 1u16;
     }
 
-    // Upload 11 digit/'%' PCG tiles (0..10) + 4 drive badge tiles (11..14)
+    // Upload 11 digit/'%' PCG tiles (0..10), 4 drive badge tiles (11..14), and 15 setting icon tiles (15..29)
     let mut c: u16 = 0u16;
     while c < 11u16 {
         build_digit_pcg(c);
@@ -395,10 +753,11 @@ pub fn init_osd() {
         build_drive_pcg(d);
         d = d +% 1u8;
     }
+    build_setting_pcgs();
 
     load_palettes();
 
-    // Position the 4 drive lamp sprites (0..3) and 4 speed sprites (4..7)
+    // Position the 4 drive lamp sprites (0..3), 4 speed sprites (4..7), and 6 setting icon sprites (8..13)
     let mut s: u16 = 0u16;
     while s < 4u16 {
         let base: u16 = s << 2u16;
@@ -414,6 +773,15 @@ pub fn init_osd() {
         SP_ATTR[sbase +% 3u16] = 0x0000u16;
         s = s +% 1u16;
     }
+    let mut k: u16 = 0u16;
+    while k < 6u16 {
+        let ibase: u16 = (8u16 +% k) << 2u16;
+        SP_ATTR[ibase] = SET_SPR_X[k];
+        SP_ATTR[ibase +% 1u16] = OSD_SPR_Y;
+        SP_ATTR[ibase +% 2u16] = (PAL_ICON_NORM << 8u16) | PCG_SPD_SYNC;
+        SP_ATTR[ibase +% 3u16] = 0x0000u16;
+        k = k +% 1u16;
+    }
 
     // Enable Cynthia sprite output (BG0/BG1 remain OFF)
     SP_CTRL[4u16] = 0x0200u16;
@@ -426,6 +794,7 @@ pub fn init_osd() {
     EARLY_SAMPLE_DONE = false;
     PREV_APPLE_CYC = 0u32;
     LAST_PCT = 0xFFFFu16;
+    LAST_SETTINGS_PACKED = 0xFFFFu16;
 
     // Reflect any drives already mounted from CLI before init_osd() ran
     let mut m: u8 = 0u8;
@@ -444,7 +813,7 @@ pub fn shutdown_osd() {
     if HW_READY {
         SP_CTRL[4u16] = 0x0000u16;
         let mut i: u16 = 0u16;
-        while i < 32u16 {
+        while i < 56u16 {
             SP_ATTR[i] = 0u16;
             i = i +% 1u16;
         }
@@ -638,4 +1007,25 @@ fn osd_speed_math_and_lamp_state_machine() {
     assert!(!toggle_enabled());
     assert!(vicon_sp_bit() == 0u16);
     assert!(toggle_enabled());
+
+    // 3. Setting icon sprite attribute encoding (SPEED/VBL/FRAME/INPUT/AUDIO/CRT)
+    LAST_SETTINGS_PACKED = 0xFFFFu16;
+    // Default: SYNC(0), CYCLE(0), 1/1(1), JOYPAD(0), OPM(1), COLOR(0)
+    let p_def: u16 = (1u16 << 3u16) | 0x0080u16;
+    sync_settings(p_def);
+    assert!(SHOWN_SET_ATTR[0u16] == ((PAL_ICON_NORM << 8u16) | PCG_SPD_SYNC));
+    assert!(SHOWN_SET_ATTR[1u16] == ((PAL_ICON_NORM << 8u16) | PCG_VBL_CYCLE));
+    assert!(SHOWN_SET_ATTR[2u16] == ((PAL_ICON_NORM << 8u16) | PCG_FRM_1));
+    assert!(SHOWN_SET_ATTR[3u16] == ((PAL_ICON_NORM << 8u16) | PCG_INP_JOY));
+    assert!(SHOWN_SET_ATTR[4u16] == ((PAL_ICON_NORM << 8u16) | PCG_AUD_ON));
+    assert!(SHOWN_SET_ATTR[5u16] == ((PAL_CRT_COLOR << 8u16) | PCG_CRT_COLOR));
+    // Active alternate: TURBO(1), HOST_2(2), 1/3(3), CYBER(2), OFF(0), GREEN(2)
+    let p_alt: u16 = 1u16 | (2u16 << 1u16) | (3u16 << 3u16) | (2u16 << 5u16) | (2u16 << 8u16);
+    sync_settings(p_alt);
+    assert!(SHOWN_SET_ATTR[0u16] == ((PAL_ICON_ACCENT << 8u16) | PCG_SPD_TURBO));
+    assert!(SHOWN_SET_ATTR[1u16] == ((PAL_ICON_ACCENT << 8u16) | PCG_VBL_H2));
+    assert!(SHOWN_SET_ATTR[2u16] == ((PAL_ICON_ACCENT << 8u16) | PCG_FRM_3));
+    assert!(SHOWN_SET_ATTR[3u16] == ((PAL_ICON_ACCENT << 8u16) | PCG_INP_CYBER));
+    assert!(SHOWN_SET_ATTR[4u16] == ((PAL_IDLE << 8u16) | PCG_AUD_OFF));
+    assert!(SHOWN_SET_ATTR[5u16] == ((PAL_CRT_GREEN << 8u16) | PCG_CRT_MONO));
 }
