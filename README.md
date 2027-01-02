@@ -38,6 +38,7 @@ Positional arguments auto-detect 140 KB floppies (`.dsk`/`.do`/`.po`, 35/36 trac
 ### Controls
 
 - `OPT.1` — Open / close System Menu
+- `OPT.2 + T/V/F/I/A/C/O` — Toggle `SPEED`, `VBL`, `FRAME`, `INPUT`, `AUDIO`, `CRT`, `OSD` live during emulation
 - `XF1`/`XF3` → Button 0 (Open-Apple), `XF2`/`XF4` → Button 1 (Solid-Apple), `XF5` → Button 2 (always active)
 - Joypad / Mouse / CyberStick — Selected via `INPUT` in the menu
 
@@ -51,11 +52,12 @@ Use `↑`/`↓` (`K`/`J`) to move, `CR`/`Space` to select (`<EJECT>` in the file
 | `[1]`–`[2] DSK 1/2` | Mount/eject Slot 6 floppy (`.dsk`/`.do`/`.po`). `←`/`→` toggles `[RO]`/`[RW]`. |
 | `[3]`–`[4] HDD 1/2` | Mount/eject Slot 7 HDD (`.po`/`.hdv`/`.2mg`). `←`/`→` toggles `[RO]`/`[RW]`. |
 | `[T] SPEED` | `SYNC` (real ~1.02 MHz) / `TURBO` (uncapped). |
-| `[V] VBL ($C019)` | Vertical blank timing: `CYCLE` (~60 Hz), `HOST 1/1` (~55 Hz), `HOST 1/2` (~28 Hz). |
-| `[F] VIDEO SKIP` | Screen refresh rate: `1/1 (55Hz)`, `1/2 (28Hz)`, `1/3 (18Hz)`. |
+| `[V] VBL` | Vertical blank timing (`$C019`): `CYCLE` (~60 Hz), `HOST 1/1` (~55 Hz), `HOST 1/2` (~28 Hz). |
+| `[F] FRAME` | Screen refresh rate: `1/1 (55Hz)`, `1/2 (28Hz)`, `1/3 (18Hz)`. |
 | `[I] INPUT` | `JOYPAD (2P+XF)` (default), `MOUSE (1P+XF)`, `CYBERSTICK (+XF)` (auto-detected). |
 | `[A] AUDIO` | `OPM (FM)` (FM speaker sound) / `OFF`. |
-| `[O] OSD` | `ON` / `OFF` — Bottom status bar (`D1`/`D2`/`H1`/`H2` lamps: green = read, red = write; speed `%`). |
+| `[C] CRT` | `COLOR` / `WHITE` / `GREEN` — `WHITE`/`GREEN` disable color artifacts for crisp 1-dot HIRES and 560×192 DHGR. |
+| `[O] OSD` | `ON` / `OFF` — Bottom status bar (drive lamps, active setting icons, speed `%`). |
 | `[R] RESET APPLE II` | Cold reset (keeps mounted disks). |
 | `[Q] QUIT TO HUMAN68K` | Save pending disk writes and exit. |
 
@@ -98,6 +100,7 @@ RINGOTO [オプション] [イメージ1 [イメージ2 ...]]
 ### 操作
 
 - `OPT.1` — 設定メニューを開く / 閉じる
+- `OPT.2 + T/V/F/I/A/C/O` — 実行中に `SPEED` / `VBL` / `FRAME` / `INPUT` / `AUDIO` / `CRT` / `OSD` を直接切替
 - `XF1`/`XF3` → ボタン 0（Open-Apple）、`XF2`/`XF4` → ボタン 1（Solid-Apple）、`XF5` → ボタン 2（全モード共通）
 - ジョイパッド / マウス / サイバースティック — メニューの `INPUT` で切替
 
@@ -111,11 +114,12 @@ RINGOTO [オプション] [イメージ1 [イメージ2 ...]]
 | `[1]`–`[2] DSK 1/2` | Slot 6 フロッピー（`.dsk`/`.do`/`.po`）のマウント／取り出し。`←`/`→` で `[RO]`/`[RW]` 切替。 |
 | `[3]`–`[4] HDD 1/2` | Slot 7 HDD（`.po`/`.hdv`/`.2mg`）のマウント／取り出し。`←`/`→` で `[RO]`/`[RW]` 切替。 |
 | `[T] SPEED` | `SYNC`（実機相当 1.02 MHz）／ `TURBO`（上限なし）。 |
-| `[V] VBL ($C019)` | 垂直帰線タイミング：`CYCLE`（約 60 Hz）、`HOST 1/1`（約 55 Hz）、`HOST 1/2`（約 28 Hz）。 |
-| `[F] VIDEO SKIP` | 画面の更新頻度：`1/1 (55Hz)`、`1/2 (28Hz)`、`1/3 (18Hz)`。 |
+| `[V] VBL` | 垂直帰線タイミング（`$C019`）：`CYCLE`（約 60 Hz）、`HOST 1/1`（約 55 Hz）、`HOST 1/2`（約 28 Hz）。 |
+| `[F] FRAME` | 画面の更新頻度：`1/1 (55Hz)`、`1/2 (28Hz)`、`1/3 (18Hz)`。 |
 | `[I] INPUT` | `JOYPAD (2P+XF)`（既定）、`MOUSE (1P+XF)`、`CYBERSTICK (+XF)`（接続時は自動選択）。 |
 | `[A] AUDIO` | `OPM (FM)`（FM 音源によるスピーカ音）／ `OFF`。 |
-| `[O] OSD` | `ON` / `OFF` — 画面下部の状態表示（`D1`/`D2`/`H1`/`H2` ランプ：緑=読込・赤=書込、実行速度 `%`）。 |
+| `[C] CRT` | `COLOR` ／ `WHITE` ／ `GREEN` — `WHITE`/`GREEN` は色滲みなしの 1 ドットモノクロ表示（HIRES・560×192 DHGR 対応）。 |
+| `[O] OSD` | `ON` / `OFF` — 画面下部の状態表示（ドライブランプ、各設定アイコン、実行速度 `%`）。 |
 | `[R] RESET APPLE II` | コールドリセット（マウント中のディスクは維持）。 |
 | `[Q] QUIT TO HUMAN68K` | 未保存の変更を書き戻して終了。 |
 

@@ -8,7 +8,7 @@ Build a cycle-accurate Apple II / IIe emulator on real Sharp X68000 hardware usi
 
 **Guest**: Implements both **Apple II Plus** (NMOS 6502, 12 KB ROM) and **Enhanced Apple IIe** (WDC 65C02, 16 KB / 32 KB ROM auto-detection with `-iiplus` override): 128 KB RAM (48 KB Main + 48 KB Aux + 16 KB Main/Aux Language Card), `$C100–$CFFF` internal/slot ROM banking (`INTCXROM`/`SLOTC3ROM`/`INTC8ROM`), 40/80-column `TEXT` (Page 1 & Page 2, `AltCharSet`/MouseText, lowercase), `LORES`/`DLGR` (Page 1 & Page 2), `HIRES`/`DHGR` (Page 1 & Page 2), `MIXED` overlays, lazy floating bus (`$C0xx` / unmapped slots), Slot 6 Disk II ×2, Slot 7 ProDOS/SmartPort HDD ×2, speaker audio, Game I/O paddles and buttons, `$C010–$C01F`/`$C07F` soft-switch readbacks, and `$C019` VBL.
 
-**Host**: Runs as a standalone Human68k `.X` executable (`RINGOTO.X`) in supervisor mode, directly controlling X68000 video, audio, input, and VSYNC hardware and cleanly restoring CRTC, VICON, OPM, Cynthia sprites, PPI Pin 8, and `_VDISPST` state on exit. Total static footprint is **~421 KB** (`text` ~75.7 KB, `data` ~0.1 KB, `bss` ~345.3 KB) plus a dedicated 4 KB `_MALLOC2` DMA bounce buffer, fitting comfortably in conventional memory on 2 MB+ machines without requiring High Memory. Users supply `APPLE2E.ROM` (16/32 KB) or `APPLE2.ROM` (12/16/32 KB) and `DISK2.ROM` (256 B).
+**Host**: Runs as a standalone Human68k `.X` executable (`RINGOTO.X`) in supervisor mode, directly controlling X68000 video, audio, input, and VSYNC hardware and cleanly restoring CRTC, VICON, OPM, Cynthia sprites, PPI Pin 8, and `_VDISPST` state on exit. At startup `main()` switches `SP` onto a private 16 KB `.bss` stack (`APP_STACK`), unconditionally shrinks the process memory block via Human68k `_SETBLOCK` (`$FF4A`) right past `.bss` (releasing all remaining conventional RAM immediately to Human68k, `mint`, and background SMB/TCP/IP TSRs), allocates a dedicated 4 KB `_MALLOC2(mode=2)` DMA bounce buffer, and exits cleanly via `DOS _EXIT2` (`$FF4C`). Total static footprint is **~443 KB** (`text` ~81.8 KB, `data` ~0.1 KB, `bss` ~361.3 KB including the 16 KB stack) plus the 4 KB DMA bounce buffer, fitting comfortably in conventional memory on 2 MB+ machines without requiring High Memory. Users supply `APPLE2E.ROM` (16/32 KB) or `APPLE2.ROM` (12/16/32 KB) and `DISK2.ROM` (256 B).
 
 **Implementation Strategy**:
 - System modules (MMU, video, OSD, Disk II, Slot 7 HDD, DMA bounce I/O, OPM audio, Game I/O, TVRAM menu, timing, and host unit tests) are written in **Aun** (`third_party/aun`).
@@ -26,7 +26,7 @@ On slower X68000 models, the primary bottleneck is 6502 interpreter throughput r
 4. **Perform mode and page flips in hardware.** Switching between HIRES Page 1, HIRES Page 2, TEXT/LORES, and MIXED overlays toggles `VICON R2` across four 16-color GVRAM pages with zero redraw.
 5. **Evaluate I/O lazily.** Disk II rotation, paddle timers, `$C019` VBL, and floating-bus video scanner reads compute state on demand from the cycle counter at the moment of access.
 6. **Follow strict MC68000 and accelerator conventions.** Emit only strictly legal plain MC68000 instructions (no `An` on ALU/bit/shift/byte/`Scc`/single-op instructions, no `MOVEP` unimplemented on 68060), keep the hot interpreter compact for I-cache residency, and avoid runtime self-modifying code.
-7. **Isolate host storage DMA from emulator memory.** On write-back accelerators (such as PhantomX), any RAM touched by DMAC during Human68k DOS `_READ`/`_WRITE` is demoted to non-cacheable / write-through. All DOS file I/O routes through a dedicated 4 KB `_MALLOC2(mode=2)` bounce buffer at the top of conventional memory (`src/dma_io.aun`) so emulator `.bss` and Apple RAM stay fully cacheable.
+7. **Isolate host storage DMA and release unused RAM.** On write-back accelerators (such as PhantomX), any RAM touched by DMAC during Human68k DOS `_READ`/`_WRITE` is demoted to non-cacheable / write-through. At startup `main()` switches `SP` to a private 16 KB stack in `.bss` (`APP_STACK`) and unconditionally shrinks the process block via `_SETBLOCK` (`$FF4A`) right past `.bss`—immediately freeing all remaining conventional RAM back to Human68k for `mint` and background SMB/network TSRs—before allocating a dedicated 4 KB `_MALLOC2(mode=2)` DMA bounce buffer (`src/dma_io.aun`) at the top of memory so emulator `.bss` and Apple RAM stay fully cacheable.
 
 ---
 
@@ -82,7 +82,7 @@ The main loop observes `VSYNC_TICKS` deltas and feeds them to `TimeKeeper` (`src
 
 - **Cycle ration**: Apple II effective clock is ~1,020,484 Hz (17,030 cycles/frame, ~59.92 Hz). In X68000 `384×256` 31.5 kHz mode (~55.537 Hz VSYNC), each VSYNC grants `18,374.85` cycles using a fixed-point `1/1000` error-accumulating adder to eliminate long-term drift. Debt is clamped at 2 Apple II frames (`34,060` cycles) to prevent runaway catch-up after pauses or lag spikes.
 - **Slice budget**: CPU execution slices are capped at `2,048` cycles, balancing interpreter dispatch overhead against responsive VSYNC handling. Absolute cycle timestamps inside a slice are computed as `slice_end - cycles_left`.
-- **State machine**: `SyncCtrl` (`SYNC / LAG / TURBO`) is modeled as an Aun `machine`. `TURBO` is explicitly toggled from the `OPT.1` System Menu (`[T] SPEED`) rather than auto-triggered by Disk II motor state; video frame skipping is configured independently via `[F] VIDEO SKIP` (`1/1`, `1/2`, `1/3`).
+- **State machine**: `SyncCtrl` (`SYNC / LAG / TURBO`) is modeled as an Aun `machine`. `TURBO` is explicitly toggled via `[T] SPEED` (or `OPT.2 + T`) rather than auto-triggered by Disk II motor state; video frame skipping is configured independently via `[F] FRAME` (or `OPT.2 + F`, `1/1`, `1/2`, `1/3`).
 
 ```mermaid
 stateDiagram-v2
@@ -205,9 +205,14 @@ Automatically engages whenever `80COL` (`$C00D`) is enabled, rendering `560×384
 - **Double Lo-Res (`DLGR`, `80COL` + `DHIRES` + `GR`)**: Renders 80×48 16-color blocks with Aux-nibble rotate-left color mapping and `MIXED` 80-column text.
 - **Hardware constraints**: Cynthia sprites are disabled while in `768×512` (not supported on real X68000 at 768-dot clock). Switching back to 40-column (`$C00C`) cleanly restores `384×256` 4-page mode and re-enables the OSD.
 
-### 4. TVRAM Menu Overlay & Cynthia Sprite OSD
-- **TVRAM System Menu (`src/menu_x68k.aun`)**: Opened via `OPT.1`. Renders native 8×16 ANK + 16×16 Shift-JIS via IOCS `_FNTGET` on TVRAM (`VICON R2 = $0020`, hiding GVRAM and sprites without touching GVRAM contents), including a directory-walking image browser (`<EJECT>`), per-drive `[RO]`/`[RW]` toggle, `SPEED`, `VBL`, `VIDEO SKIP`, `INPUT`, `AUDIO`, `OSD`, Cold Reset, and Quit. When opened from `768×512`, TVRAM scroll registers (`CRTC R10=832, R11=896`) center the menu cleanly without CRT resync flicker.
-- **Cynthia Hardware Sprite OSD (`src/osd_x68k.aun`)**: Renders procedural 16×16 PCG badges (`D1`, `D2`, `H1`, `H2` in gray/green/red) and a `0–999%` speed indicator (32-VSYNC window with an early 8-VSYNC sample) in the unused 32 px bottom border of `384×256` mode using sprite palette blocks 1–6 (leaving TVRAM palette block 0 untouched).
+- **CRT Modes (`COLOR` / `WHITE` / `GREEN`, `[C] CRT` or `OPT.2 + C`)**:
+  - `COLOR` uses the 16-color Apple II palette, artifact-color `HIRES_LUT`, and 16-color `DHGR`.
+  - `WHITE` and `GREEN` (Apple Monitor II P31 phosphor) switch `GPAL` to luminance-mapped monochrome shades (preserving `LORES`/`DLGR` shading), rebuild `HIRES_LUT` as crisp 1bpp monochrome (zero NTSC color fringing, zero runtime speed penalty), and switch `DHGR` to raw 1bpp `560×192` rendering (`blit_dhgr_mono_span_768`).
+
+### 4. TVRAM Menu Overlay, Live Shortcuts, and Cynthia Sprite OSD
+- **TVRAM System Menu (`src/menu_x68k.aun`)**: Opened via `OPT.1`. Renders native 8×16 ANK + 16×16 Shift-JIS via IOCS `_FNTGET` on TVRAM (`VICON R2 = $0020`, hiding GVRAM and sprites without touching GVRAM contents), with 16 aligned rows (`=== RinGoTo v0.9.0 (ESC/OPT.1: RESUME) ===`, `DSK 1/2`, `HDD 1/2` directory-walking browser with `<EJECT>` and `[RO]`/`[RW]`, `SPEED`, `VBL`, `FRAME`, `INPUT`, `AUDIO`, `CRT`, `OSD`, Cold Reset, and Quit). When opened from `768×512`, TVRAM scroll registers (`CRTC R10=832, R11=896`) center the menu cleanly without CRT resync flicker.
+- **Live `OPT.2` Shortcuts (`src/main.aun`)**: Holding `OPT.2` (`_BITSNS(14)` bit 3) + `T`/`V`/`F`/`I`/`A`/`C`/`O` toggles `SPEED`, `VBL`, `FRAME`, `INPUT`, `AUDIO`, `CRT`, and `OSD` directly during emulation while draining the key buffer so shortcuts never leak into the Apple II.
+- **Cynthia Hardware Sprite OSD (`src/osd_x68k.aun`)**: Renders 14 procedural 16×16 PCG sprites in a single unified row inside the unused 32 px bottom border of `384×256` mode (`Y = 234..249`, sprite palette blocks 1–10, leaving TVRAM palette block 0 untouched): 4 drive lamps (`D1`, `D2`, `H1`, `H2` in gray/green/red) on the left, 6 live setting icons (`SPEED`, `VBL`, `FRAME`, `INPUT`, `AUDIO`, `CRT`) centered, and a `0–999%` speed indicator (32-VSYNC window with an early 8-VSYNC sample) on the right.
 
 ---
 
@@ -246,26 +251,26 @@ Automatically engages whenever `80COL` (`$C00D`) is enabled, rendering `560×384
 ## Measured Performance and Footprint
 
 ### Static Memory Footprint (`RINGOTO.X`)
-- `.text`: `75.7 KB` (`77,560 B`, of which the dual 6502/65C02 core + fast I/O is `14.6 KB`)
-- `.data`: `0.1 KB` (`144 B`)
-- `.bss`: `345.3 KB` (`353,588 B`, covering 148 KB `APPLE_SLAB`, 106.5 KB Disk II LRU cache, 64 KB video LUTs, 4 KB HDD cache, and working state)
-- Total conventional RAM: **`421.2 KB`** + 4 KB `_MALLOC2` DMA bounce buffer
+- `.text`: `81.8 KB` (`83,808 B`, of which the dual 6502/65C02 core + fast I/O is `14.6 KB`)
+- `.data`: `0.1 KB` (`146 B`)
+- `.bss`: `361.3 KB` (`370,004 B`, covering 148 KB `APPLE_SLAB`, 106.5 KB Disk II LRU cache, 64 KB video LUTs, 16 KB private `APP_STACK`, 4 KB HDD cache, and working state)
+- Total conventional RAM: **`443.3 KB`** + 4 KB `_MALLOC2` DMA bounce buffer (all remaining RAM immediately freed via `_SETBLOCK`)
 
 ### Measured Execution Speed
 
 | Tier | Host Hardware / Profile | Measured Speed | Notes |
 | --- | --- | --- | --- |
-| A | X68000 10 MHz (`msx68k --bench`) | ~251 kHz (~25%) | Runs DOS 3.3 / ProDOS accurately in `LAG`; `VIDEO SKIP` `1/2`–`1/3` helpful |
-| B | X68000 XVI 16 MHz (`msx68k --bench`) | ~415 kHz (~41%) | Responsive gameplay with OPM FM pitch preserved |
-| B+ | 24 MHz 68000 (`msx68k --bench`) | ~444 kHz (~44%) | Cycle-accurate baseline with VRAM/I/O wait states |
+| A | X68000 10 MHz (`msx68k --bench`) | ~253 kHz (~25%) | Runs DOS 3.3 / ProDOS accurately in `LAG`; `FRAME` `1/2`–`1/3` helpful |
+| B | X68000 XVI 16 MHz (`msx68k --bench`) | ~413 kHz (~41%) | Responsive gameplay with OPM FM pitch preserved |
+| B+ | 24 MHz 68000 (`msx68k --bench`) | ~446 kHz (~44%) | Cycle-accurate baseline with VRAM/I/O wait states |
 | C / D | PhantomX / fast 68030–060 accelerators | 95–100% `SYNC` | Verified on real PhantomX hardware (*Lode Runner*, *Wizardry I*, *Ultima IV*, *Total Replay*) |
 
 ---
 
 ## Testing and Verification Strategy
 
-1. **Host unit tests (`aun test aun.toml`)**: 17 automated suites covering all 151 official NMOS 6502 opcodes (`1,208` `SingleStepTests/65x02` vectors in `src/sst_6502_test.aun`), all 254 testable WDC 65C02 opcodes (`1,016` vectors in `src/sst_65c02_test.aun`), MMU/Language Card state machine, IIe `$C100–$CFFF` ROM banking & DHIRES, lazy floating bus video scanner, `TEXT`/`LORES` Page 2 dirty tracking & `80STORE` override, MouseText/DHGR decoding, Disk II 6-and-2 nibblizer/denibblizer & LRU cache, Slot 7 ProDOS/SmartPort HDD, OPM pitch LUT, input decoding, `TimeKeeper`/`SyncCtrl`, and OSD formatting.
-2. **Headless emulator verification (`tools/msx68k-runner`)**: Drives `third_party/msx68k` with Human68k v3.02 to validate the full Klaus Dormann `65C02_extended_opcodes_test` (~68.6M 65C02 cycles) + IIe banking on the m68k assembly core, `768×512` 80-col/MouseText/DHGR and Page 2/Floating Bus visual renders, the `OPT.1` TVRAM menu and Shift-JIS file browser (`--test-menu`), OPM audio (`opm_verify`), and 10/16/24 MHz cycle-accurate benchmarks (`--bench`).
+1. **Host unit tests (`aun test aun.toml`)**: 19 automated suites covering all 151 official NMOS 6502 opcodes (`1,208` `SingleStepTests/65x02` vectors in `src/sst_6502_test.aun`), all 254 testable WDC 65C02 opcodes (`1,016` vectors in `src/sst_65c02_test.aun`), MMU/Language Card state machine, IIe `$C100–$CFFF` ROM banking & DHIRES, lazy floating bus video scanner, `TEXT`/`LORES` Page 2 dirty tracking & `80STORE` override, MouseText/DHGR decoding, CRT monochrome LUT/palette modes, `_SETBLOCK` shrink calculation, Disk II 6-and-2 nibblizer/denibblizer & LRU cache, Slot 7 ProDOS/SmartPort HDD, OPM pitch LUT, input decoding, `TimeKeeper`/`SyncCtrl`, and OSD lamp/icon state machines.
+2. **Headless emulator verification (`tools/msx68k-runner`)**: Drives `third_party/msx68k` with Human68k v3.02 to validate the full Klaus Dormann `65C02_extended_opcodes_test` (~68.6M 65C02 cycles) + IIe banking on the m68k assembly core, `768×512` 80-col/MouseText/DHGR and Page 2/Floating Bus visual renders, the `OPT.1` TVRAM menu and Shift-JIS file browser (`--test-menu`), live `OPT.2` shortcuts / CRT modes / 14-sprite OSD / `_SETBLOCK` MCB release / clean Human68k exit (`--test-v090`), OPM audio (`opm_verify`), and 10/16/24 MHz cycle-accurate benchmarks (`--bench`).
 3. **CI & MC68000 legality audit (`.github/workflows/release.yml`)**: Automatically builds `aun`, runs `aun test`, builds `RINGOTO.X`, verifies the Human68k `HU` header, audits `build/main.asm` for illegal MC68000 instructions / `MOVEP`, and publishes releases on `v*` tags.
 4. **Real X68000 / PhantomX hardware**: Final verification of CRTC display sync, OPM audio, CyberStick/Joypad/Mouse hardware, SCSI/SMB DMA cache stability, and real-time gameplay speed.
 
@@ -284,6 +289,6 @@ Items from the original design plan or discovered during audits that are not yet
 - **Bit-level `WOZ` support**: Add ~4-cycle/bit sequencer emulation for copy-protected titles (targeting fast Tier D accelerators).
 
 ### Display & Audio Options
+- **Video-7 / AppleColor RGB 2-bit DHGR mode detection**: Automatically switch DHGR to `560×192` monochrome when software toggles the RGB card `AN3` + `80COL` shift-register sequence (in addition to the manual `CRT` / `OPT.2 + C` toggle).
 - **`512×256` CRTC fallback**: Add a switchable `512×256` CRTC mode for monitors or scan converters that do not lock onto `384×256`.
-- **Monochrome palette toggle**: Instant palette swap for green/amber/white monochrome display.
 - **Optional ADPCM speaker audio & OPM noise/click shaping**: 15.6 kHz square-wave ADPCM DMA from a dedicated main-memory buffer for hosts running at sustained 100% speed, plus optional OPM noise/click synthesis for irregular speaker patterns.
