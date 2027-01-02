@@ -38,7 +38,14 @@ use super::mmu::Mmu;
 //   FAST_MEM[793]      (2084(a5)):          CTX_LC_DYN_RW (1 when O(1) dynamic $C083/$C08B mode active)
 //   FAST_MEM[794]      (2088(a5)):          CTX_LC_BANK2_PTR (&MMU.sw.lc_bank2)
 //   FAST_MEM[795]      (2092(a5)):          CTX_LC_DYN_HITS (non-zero if $C083/$C08B fast path ran this VSYNC)
-static mut FAST_MEM: [u32; 796];
+//   FAST_MEM[796]      (2096(a5)):          CTX_AUX_RAM_PTR (base of Aux RAM for Main vs Aux video dirty check)
+//   FAST_MEM[797]      (2100(a5)):          CTX_DIRTY_TEXT_AUX (&DIRTY_TEXT_AUX)
+//   FAST_MEM[798]      (2104(a5)):          CTX_DIRTY_H1_AUX (&DIRTY_HIRES1_AUX)
+//   FAST_MEM[799]      (2108(a5)):          CTX_DIRTY_H2_AUX (&DIRTY_HIRES2_AUX)
+//   FAST_MEM[800]      (2112(a5)):          CTX_DIRTY_TEXT2_MAIN (&DIRTY_TEXT2_MAIN)
+//   FAST_MEM[801]      (2116(a5)):          CTX_DIRTY_TEXT2_AUX (&DIRTY_TEXT2_AUX)
+//   FAST_MEM[802]      (2120(a5)):          CTX_FLASH_ROWS_P2 (&MMU.flash_rows_p2)
+static mut FAST_MEM: [u32; 803];
 static mut DUMMY_WR_PAGE: [u8; 256];
 static mut LAST_LC_MASK: u8 = 0xFFu8;
 static mut LC_BANK_FLIPS: u16 = 0u16;
@@ -75,6 +82,13 @@ const CTX_LC_B1_BASE: u16    = 792u16; // 2080(a5)
 const CTX_LC_DYN_RW: u16     = 793u16; // 2084(a5)
 const CTX_LC_BANK2_PTR: u16  = 794u16; // 2088(a5)
 const CTX_LC_DYN_HITS: u16   = 795u16; // 2092(a5)
+const CTX_AUX_RAM_PTR: u16   = 796u16; // 2096(a5)
+const CTX_DIRTY_TEXT_AUX: u16 = 797u16; // 2100(a5)
+const CTX_DIRTY_H1_AUX: u16  = 798u16; // 2104(a5)
+const CTX_DIRTY_H2_AUX: u16  = 799u16; // 2108(a5)
+const CTX_DIRTY_TEXT2_MAIN: u16 = 800u16; // 2112(a5)
+const CTX_DIRTY_TEXT2_AUX: u16  = 801u16; // 2116(a5)
+const CTX_FLASH_ROWS_P2: u16    = 802u16; // 2120(a5)
 const SLOW_BIT: u32   = 0x80000000u32;
 
 fn current_lc_mask(mmu: &Mmu) -> u8 {
@@ -294,6 +308,13 @@ pub fn sync_ctx(mmu: &Mmu) {
     FAST_MEM[CTX_LC_BANK2_PTR] = 0u32;
     FAST_MEM[CTX_LC_DYN_RW] = 0u32;
     FAST_MEM[CTX_LC_DYN_HITS] = 0u32;
+    FAST_MEM[CTX_AUX_RAM_PTR] = aux_ram;
+    FAST_MEM[CTX_DIRTY_TEXT_AUX] = mmu.dirty_text_aux_ptr();
+    FAST_MEM[CTX_DIRTY_H1_AUX] = mmu.dirty_hires1_aux_ptr();
+    FAST_MEM[CTX_DIRTY_H2_AUX] = mmu.dirty_hires2_aux_ptr();
+    FAST_MEM[CTX_DIRTY_TEXT2_MAIN] = mmu.dirty_text2_main_ptr();
+    FAST_MEM[CTX_DIRTY_TEXT2_AUX] = mmu.dirty_text2_aux_ptr();
+    FAST_MEM[CTX_FLASH_ROWS_P2] = mmu.flash_rows_p2_ptr();
     LC_BANK_FLIPS = 0u16;
 
     FAST_MEM[RD_TBL_OFF] = zp_base;
@@ -307,7 +328,6 @@ pub fn sync_ctx(mmu: &Mmu) {
     let page2: bool = mmu.is_page2();
     let hires: bool = mmu.is_hires();
     let s80_base: u32 = if page2 { aux_ram } else { main_ram };
-    let aux_wr_active: bool = mmu.is_any_aux_write();
     let txt_rb: u32 = if store80 { s80_base } else { rd_base };
     let txt_wb: u32 = if store80 { s80_base } else { wr_base };
     let h1_rb: u32 = if store80 && hires { s80_base } else { rd_base };
@@ -321,32 +341,42 @@ pub fn sync_ctx(mmu: &Mmu) {
         FAST_MEM[WR_TBL_OFF +% p] = wr_base +% off;
         p = p +% 1u16;
     }
-    // Pages $04-$07 (TEXT/LORES page 1)
+    // Pages $04-$07 (TEXT/LORES page 1 — Main & Aux both use fast dirty-mark path!)
     while p < 0x08u16 {
         let off: u32 = (p as u32) << 8u32;
         FAST_MEM[RD_TBL_OFF +% p] = txt_rb +% off;
-        FAST_MEM[WR_TBL_OFF +% p] = if aux_wr_active { SLOW_BIT } else { (txt_wb +% off) | SLOW_BIT };
+        FAST_MEM[WR_TBL_OFF +% p] = (txt_wb +% off) | SLOW_BIT;
         p = p +% 1u16;
     }
-    // Pages $08-$1F (non-video RAM)
+    // Pages $08-$0B (TEXT/LORES page 2 — governed by RAMRD/RAMWRT, not 80STORE!)
+    // Trap writes only while TEXT/LORES Page 2 is actually visible so Applesoft BASIC ($0801+)
+    // and Page 1 / full-screen HIRES software pay zero overhead on $0800-$0BFF writes.
+    let p2_flag: u32 = if mmu.is_text_p2_visible() { SLOW_BIT } else { 0u32 };
+    while p < 0x0Cu16 {
+        let off: u32 = (p as u32) << 8u32;
+        FAST_MEM[RD_TBL_OFF +% p] = rd_base +% off;
+        FAST_MEM[WR_TBL_OFF +% p] = (wr_base +% off) | p2_flag;
+        p = p +% 1u16;
+    }
+    // Pages $0C-$1F (non-video RAM)
     while p < 0x20u16 {
         let off: u32 = (p as u32) << 8u32;
         FAST_MEM[RD_TBL_OFF +% p] = rd_base +% off;
         FAST_MEM[WR_TBL_OFF +% p] = wr_base +% off;
         p = p +% 1u16;
     }
-    // Pages $20-$3F (HIRES page 1)
+    // Pages $20-$3F (HIRES page 1 — Main & Aux both use fast dirty-mark path!)
     while p < 0x40u16 {
         let off: u32 = (p as u32) << 8u32;
         FAST_MEM[RD_TBL_OFF +% p] = h1_rb +% off;
-        FAST_MEM[WR_TBL_OFF +% p] = if aux_wr_active { SLOW_BIT } else { (h1_wb +% off) | SLOW_BIT };
+        FAST_MEM[WR_TBL_OFF +% p] = (h1_wb +% off) | SLOW_BIT;
         p = p +% 1u16;
     }
-    // Pages $40-$5F (HIRES page 2)
+    // Pages $40-$5F (HIRES page 2 — Main & Aux both use fast dirty-mark path!)
     while p < 0x60u16 {
         let off: u32 = (p as u32) << 8u32;
         FAST_MEM[RD_TBL_OFF +% p] = rd_base +% off;
-        FAST_MEM[WR_TBL_OFF +% p] = if aux_wr_active { SLOW_BIT } else { (wr_base +% off) | SLOW_BIT };
+        FAST_MEM[WR_TBL_OFF +% p] = (wr_base +% off) | SLOW_BIT;
         p = p +% 1u16;
     }
     // Pages $60-$BF (non-video RAM)
@@ -359,17 +389,42 @@ pub fn sync_ctx(mmu: &Mmu) {
 
     FAST_MEM[RD_TBL_OFF +% 0xC0u16] = SLOW_BIT;
     FAST_MEM[WR_TBL_OFF +% 0xC0u16] = SLOW_BIT;
+    let is_iie: bool = mmu.is_iie();
+    let int_cx: u32 = mmu.int_cx_rom_ptr();
+    let intcxrom: bool = mmu.is_intcxrom();
+    let slotc3rom: bool = mmu.is_slotc3rom();
+    let intc8rom: bool = mmu.is_intc8rom();
     let mut c: u16 = 0xC1u16;
     while c < 0xD0u16 {
         FAST_MEM[RD_TBL_OFF +% c] = SLOW_BIT;
         FAST_MEM[WR_TBL_OFF +% c] = dummy_wr;
+        if is_iie {
+            let cx_off: u32 = ((c -% 0xC0u16) as u32) << 8u32;
+            if c == 0xC3u16 && !slotc3rom && !intc8rom {
+                // Trap first $C3xx read/write/exec to latch INTC8ROM=true
+                FAST_MEM[RD_TBL_OFF +% c] = SLOW_BIT;
+                FAST_MEM[WR_TBL_OFF +% c] = SLOW_BIT;
+            } else if c == 0xCFu16 && intc8rom {
+                // Trap $CFxx read/write so $CFFF resets INTC8ROM=false
+                FAST_MEM[RD_TBL_OFF +% c] = SLOW_BIT;
+                FAST_MEM[WR_TBL_OFF +% c] = SLOW_BIT;
+            } else if intcxrom {
+                FAST_MEM[RD_TBL_OFF +% c] = int_cx +% cx_off;
+            } else if c == 0xC3u16 && !slotc3rom {
+                FAST_MEM[RD_TBL_OFF +% c] = int_cx +% 0x0300u32;
+            } else if c >= 0xC8u16 && intc8rom {
+                FAST_MEM[RD_TBL_OFF +% c] = int_cx +% cx_off;
+            }
+        }
         c = c +% 1u16;
     }
-    if mmu.is_disk2_rom_loaded() {
-        FAST_MEM[RD_TBL_OFF +% 0xC6u16] = mmu.disk2_rom_ptr();
-    }
-    if mmu.is_slot7_rom_enabled() {
-        FAST_MEM[RD_TBL_OFF +% 0xC7u16] = mmu.prodos_rom_ptr();
+    if !(is_iie && intcxrom) {
+        if mmu.is_disk2_rom_loaded() {
+            FAST_MEM[RD_TBL_OFF +% 0xC6u16] = mmu.disk2_rom_ptr();
+        }
+        if mmu.is_slot7_rom_enabled() {
+            FAST_MEM[RD_TBL_OFF +% 0xC7u16] = mmu.prodos_rom_ptr();
+        }
     }
 
     let lc_hi: u32 = if altzp { mmu.aux_lc_hi_ptr() } else { mmu.lc_hi_ptr() };
@@ -451,6 +506,16 @@ pub fn bridge_recalc_pc(virt_pc: u16) -> u32 {
         sync_dyn_lc_bank2(&mut super::MMU);
         sync_lc_only(&super::MMU);
     }
+    if unlikely(super::MMU.is_iie()) {
+        if page == 0xC3u16 && !super::MMU.is_slotc3rom() && !super::MMU.is_intc8rom() {
+            super::MMU.latch_c3_access();
+            sync_ctx(&super::MMU);
+        } else if page == 0xCFu16 && (super::MMU.is_intcxrom() || super::MMU.is_intc8rom()) {
+            let phys_cf: u32 = super::MMU.int_cx_rom_ptr() +% ((virt_pc -% 0xC000u16) as u32);
+            FAST_MEM[CTX_PC_DELTA] = (virt_pc as u32) -% phys_cf;
+            return phys_cf;
+        }
+    }
     let lo: u32 = (virt_pc & 0x00FFu16) as u32;
     let entry: u32 = FAST_MEM[RD_TBL_OFF +% page];
     let phys: u32 = if (entry & SLOW_BIT) == 0u32 {
@@ -486,15 +551,38 @@ pub fn bridge_slow_read(addr: u16, now_cycle: u32) -> u8 {
         return v;
     }
     super::MMU.set_disk_cycle(now_cycle);
+    let prev_c8: bool = super::MMU.is_intc8rom();
+    let prev_p2_vis: bool = super::MMU.is_text_p2_visible();
     let v: u8 = if likely((addr & 0xFF00u16) == 0xC000u16) {
         super::MMU.read_io((addr & 0x00FFu16) as u8)
     } else {
         super::MMU.read_u8(addr)
     };
-    if unlikely(super::MMU.is_store80() && addr >= 0xC054u16 && addr <= 0xC057u16) {
+    let cur_p2_vis: bool = super::MMU.is_text_p2_visible();
+    if unlikely(cur_p2_vis != prev_p2_vis) {
+        if cur_p2_vis {
+            super::MMU.mark_all_text2_dirty();
+        }
+        sync_text_p2_only(&super::MMU);
+    }
+    if unlikely(
+        (super::MMU.is_store80() && addr >= 0xC054u16 && addr <= 0xC057u16)
+            || super::MMU.is_intc8rom() != prev_c8,
+    ) {
         sync_ctx(&super::MMU);
     }
     v
+}
+
+fn sync_text_p2_only(mmu: &Mmu) {
+    let wr_base: u32 = if mmu.is_ramwrt() { mmu.aux_ram_ptr() } else { mmu.main_ram_ptr() };
+    let p2_flag: u32 = if mmu.is_text_p2_visible() { SLOW_BIT } else { 0u32 };
+    let mut p: u16 = 0x08u16;
+    while p < 0x0Cu16 {
+        let off: u32 = (p as u32) << 8u32;
+        FAST_MEM[WR_TBL_OFF +% p] = (wr_base +% off) | p2_flag;
+        p = p +% 1u16;
+    }
 }
 
 #[hot]
@@ -510,17 +598,26 @@ pub fn bridge_slow_write(addr: u16, val: u8, now_cycle: u32) {
         return;
     }
     super::MMU.set_disk_cycle(now_cycle);
+    let prev_c8: bool = super::MMU.is_intc8rom();
+    let prev_p2_vis: bool = super::MMU.is_text_p2_visible();
     if likely((addr & 0xFF00u16) == 0xC000u16) {
         super::MMU.write_io((addr & 0x00FFu16) as u8, val);
     } else {
         super::MMU.write_u8(addr, val);
     }
+    let cur_p2_vis: bool = super::MMU.is_text_p2_visible();
+    if unlikely(cur_p2_vis && !prev_p2_vis) {
+        super::MMU.mark_all_text2_dirty();
+    }
     // Skip expensive sync_ctx on keyboard strobe ($C010), speaker ($C030), and non-80STORE display flips.
     if unlikely(
-        (addr >= 0xC000u16 && addr <= 0xC009u16)
-            || (super::MMU.is_store80() && addr >= 0xC054u16 && addr <= 0xC057u16),
+        (addr >= 0xC000u16 && addr <= 0xC00Bu16)
+            || (super::MMU.is_store80() && addr >= 0xC054u16 && addr <= 0xC057u16)
+            || super::MMU.is_intc8rom() != prev_c8,
     ) {
         sync_ctx(&super::MMU);
+    } else if unlikely(cur_p2_vis != prev_p2_vis) {
+        sync_text_p2_only(&super::MMU);
     }
 }
 
@@ -587,6 +684,70 @@ pub fn bridge_bcd_sbc(a: u8, val: u8, p: u8) -> u16 {
     ((np as u16) << 8u16) | (na as u16)
 }
 
+#[export("__fn_cpu6502_m68k__bridge_bcd65c02_adc")]
+pub fn bridge_bcd65c02_adc(a: u8, val: u8, p: u8) -> u16 {
+    let c: u16 = (p & FLAG_C) as u16;
+    let mut lo: u16 = ((a & 0x0Fu8) as u16) +% ((val & 0x0Fu8) as u16) +% c;
+    let mut carry_lo: u16 = 0u16;
+    if lo > 9u16 {
+        lo = (lo +% 6u16) & 0x000Fu16;
+        carry_lo = 1u16;
+    }
+    let mut hi: u16 = ((a >> 4u8) as u16) +% ((val >> 4u8) as u16) +% carry_lo;
+    let mut np: u8 = p & !(FLAG_C | FLAG_V | FLAG_N | FLAG_Z);
+    let hi_byte: u8 = ((hi << 4u16) & 0xFFu16) as u8;
+    if ((!(a ^ val)) & (a ^ hi_byte) & 0x80u8) != 0u8 {
+        np = np | FLAG_V;
+    }
+    if hi > 9u16 {
+        hi = hi +% 6u16;
+    }
+    if hi > 15u16 {
+        np = np | FLAG_C;
+    }
+    let na: u8 = (((hi & 0x0Fu16) << 4u16) | (lo & 0x0Fu16)) as u8;
+    if na == 0u8 {
+        np = np | FLAG_Z;
+    }
+    if (na & 0x80u8) != 0u8 {
+        np = np | FLAG_N;
+    }
+    ((np as u16) << 8u16) | (na as u16)
+}
+
+#[export("__fn_cpu6502_m68k__bridge_bcd65c02_sbc")]
+pub fn bridge_bcd65c02_sbc(a: u8, val: u8, p: u8) -> u16 {
+    let c: u16 = (p & FLAG_C) as u16;
+    let borrow: i16 = (c ^ 1u16) as i16;
+    let inv: u8 = val ^ 0xFFu8;
+    let bin_diff: u16 = (a as u16) +% (inv as u16) +% c;
+    let bin_res: u8 = (bin_diff & 0x00FFu16) as u8;
+    let mut np: u8 = p & !(FLAG_C | FLAG_V | FLAG_N | FLAG_Z);
+    let c_set: bool = bin_diff > 0x00FFu16;
+    if c_set {
+        np = np | FLAG_C;
+    }
+    if ((!(a ^ inv)) & (a ^ bin_res) & 0x80u8) != 0u8 {
+        np = np | FLAG_V;
+    }
+    let lo: i16 = ((a & 0x0Fu8) as i16) -% ((val & 0x0Fu8) as i16) -% borrow;
+    let mut res16: u16 = bin_diff;
+    if lo < 0i16 {
+        res16 = res16 -% 6u16;
+    }
+    if !c_set {
+        res16 = res16 -% 0x0060u16;
+    }
+    let na: u8 = (res16 & 0x00FFu16) as u8;
+    if na == 0u8 {
+        np = np | FLAG_Z;
+    }
+    if (na & 0x80u8) != 0u8 {
+        np = np | FLAG_N;
+    }
+    ((np as u16) << 8u16) | (na as u16)
+}
+
 pub fn reset_paddle_trig() {
     FAST_MEM[CTX_PADDLE_TRIG] = 0xFFFF_0000u32;
 }
@@ -632,6 +793,10 @@ pub fn run_slice_fast(cpu: &mut Cpu6502, mmu: &mut Mmu, budget: i16) -> u16 {
             movea.l -60(a4), a2
             movea.l -56(a4), a3
             lea     __c65_jtbl(pc), a6
+            tst.b   13(a1)
+            beq.s   __c65_sel_nmos
+            lea     __c65c_jtbl(pc), a6
+__c65_sel_nmos:
             moveq   #0, d0
             move.b  5(a1), d0
             moveq   #0, d1
@@ -4177,9 +4342,15 @@ __c65_wr_c070:
             rts
 
 ; Direct m68k video-dirty marking with 256B (group*8, col) + 64B HIRES-Y LUTs.
-; Input: d0.w = Apple II Main RAM video addr ($0400-$07FF or $2000-$5FFF), d1.b = written byte.
+; Input: d0.w = Apple II Main or Aux video addr ($0400-$0BFF or $2000-$5FFF),
+;        d1.b = written byte, a1 = physical page base (Main < CTX_AUX_RAM_PTR <= Aux).
 __c65_mark_vid_dirty:
             movem.l d2-d3, -(sp)
+            bclr    #31, d0
+            cmpa.l  2096(a5), a1      ; Aux RAM if a1 >= CTX_AUX_RAM_PTR
+            bcs.s   __mvd_bank_ok
+            bset    #31, d0           ; bit 31 of d0 = 1 iff Aux bank
+__mvd_bank_ok:
             move.w  d0, d2
             andi.w  #$007F, d2
             add.w   d2, d2
@@ -4192,15 +4363,23 @@ __c65_mark_vid_dirty:
             bcs.s   __mvd_text
             ; --- HIRES ($2000-$5FFF): d1 is free scratch ---
             lsl.w   #3, d3            ; group*64 (0/64/128)
-            lsr.w   #7, d0            ; bits 5..0 = y64 idx, bit 7 = HIRES1(0)/HIRES2(1)
+            lsr.w   #7, d0            ; bits 5..0 = y64 idx, bit 7 = HIRES1(0)/HIRES2(1); bit 31 preserved!
             move.w  d0, d1
             andi.w  #$003F, d1
             lea     __mvd_y64(pc), a1
             add.b   (a1, d1.w), d3    ; d3.w = y (0..191), no carry from low byte
+            tst.l   d0
+            bmi.s   __mvd_h_aux
             movea.l -16(a4), a1       ; DIRTY_HIRES1_MAIN
             btst    #7, d0
             beq.s   __mvd_h1
             movea.l -12(a4), a1       ; DIRTY_HIRES2_MAIN
+            bra.s   __mvd_h1
+__mvd_h_aux:
+            movea.l 2104(a5), a1      ; DIRTY_HIRES1_AUX
+            btst    #7, d0
+            beq.s   __mvd_h1
+            movea.l 2108(a5), a1      ; DIRTY_HIRES2_AUX
 __mvd_h1:
             move.w  d3, d0
             lsr.w   #3, d0            ; (y >> 5) * 4 == (y >> 3) & $1C
@@ -4222,23 +4401,42 @@ __mvd_h_set:
 __mvd_h_max:
             lea     216(a1), a1
             cmp.b   (a1, d3.w), d2
-            bls.s   __mvd_done
+            bls.s   __mvd_h_ret
             move.b  d2, (a1, d3.w)
+__mvd_h_ret:
             movem.l (sp)+, d2-d3
             rts
 __mvd_text:
+            move.l  d0, -(sp)         ; preserve bit 31 (Aux) & bit 11 (Page2 $0800-$0BFF)
             lsr.w   #7, d0
             andi.w  #$0007, d0
             add.w   d0, d3            ; d3.w = text_row (0..23)
             andi.b  #$C0, d1
             cmpi.b  #$40, d1
             bne.s   __mvd_t_nf
-            movea.l -8(a4), a1        ; &MMU.flash_rows
+            movea.l -8(a4), a1        ; &MMU.flash_rows (Page 1)
+            btst    #3, 2(sp)         ; bit 11 of saved d0.l == bit 3 of 2(sp)
+            beq.s   __mvd_t_fp1
+            movea.l 2120(a5), a1      ; &MMU.flash_rows_p2 (Page 2)
+__mvd_t_fp1:
             move.l  (a1), d0
             bset    d3, d0
             move.l  d0, (a1)
 __mvd_t_nf:
+            move.l  (sp)+, d0
+            btst    #11, d0
+            bne.s   __mvd_t_p2
             movea.l -20(a4), a1       ; DIRTY_TEXT_MAIN
+            tst.l   d0
+            bpl.s   __mvd_t_bank
+            movea.l 2100(a5), a1      ; DIRTY_TEXT_AUX
+            bra.s   __mvd_t_bank
+__mvd_t_p2:
+            movea.l 2112(a5), a1      ; DIRTY_TEXT2_MAIN
+            tst.l   d0
+            bpl.s   __mvd_t_bank
+            movea.l 2116(a5), a1      ; DIRTY_TEXT2_AUX
+__mvd_t_bank:
             move.l  (a1), d0
             btst    d3, d0
             bne.s   __mvd_t_set
@@ -4340,6 +4538,9 @@ __c65_adc_bcd:
             move.l  d1, d0
             move.l  (sp)+, d1
             movem.l d2-d4/a0/a2-a6, -(sp)
+            movea.l -44(a4), a1
+            tst.b   13(a1)
+            bne.s   __c65c_adc_bcd
             move.l  d2, -(sp)
             move.l  d0, d2
             move.l  (sp)+, d0
@@ -4353,6 +4554,21 @@ __c65_adc_bcd:
             move.w  d0, d1
             lsr.w   #8, d1
             bra     __c65_unpack_p
+__c65c_adc_bcd:
+            subq.w  #1, d7
+            move.l  d2, -(sp)
+            move.l  d0, d2
+            move.l  (sp)+, d0
+            andi.l  #$000000FF, d0
+            andi.l  #$000000FF, d1
+            andi.l  #$000000FF, d2
+            movea.l -64(a4), a5
+            jsr     __fn_cpu6502_m68k__bridge_bcd65c02_adc
+            movem.l (sp)+, d2-d4/a0/a2-a6
+            move.b  d0, d2
+            move.w  d0, d1
+            lsr.w   #8, d1
+            bra     __c65_unpack_p
 
 __c65_sbc_bcd:
             move.l  d1, -(sp)
@@ -4360,6 +4576,9 @@ __c65_sbc_bcd:
             move.l  d1, d0
             move.l  (sp)+, d1
             movem.l d2-d4/a0/a2-a6, -(sp)
+            movea.l -44(a4), a1
+            tst.b   13(a1)
+            bne.s   __c65c_sbc_bcd
             move.l  d2, -(sp)
             move.l  d0, d2
             move.l  (sp)+, d0
@@ -4368,6 +4587,21 @@ __c65_sbc_bcd:
             andi.l  #$000000FF, d2
             movea.l -64(a4), a5
             jsr     __fn_cpu6502_m68k__bridge_bcd_sbc
+            movem.l (sp)+, d2-d4/a0/a2-a6
+            move.b  d0, d2
+            move.w  d0, d1
+            lsr.w   #8, d1
+            bra     __c65_unpack_p
+__c65c_sbc_bcd:
+            subq.w  #1, d7
+            move.l  d2, -(sp)
+            move.l  d0, d2
+            move.l  (sp)+, d0
+            andi.l  #$000000FF, d0
+            andi.l  #$000000FF, d1
+            andi.l  #$000000FF, d2
+            movea.l -64(a4), a5
+            jsr     __fn_cpu6502_m68k__bridge_bcd65c02_sbc
             movem.l (sp)+, d2-d4/a0/a2-a6
             move.b  d0, d2
             move.w  d0, d1
@@ -6146,6 +6380,820 @@ __fuse_ndey4_all_chk:
             ble     __c65_exit
             bra     __c65_next
 
+; ============================================================================
+; WDC 65C02 Jump Table & Handlers (placed in cold section; 0 impact on NMOS I-cache)
+; ============================================================================
+            .align  2
+__c65c_jtbl:
+            .word   __op_00_brk_c02 - __c65c_jtbl
+            .word   __op_01_ora_inx - __c65c_jtbl
+            .word   __op_c02_nop2_2 - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_04_tsb_zp - __c65c_jtbl
+            .word   __op_05_ora_zp - __c65c_jtbl
+            .word   __op_06_asl_zp - __c65c_jtbl
+            .word   __op_07_rmb0 - __c65c_jtbl
+            .word   __op_08_php - __c65c_jtbl
+            .word   __op_09_ora_imm - __c65c_jtbl
+            .word   __op_0A_asl_a - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_0C_tsb_abs - __c65c_jtbl
+            .word   __op_0D_ora_abs - __c65c_jtbl
+            .word   __op_0E_asl_abs - __c65c_jtbl
+            .word   __op_0F_bbr0 - __c65c_jtbl
+            .word   __op_10_bpl - __c65c_jtbl
+            .word   __op_11_ora_iny - __c65c_jtbl
+            .word   __op_12_ora_izp - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_14_trb_zp - __c65c_jtbl
+            .word   __op_15_ora_zpx - __c65c_jtbl
+            .word   __op_16_asl_zpx - __c65c_jtbl
+            .word   __op_17_rmb1 - __c65c_jtbl
+            .word   __op_18_clc - __c65c_jtbl
+            .word   __op_19_ora_aby - __c65c_jtbl
+            .word   __op_1A_inc_a - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_1C_trb_abs - __c65c_jtbl
+            .word   __op_1D_ora_abx - __c65c_jtbl
+            .word   __op_1E_asl_abx_c02 - __c65c_jtbl
+            .word   __op_1F_bbr1 - __c65c_jtbl
+            .word   __op_20_jsr - __c65c_jtbl
+            .word   __op_21_and_inx - __c65c_jtbl
+            .word   __op_c02_nop2_2 - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_24_bit_zp - __c65c_jtbl
+            .word   __op_25_and_zp - __c65c_jtbl
+            .word   __op_26_rol_zp - __c65c_jtbl
+            .word   __op_27_rmb2 - __c65c_jtbl
+            .word   __op_28_plp - __c65c_jtbl
+            .word   __op_29_and_imm - __c65c_jtbl
+            .word   __op_2A_rol_a - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_2C_bit_abs - __c65c_jtbl
+            .word   __op_2D_and_abs - __c65c_jtbl
+            .word   __op_2E_rol_abs - __c65c_jtbl
+            .word   __op_2F_bbr2 - __c65c_jtbl
+            .word   __op_30_bmi - __c65c_jtbl
+            .word   __op_31_and_iny - __c65c_jtbl
+            .word   __op_32_and_izp - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_34_bit_zpx - __c65c_jtbl
+            .word   __op_35_and_zpx - __c65c_jtbl
+            .word   __op_36_rol_zpx - __c65c_jtbl
+            .word   __op_37_rmb3 - __c65c_jtbl
+            .word   __op_38_sec - __c65c_jtbl
+            .word   __op_39_and_aby - __c65c_jtbl
+            .word   __op_3A_dec_a - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_3C_bit_abx - __c65c_jtbl
+            .word   __op_3D_and_abx - __c65c_jtbl
+            .word   __op_3E_rol_abx_c02 - __c65c_jtbl
+            .word   __op_3F_bbr3 - __c65c_jtbl
+            .word   __op_40_rti - __c65c_jtbl
+            .word   __op_41_eor_inx - __c65c_jtbl
+            .word   __op_c02_nop2_2 - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_c02_nop2_3 - __c65c_jtbl
+            .word   __op_45_eor_zp - __c65c_jtbl
+            .word   __op_46_lsr_zp - __c65c_jtbl
+            .word   __op_47_rmb4 - __c65c_jtbl
+            .word   __op_48_pha - __c65c_jtbl
+            .word   __op_49_eor_imm - __c65c_jtbl
+            .word   __op_4A_lsr_a - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_4C_jmp_abs - __c65c_jtbl
+            .word   __op_4D_eor_abs - __c65c_jtbl
+            .word   __op_4E_lsr_abs - __c65c_jtbl
+            .word   __op_4F_bbr4 - __c65c_jtbl
+            .word   __op_50_bvc - __c65c_jtbl
+            .word   __op_51_eor_iny - __c65c_jtbl
+            .word   __op_52_eor_izp - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_c02_nop2_4 - __c65c_jtbl
+            .word   __op_55_eor_zpx - __c65c_jtbl
+            .word   __op_56_lsr_zpx - __c65c_jtbl
+            .word   __op_57_rmb5 - __c65c_jtbl
+            .word   __op_58_cli - __c65c_jtbl
+            .word   __op_59_eor_aby - __c65c_jtbl
+            .word   __op_5A_phy - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_c02_nop3_4 - __c65c_jtbl
+            .word   __op_5D_eor_abx - __c65c_jtbl
+            .word   __op_5E_lsr_abx_c02 - __c65c_jtbl
+            .word   __op_5F_bbr5 - __c65c_jtbl
+            .word   __op_60_rts - __c65c_jtbl
+            .word   __op_61_adc_inx - __c65c_jtbl
+            .word   __op_c02_nop2_2 - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_64_stz_zp - __c65c_jtbl
+            .word   __op_65_adc_zp - __c65c_jtbl
+            .word   __op_66_ror_zp - __c65c_jtbl
+            .word   __op_67_rmb6 - __c65c_jtbl
+            .word   __op_68_pla - __c65c_jtbl
+            .word   __op_69_adc_imm - __c65c_jtbl
+            .word   __op_6A_ror_a - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_6C_jmp_ind_c02 - __c65c_jtbl
+            .word   __op_6D_adc_abs - __c65c_jtbl
+            .word   __op_6E_ror_abs - __c65c_jtbl
+            .word   __op_6F_bbr6 - __c65c_jtbl
+            .word   __op_70_bvs - __c65c_jtbl
+            .word   __op_71_adc_iny - __c65c_jtbl
+            .word   __op_72_adc_izp - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_74_stz_zpx - __c65c_jtbl
+            .word   __op_75_adc_zpx - __c65c_jtbl
+            .word   __op_76_ror_zpx - __c65c_jtbl
+            .word   __op_77_rmb7 - __c65c_jtbl
+            .word   __op_78_sei - __c65c_jtbl
+            .word   __op_79_adc_aby - __c65c_jtbl
+            .word   __op_7A_ply - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_7C_jmp_iax - __c65c_jtbl
+            .word   __op_7D_adc_abx - __c65c_jtbl
+            .word   __op_7E_ror_abx_c02 - __c65c_jtbl
+            .word   __op_7F_bbr7 - __c65c_jtbl
+            .word   __op_80_bra - __c65c_jtbl
+            .word   __op_81_sta_inx - __c65c_jtbl
+            .word   __op_c02_nop2_2 - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_84_sty_zp - __c65c_jtbl
+            .word   __op_85_sta_zp - __c65c_jtbl
+            .word   __op_86_stx_zp - __c65c_jtbl
+            .word   __op_87_smb0 - __c65c_jtbl
+            .word   __op_88_dey - __c65c_jtbl
+            .word   __op_89_bit_imm - __c65c_jtbl
+            .word   __op_8A_txa - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_8C_sty_abs - __c65c_jtbl
+            .word   __op_8D_sta_abs - __c65c_jtbl
+            .word   __op_8E_stx_abs - __c65c_jtbl
+            .word   __op_8F_bbs0 - __c65c_jtbl
+            .word   __op_90_bcc - __c65c_jtbl
+            .word   __op_91_sta_iny - __c65c_jtbl
+            .word   __op_92_sta_izp - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_94_sty_zpx - __c65c_jtbl
+            .word   __op_95_sta_zpx - __c65c_jtbl
+            .word   __op_96_stx_zpy - __c65c_jtbl
+            .word   __op_97_smb1 - __c65c_jtbl
+            .word   __op_98_tya - __c65c_jtbl
+            .word   __op_99_sta_aby - __c65c_jtbl
+            .word   __op_9A_txs - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_9C_stz_abs - __c65c_jtbl
+            .word   __op_9D_sta_abx - __c65c_jtbl
+            .word   __op_9E_stz_abx - __c65c_jtbl
+            .word   __op_9F_bbs1 - __c65c_jtbl
+            .word   __op_A0_ldy_imm - __c65c_jtbl
+            .word   __op_A1_lda_inx - __c65c_jtbl
+            .word   __op_A2_ldx_imm - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_A4_ldy_zp - __c65c_jtbl
+            .word   __op_A5_lda_zp - __c65c_jtbl
+            .word   __op_A6_ldx_zp - __c65c_jtbl
+            .word   __op_A7_smb2 - __c65c_jtbl
+            .word   __op_A8_tay - __c65c_jtbl
+            .word   __op_A9_lda_imm - __c65c_jtbl
+            .word   __op_AA_tax - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_AC_ldy_abs - __c65c_jtbl
+            .word   __op_AD_lda_abs - __c65c_jtbl
+            .word   __op_AE_ldx_abs - __c65c_jtbl
+            .word   __op_AF_bbs2 - __c65c_jtbl
+            .word   __op_B0_bcs - __c65c_jtbl
+            .word   __op_B1_lda_iny - __c65c_jtbl
+            .word   __op_B2_lda_izp - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_B4_ldy_zpx - __c65c_jtbl
+            .word   __op_B5_lda_zpx - __c65c_jtbl
+            .word   __op_B6_ldx_zpy - __c65c_jtbl
+            .word   __op_B7_smb3 - __c65c_jtbl
+            .word   __op_B8_clv - __c65c_jtbl
+            .word   __op_B9_lda_aby - __c65c_jtbl
+            .word   __op_BA_tsx - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_BC_ldy_abx - __c65c_jtbl
+            .word   __op_BD_lda_abx - __c65c_jtbl
+            .word   __op_BE_ldx_aby - __c65c_jtbl
+            .word   __op_BF_bbs3 - __c65c_jtbl
+            .word   __op_C0_cpy_imm - __c65c_jtbl
+            .word   __op_C1_cmp_inx - __c65c_jtbl
+            .word   __op_c02_nop2_2 - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_C4_cpy_zp - __c65c_jtbl
+            .word   __op_C5_cmp_zp - __c65c_jtbl
+            .word   __op_C6_dec_zp - __c65c_jtbl
+            .word   __op_C7_smb4 - __c65c_jtbl
+            .word   __op_C8_iny - __c65c_jtbl
+            .word   __op_C9_cmp_imm - __c65c_jtbl
+            .word   __op_CA_dex - __c65c_jtbl
+            .word   __op_c02_wai_stp - __c65c_jtbl
+            .word   __op_CC_cpy_abs - __c65c_jtbl
+            .word   __op_CD_cmp_abs - __c65c_jtbl
+            .word   __op_CE_dec_abs - __c65c_jtbl
+            .word   __op_CF_bbs4 - __c65c_jtbl
+            .word   __op_D0_bne - __c65c_jtbl
+            .word   __op_D1_cmp_iny - __c65c_jtbl
+            .word   __op_D2_cmp_izp - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_c02_nop2_4 - __c65c_jtbl
+            .word   __op_D5_cmp_zpx - __c65c_jtbl
+            .word   __op_D6_dec_zpx - __c65c_jtbl
+            .word   __op_D7_smb5 - __c65c_jtbl
+            .word   __op_D8_cld - __c65c_jtbl
+            .word   __op_D9_cmp_aby - __c65c_jtbl
+            .word   __op_DA_phx - __c65c_jtbl
+            .word   __op_c02_wai_stp - __c65c_jtbl
+            .word   __op_c02_nop3_4 - __c65c_jtbl
+            .word   __op_DD_cmp_abx - __c65c_jtbl
+            .word   __op_DE_dec_abx - __c65c_jtbl
+            .word   __op_DF_bbs5 - __c65c_jtbl
+            .word   __op_E0_cpx_imm - __c65c_jtbl
+            .word   __op_E1_sbc_inx - __c65c_jtbl
+            .word   __op_c02_nop2_2 - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_E4_cpx_zp - __c65c_jtbl
+            .word   __op_E5_sbc_zp - __c65c_jtbl
+            .word   __op_E6_inc_zp - __c65c_jtbl
+            .word   __op_E7_smb6 - __c65c_jtbl
+            .word   __op_E8_inx - __c65c_jtbl
+            .word   __op_E9_sbc_imm - __c65c_jtbl
+            .word   __op_EA_nop - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_EC_cpx_abs - __c65c_jtbl
+            .word   __op_ED_sbc_abs - __c65c_jtbl
+            .word   __op_EE_inc_abs - __c65c_jtbl
+            .word   __op_EF_bbs6 - __c65c_jtbl
+            .word   __op_F0_beq - __c65c_jtbl
+            .word   __op_F1_sbc_iny - __c65c_jtbl
+            .word   __op_F2_sbc_izp - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_c02_nop2_4 - __c65c_jtbl
+            .word   __op_F5_sbc_zpx - __c65c_jtbl
+            .word   __op_F6_inc_zpx - __c65c_jtbl
+            .word   __op_F7_smb7 - __c65c_jtbl
+            .word   __op_F8_sed - __c65c_jtbl
+            .word   __op_F9_sbc_aby - __c65c_jtbl
+            .word   __op_FA_plx - __c65c_jtbl
+            .word   __op_c02_nop1_1 - __c65c_jtbl
+            .word   __op_c02_nop3_4 - __c65c_jtbl
+            .word   __op_FD_sbc_abx - __c65c_jtbl
+            .word   __op_FE_inc_abx - __c65c_jtbl
+            .word   __op_FF_bbs7 - __c65c_jtbl
+
+__c02_am_izp:
+            moveq   #0, d1
+            move.b  (a0)+, d1
+            moveq   #0, d0
+            move.b  (a2, d1.w), d0
+            addq.b  #1, d1
+            move.b  (a2, d1.w), d1
+            lsl.w   #8, d1
+            or.w    d1, d0
+            rts
+
+__op_00_brk_c02:
+            addq.l  #1, a0
+            move.w  a0, d0
+            add.w   -50(a4), d0
+            move.w  d0, d1
+            lsr.w   #8, d1
+            swap    d6
+            move.b  d1, (a3, d6.w)
+            subq.b  #1, d6
+            move.b  d0, (a3, d6.w)
+            subq.b  #1, d6
+            swap    d6
+            bsr     __c65_pack_p
+            ori.b   #$30, d1
+            swap    d6
+            move.b  d1, (a3, d6.w)
+            subq.b  #1, d6
+            swap    d6
+            ori.b   #$04, d6
+            andi.b  #$7F, d6
+            move.l  #$0000FFFE, d0
+            bsr     __c65_rd_16
+            move.l  d1, -(sp)
+            move.l  #$0000FFFF, d0
+            bsr     __c65_rd_16
+            move.l  (sp)+, d0
+            bsr     __c65_set_pc_hl
+            subq.w  #7, d7
+            ble     __c65_exit
+            bra     __c65_next
+
+__op_6C_jmp_ind_c02:
+            bsr     __c65_am_abs
+            bsr     __c65_rd_16
+            move.l  d1, -(sp)
+            addq.w  #1, d0
+            bsr     __c65_rd_16
+            move.l  (sp)+, d0
+            bsr     __c65_set_pc_hl
+            subq.w  #6, d7
+            ble     __c65_exit
+            bra     __c65_next
+
+__op_7C_jmp_iax:
+            bsr     __c65_am_abs
+            add.w   d3, d0
+            bsr     __c65_rd_16
+            move.l  d1, -(sp)
+            addq.w  #1, d0
+            bsr     __c65_rd_16
+            move.l  (sp)+, d0
+            bsr     __c65_set_pc_hl
+            subq.w  #6, d7
+            ble     __c65_exit
+            bra     __c65_next
+
+__op_80_bra:
+            move.b  (a0)+, d0
+            ext.w   d0
+            move.w  a0, d1
+            adda.w  d0, a0
+            move.w  a0, d0
+            eor.w   d1, d0
+            andi.w  #$FF00, d0
+            beq.s   __br_bra_np
+            bsr     __c65_br_page_cross
+__br_bra_np:
+            subq.w  #3, d7
+            ble     __c65_exit
+            bra     __c65_next
+
+__op_DA_phx:
+            swap    d6
+            move.b  d3, (a3, d6.w)
+            subq.b  #1, d6
+            swap    d6
+            bra     __c65_df3
+
+__op_FA_plx:
+            swap    d6
+            addq.b  #1, d6
+            move.b  (a3, d6.w), d3
+            swap    d6
+            move.b  d3, d5
+            ext.w   d5
+            bra     __c65_df4
+
+__op_5A_phy:
+            swap    d6
+            move.b  d4, (a3, d6.w)
+            subq.b  #1, d6
+            swap    d6
+            bra     __c65_df3
+
+__op_7A_ply:
+            swap    d6
+            addq.b  #1, d6
+            move.b  (a3, d6.w), d4
+            swap    d6
+            move.b  d4, d5
+            ext.w   d5
+            bra     __c65_df4
+
+__op_64_stz_zp:
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            clr.b   (a2, d0.w)
+            bra     __c65_df3
+
+__op_74_stz_zpx:
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            add.b   d3, d0
+            clr.b   (a2, d0.w)
+            bra     __c65_df4
+
+__op_9C_stz_abs:
+            bsr     __c65_am_abs
+            moveq   #0, d1
+            bsr     __c65_wr_16
+            bra     __c65_df4
+
+__op_9E_stz_abx:
+            bsr     __c65_am_abs
+            add.w   d3, d0
+            moveq   #0, d1
+            bsr     __c65_wr_16
+            bra     __c65_df5
+
+__op_1A_inc_a:
+            addq.b  #1, d2
+            move.b  d2, d5
+            ext.w   d5
+            bra     __c65_df2
+
+__op_3A_dec_a:
+            subq.b  #1, d2
+            move.b  d2, d5
+            ext.w   d5
+            bra     __c65_df2
+
+__op_04_tsb_zp:
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            move.b  (a2, d0.w), d1
+            or.b    d2, (a2, d0.w)
+            and.b   d2, d1
+            move.b  d1, d5
+            bra     __c65_df5
+
+__op_0C_tsb_abs:
+            bsr     __c65_am_abs
+            bsr     __c65_rd_16
+            move.b  d1, d5
+            and.b   d2, d5
+            or.b    d2, d1
+            bsr     __c65_wr_16
+            bra     __c65_df6
+
+__op_14_trb_zp:
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            move.b  (a2, d0.w), d1
+            not.b   d2
+            and.b   d2, (a2, d0.w)
+            not.b   d2
+            and.b   d2, d1
+            move.b  d1, d5
+            bra     __c65_df5
+
+__op_1C_trb_abs:
+            bsr     __c65_am_abs
+            bsr     __c65_rd_16
+            move.b  d1, d5
+            and.b   d2, d5
+            not.b   d2
+            and.b   d2, d1
+            not.b   d2
+            bsr     __c65_wr_16
+            bra     __c65_df6
+
+__op_89_bit_imm:
+            move.b  (a0)+, d1
+            and.b   d2, d1
+            move.b  d1, d5
+            bra     __c65_df2
+
+__op_34_bit_zpx:
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            add.b   d3, d0
+            move.b  (a2, d0.w), d1
+            andi.b  #$FD, d6
+            btst    #6, d1
+            beq.s   __bv_c02_zx
+            ori.b   #$02, d6
+__bv_c02_zx:
+            move.b  d1, d5
+            lsl.w   #8, d5
+            and.b   d2, d1
+            move.b  d1, d5
+            bra     __c65_df4
+
+__op_3C_bit_abx:
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            moveq   #0, d1
+            move.b  (a0)+, d1
+            add.b   d3, d0
+            bcc.s   __nc_c02_bax
+            addq.b  #1, d1
+            subq.w  #1, d7
+__nc_c02_bax:
+            lsl.w   #8, d1
+            or.w    d1, d0
+            bsr     __c65_rd_16
+            andi.b  #$FD, d6
+            btst    #6, d1
+            beq.s   __bv_c02_ax
+            ori.b   #$02, d6
+__bv_c02_ax:
+            move.b  d1, d5
+            lsl.w   #8, d5
+            and.b   d2, d1
+            move.b  d1, d5
+            bra     __c65_df4
+
+__op_12_ora_izp:
+            bsr     __c02_am_izp
+            bsr     __c65_rd_16
+            or.b    d1, d2
+            move.b  d2, d5
+            ext.w   d5
+            bra     __c65_df5
+
+__op_32_and_izp:
+            bsr     __c02_am_izp
+            bsr     __c65_rd_16
+            and.b   d1, d2
+            move.b  d2, d5
+            ext.w   d5
+            bra     __c65_df5
+
+__op_52_eor_izp:
+            bsr     __c02_am_izp
+            bsr     __c65_rd_16
+            eor.b   d1, d2
+            move.b  d2, d5
+            ext.w   d5
+            bra     __c65_df5
+
+__op_72_adc_izp:
+            bsr     __c02_am_izp
+            bsr     __c65_rd_16
+            tst.b   d6
+            bmi.s   __c02_72_bcd
+            move.b  d6, d0
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
+            move.b  d2, d5
+            ext.w   d5
+            bra     __c65_df5
+__c02_72_bcd:
+            bsr     __c65_adc_bcd
+            bra     __c65_df5
+
+__op_92_sta_izp:
+            bsr     __c02_am_izp
+            move.b  d2, d1
+            bsr     __c65_wr_16
+            bra     __c65_df5
+
+__op_B2_lda_izp:
+            bsr     __c02_am_izp
+            bsr     __c65_rd_16
+            move.b  d1, d2
+            move.b  d2, d5
+            ext.w   d5
+            bra     __c65_df5
+
+__op_D2_cmp_izp:
+            bsr     __c02_am_izp
+            bsr     __c65_rd_16
+            andi.b  #$FE, d6
+            move.b  d2, d5
+            sub.b   d1, d5
+            bcs.s   __c02_d2_nc
+            ori.b   #$01, d6
+__c02_d2_nc:
+            ext.w   d5
+            bra     __c65_df5
+
+__op_F2_sbc_izp:
+            bsr     __c02_am_izp
+            bsr     __c65_rd_16
+            tst.b   d6
+            bmi.s   __c02_f2_bcd
+            not.b   d1
+            move.b  d6, d0
+            lsr.b   #1, d0
+            .word   $D501
+            .word   $40C0
+            andi.b  #$FC, d6
+            andi.b  #$03, d0
+            or.b    d0, d6
+            move.b  d2, d5
+            ext.w   d5
+            bra     __c65_df5
+__c02_f2_bcd:
+            bsr     __c65_sbc_bcd
+            bra     __c65_df5
+
+__op_1E_asl_abx_c02:
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            moveq   #0, d1
+            move.b  (a0)+, d1
+            add.b   d3, d0
+            bcc.s   __nc_c02_1e
+            addq.b  #1, d1
+            subq.w  #1, d7
+__nc_c02_1e:
+            lsl.w   #8, d1
+            or.w    d1, d0
+            bsr     __c65_rd_16
+            andi.b  #$FE, d6
+            add.b   d1, d1
+            bcc.s   __sh_c02_1e
+            ori.b   #$01, d6
+__sh_c02_1e:
+            move.b  d1, d5
+            ext.w   d5
+            bsr     __c65_wr_16
+            bra     __c65_df6
+
+__op_5E_lsr_abx_c02:
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            moveq   #0, d1
+            move.b  (a0)+, d1
+            add.b   d3, d0
+            bcc.s   __nc_c02_5e
+            addq.b  #1, d1
+            subq.w  #1, d7
+__nc_c02_5e:
+            lsl.w   #8, d1
+            or.w    d1, d0
+            bsr     __c65_rd_16
+            andi.b  #$FE, d6
+            lsr.b   #1, d1
+            bcc.s   __sh_c02_5e
+            ori.b   #$01, d6
+__sh_c02_5e:
+            move.b  d1, d5
+            ext.w   d5
+            bsr     __c65_wr_16
+            bra     __c65_df6
+
+__op_3E_rol_abx_c02:
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            moveq   #0, d1
+            move.b  (a0)+, d1
+            add.b   d3, d0
+            bcc.s   __nc_c02_3e
+            addq.b  #1, d1
+            subq.w  #1, d7
+__nc_c02_3e:
+            lsl.w   #8, d1
+            or.w    d1, d0
+            bsr     __c65_rd_16
+            add.b   d1, d1
+            btst    #0, d6
+            beq.s   __r0_c02_3e
+            bset    #0, d1
+__r0_c02_3e:
+            bcs.s   __r1_c02_3e
+            andi.b  #$FE, d6
+            bra.s   __re_c02_3e
+__r1_c02_3e:
+            ori.b   #$01, d6
+__re_c02_3e:
+            move.b  d1, d5
+            ext.w   d5
+            bsr     __c65_wr_16
+            bra     __c65_df6
+
+__op_7E_ror_abx_c02:
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            moveq   #0, d1
+            move.b  (a0)+, d1
+            add.b   d3, d0
+            bcc.s   __nc_c02_7e
+            addq.b  #1, d1
+            subq.w  #1, d7
+__nc_c02_7e:
+            lsl.w   #8, d1
+            or.w    d1, d0
+            bsr     __c65_rd_16
+            lsr.b   #1, d1
+            btst    #0, d6
+            beq.s   __r0_c02_7e
+            bset    #7, d1
+__r0_c02_7e:
+            bcs.s   __r1_c02_7e
+            andi.b  #$FE, d6
+            bra.s   __re_c02_7e
+__r1_c02_7e:
+            ori.b   #$01, d6
+__re_c02_7e:
+            move.b  d1, d5
+            ext.w   d5
+            bsr     __c65_wr_16
+            bra     __c65_df6
+
+__op_07_rmb0: moveq #0, d1
+            bra.s   __c02_rmb
+__op_17_rmb1: moveq #1, d1
+            bra.s   __c02_rmb
+__op_27_rmb2: moveq #2, d1
+            bra.s   __c02_rmb
+__op_37_rmb3: moveq #3, d1
+            bra.s   __c02_rmb
+__op_47_rmb4: moveq #4, d1
+            bra.s   __c02_rmb
+__op_57_rmb5: moveq #5, d1
+            bra.s   __c02_rmb
+__op_67_rmb6: moveq #6, d1
+            bra.s   __c02_rmb
+__op_77_rmb7: moveq #7, d1
+__c02_rmb:
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            bclr    d1, (a2, d0.w)
+            bra     __c65_df5
+
+__op_87_smb0: moveq #0, d1
+            bra.s   __c02_smb
+__op_97_smb1: moveq #1, d1
+            bra.s   __c02_smb
+__op_A7_smb2: moveq #2, d1
+            bra.s   __c02_smb
+__op_B7_smb3: moveq #3, d1
+            bra.s   __c02_smb
+__op_C7_smb4: moveq #4, d1
+            bra.s   __c02_smb
+__op_D7_smb5: moveq #5, d1
+            bra.s   __c02_smb
+__op_E7_smb6: moveq #6, d1
+            bra.s   __c02_smb
+__op_F7_smb7: moveq #7, d1
+__c02_smb:
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            bset    d1, (a2, d0.w)
+            bra     __c65_df5
+
+__op_0F_bbr0: moveq #0, d1
+            bra.s   __c02_bbr
+__op_1F_bbr1: moveq #1, d1
+            bra.s   __c02_bbr
+__op_2F_bbr2: moveq #2, d1
+            bra.s   __c02_bbr
+__op_3F_bbr3: moveq #3, d1
+            bra.s   __c02_bbr
+__op_4F_bbr4: moveq #4, d1
+            bra.s   __c02_bbr
+__op_5F_bbr5: moveq #5, d1
+            bra.s   __c02_bbr
+__op_6F_bbr6: moveq #6, d1
+            bra.s   __c02_bbr
+__op_7F_bbr7: moveq #7, d1
+__c02_bbr:
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            btst    d1, (a2, d0.w)
+            bne.s   __c02_bb_nt
+__c02_bb_tk:
+            move.b  (a0)+, d0
+            ext.w   d0
+            move.w  a0, d1
+            adda.w  d0, a0
+            move.w  a0, d0
+            eor.w   d1, d0
+            andi.w  #$FF00, d0
+            beq.s   __c02_bb_np
+            bsr     __c65_br_page_cross
+__c02_bb_np:
+            subq.w  #6, d7
+            ble     __c65_exit
+            bra     __c65_next
+__c02_bb_nt:
+            addq.l  #1, a0
+            bra     __c65_df5
+
+__op_8F_bbs0: moveq #0, d1
+            bra.s   __c02_bbs
+__op_9F_bbs1: moveq #1, d1
+            bra.s   __c02_bbs
+__op_AF_bbs2: moveq #2, d1
+            bra.s   __c02_bbs
+__op_BF_bbs3: moveq #3, d1
+            bra.s   __c02_bbs
+__op_CF_bbs4: moveq #4, d1
+            bra.s   __c02_bbs
+__op_DF_bbs5: moveq #5, d1
+            bra.s   __c02_bbs
+__op_EF_bbs6: moveq #6, d1
+            bra.s   __c02_bbs
+__op_FF_bbs7: moveq #7, d1
+__c02_bbs:
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            btst    d1, (a2, d0.w)
+            bne.s   __c02_bb_tk
+            bra.s   __c02_bb_nt
+
+__op_c02_nop1_1:
+            subq.w  #1, d7
+            bra     __c65_next
+__op_c02_nop2_2:
+            addq.l  #1, a0
+            bra     __c65_df2
+__op_c02_nop2_3:
+            addq.l  #1, a0
+            bra     __c65_df3
+__op_c02_nop2_4:
+            addq.l  #1, a0
+            bra     __c65_df4
+__op_c02_nop3_4:
+            addq.l  #2, a0
+            bra     __c65_df4
+__op_c02_wai_stp:
+            subq.w  #3, d7
+            ble     __c65_exit
+            bra     __c65_next
 
 __c65_ret:
             ",

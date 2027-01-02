@@ -103,7 +103,7 @@ impl SoftSwitches {
     }
 }
 
-// Contiguous runtime-256B-aligned Apple II / IIe physical memory slab (143,616 B + 256 B align pad).
+// Contiguous runtime-256B-aligned Apple II / IIe physical memory slab (147,968 B + 256 B align pad).
 // Every bank offset is an exact multiple of 256 bytes so (phys_pc & 0xFF) == (virt_pc & 0xFF),
 // eliminating pc_virt_delta reads in m68k branch page-cross checks.
 pub const OFF_MAIN_RAM: u32   = 0u32;       // $0000-$BFFF (48KB)
@@ -112,13 +112,14 @@ pub const OFF_MAIN_LC_B1: u32 = 61440u32;   // Bank1 $D000-$DFFF (4KB)
 pub const OFF_AUX_RAM: u32    = 65536u32;   // Aux $0000-$BFFF (48KB)
 pub const OFF_AUX_LC_HI: u32  = 114688u32;  // Aux LC Hi (12KB)
 pub const OFF_AUX_LC_B1: u32  = 126976u32;  // Aux LC B1 (4KB)
-pub const OFF_SYS_ROM: u32    = 131072u32;  // System ROM $D000-$FFFF (12KB)
-pub const OFF_DISK2_ROM: u32  = 143360u32;  // Slot 6 Disk II Boot ROM $C600-$C6FF (256B)
-pub const OFF_PRODOS_ROM: u32 = 143616u32;  // Slot 7 ProDOS/SmartPort Boot ROM $C700-$C7FF (256B)
-pub const APPLE_SLAB_BYTES: u32 = 143872u32;
-pub const SCRATCH_PAGE_OFF: u32 = 143872u32; // 256B-aligned staging page for Pure-Aun $xxFD..$xxFF & $FCxx
+pub const OFF_INT_CX_ROM: u32 = 131072u32;  // IIe Internal $C000-$CFFF ROM (4KB; contiguous with SYS_ROM)
+pub const OFF_SYS_ROM: u32    = 135168u32;  // System ROM $D000-$FFFF (12KB)
+pub const OFF_DISK2_ROM: u32  = 147456u32;  // Slot 6 Disk II Boot ROM $C600-$C6FF (256B)
+pub const OFF_PRODOS_ROM: u32 = 147712u32;  // Slot 7 ProDOS/SmartPort Boot ROM $C700-$C7FF (256B)
+pub const APPLE_SLAB_BYTES: u32 = 147968u32;
+pub const SCRATCH_PAGE_OFF: u32 = 147968u32; // 256B-aligned staging page for Pure-Aun $xxFD..$xxFF & $FCxx
 
-pub static mut APPLE_SLAB: [u8; 144388]; // 143872 + 256 align pad + 260 scratch staging
+pub static mut APPLE_SLAB: [u8; 148484]; // 147968 + 256 align pad + 260 scratch staging
 pub static mut SLAB_ALIGN_OFF: u32 = 0u32;
 pub static mut SLAB_ALIGN_LO: u8 = 0u8;
 static mut SLAB_BASE_PTR: u32 = 0u32;
@@ -164,9 +165,12 @@ fn slab_base_ptr() -> u32 {
 // Physical-memory-based dirty trackers (shared interface with VSYNC renderers)
 static mut DIRTY_TEXT_MAIN: TextDirty;
 static mut DIRTY_TEXT_AUX: TextDirty;
+static mut DIRTY_TEXT2_MAIN: TextDirty;
+static mut DIRTY_TEXT2_AUX: TextDirty;
 static mut DIRTY_HIRES1_MAIN: HiresDirty;
 static mut DIRTY_HIRES2_MAIN: HiresDirty;
 static mut DIRTY_HIRES1_AUX: HiresDirty;
+static mut DIRTY_HIRES2_AUX: HiresDirty;
 
 #[align(4)]
 pub struct Mmu {
@@ -174,6 +178,7 @@ pub struct Mmu {
     disk_cycle: u32,
     vbl_frame_base: u32,
     flash_rows: u32,
+    flash_rows_p2: u32,
     host_vsync_count: u32,
     paddle_trig_cyc: u32,
     paddle_thresh: [u32; 4], // precomputed (pv*11+8) cycles for X0, Y0, X1, Y1 (default 1416)
@@ -187,6 +192,7 @@ pub struct Mmu {
     slot7_rom_enabled: bool,
     paddle_armed: bool,
     pb_bits: u8,      // bit0=PB0 ($C061), bit1=PB1 ($C062), bit2=PB2 ($C063)
+    is_iie: bool,     // true when 16KB/32KB Enhanced Apple IIe ROM is active
 }
 
 impl Mmu {
@@ -209,6 +215,7 @@ impl Mmu {
         self.disk_cycle = 0u32;
         self.vbl_frame_base = 0u32;
         self.flash_rows = 0u32;
+        self.flash_rows_p2 = 0u32;
         self.host_vsync_count = 0u32;
         self.flat_mode = false;
         self.disk2_rom_loaded = false;
@@ -225,11 +232,15 @@ impl Mmu {
         self.paddle_thresh[2u16] = 1416u32;
         self.paddle_thresh[3u16] = 1416u32;
         self.pb_bits = 0u8;
+        self.is_iie = false;
         DIRTY_TEXT_MAIN.clear();
         DIRTY_TEXT_AUX.clear();
+        DIRTY_TEXT2_MAIN.clear();
+        DIRTY_TEXT2_AUX.clear();
         DIRTY_HIRES1_MAIN.clear();
         DIRTY_HIRES2_MAIN.clear();
         DIRTY_HIRES1_AUX.clear();
+        DIRTY_HIRES2_AUX.clear();
     }
 
     // Power-cycle Cold Reset: clears all 128KB Apple II Main/Aux/LC RAM (including Autostart
@@ -260,15 +271,19 @@ __mmu_clr_ram_lp:
         self.disk_cycle = 0u32;
         self.vbl_frame_base = 0u32;
         self.flash_rows = 0u32;
+        self.flash_rows_p2 = 0u32;
         self.paddle_armed = false;
         self.paddle_trig_cyc = 0u32;
         self.any_aux_read = false;
         self.any_aux_write = false;
         DIRTY_TEXT_MAIN.mark_all();
-        DIRTY_TEXT_AUX.clear();
+        DIRTY_TEXT_AUX.mark_all();
+        DIRTY_TEXT2_MAIN.mark_all();
+        DIRTY_TEXT2_AUX.mark_all();
         DIRTY_HIRES1_MAIN.mark_all();
         DIRTY_HIRES2_MAIN.mark_all();
-        DIRTY_HIRES1_AUX.clear();
+        DIRTY_HIRES1_AUX.mark_all();
+        DIRTY_HIRES2_AUX.mark_all();
         PAGE_TABLES_DIRTY = true;
     }
 
@@ -301,11 +316,7 @@ __mmu_clr_ram_lp:
             let rd_aux: bool = self.any_aux_read && self.use_aux_for_read(addr);
             let wr_aux: bool = self.any_aux_write && self.use_aux_for_write(addr);
             RD_PAGE_OFF[pg] = (base +% (if rd_aux { OFF_AUX_RAM } else { OFF_MAIN_RAM }) +% pg_off) as i32;
-            let is_vid: bool = if wr_aux {
-                (pg >= 0x04u16 && pg < 0x08u16) || (pg >= 0x20u16 && pg < 0x40u16)
-            } else {
-                (pg >= 0x04u16 && pg < 0x08u16) || (pg >= 0x20u16 && pg < 0x60u16)
-            };
+            let is_vid: bool = (pg >= 0x04u16 && pg < 0x0Cu16) || (pg >= 0x20u16 && pg < 0x60u16);
             if is_vid {
                 WR_PAGE_OFF[pg] = -1i32;
             } else {
@@ -314,7 +325,27 @@ __mmu_clr_ram_lp:
             pg = pg +% 1u16;
         }
         while pg < 0xD0u16 {
-            if pg == 0xC6u16 && self.slot6_rom_enabled {
+            if self.is_iie {
+                if pg == 0xC0u16 {
+                    RD_PAGE_OFF[pg] = -1i32;
+                } else if pg == 0xC3u16 && !self.sw.slotc3rom && !self.sw.intc8rom {
+                    RD_PAGE_OFF[pg] = -1i32;
+                } else if pg == 0xCFu16 && self.sw.intc8rom {
+                    RD_PAGE_OFF[pg] = -1i32;
+                } else if self.sw.intcxrom {
+                    RD_PAGE_OFF[pg] = (base +% OFF_INT_CX_ROM +% (((pg -% 0xC0u16) as u32) << 8u32)) as i32;
+                } else if pg == 0xC3u16 && !self.sw.slotc3rom {
+                    RD_PAGE_OFF[pg] = (base +% OFF_INT_CX_ROM +% 0x0300u32) as i32;
+                } else if pg >= 0xC8u16 && self.sw.intc8rom {
+                    RD_PAGE_OFF[pg] = (base +% OFF_INT_CX_ROM +% (((pg -% 0xC0u16) as u32) << 8u32)) as i32;
+                } else if pg == 0xC6u16 && self.slot6_rom_enabled {
+                    RD_PAGE_OFF[pg] = (base +% OFF_DISK2_ROM) as i32;
+                } else if pg == 0xC7u16 && self.slot7_rom_enabled {
+                    RD_PAGE_OFF[pg] = (base +% OFF_PRODOS_ROM) as i32;
+                } else {
+                    RD_PAGE_OFF[pg] = -1i32;
+                }
+            } else if pg == 0xC6u16 && self.slot6_rom_enabled {
                 RD_PAGE_OFF[pg] = (base +% OFF_DISK2_ROM) as i32;
             } else if pg == 0xC7u16 && self.slot7_rom_enabled {
                 RD_PAGE_OFF[pg] = (base +% OFF_PRODOS_ROM) as i32;
@@ -423,12 +454,86 @@ __mmu_clr_ram_lp:
         addr_of(DIRTY_TEXT_MAIN) as u32
     }
 
+    pub fn dirty_text_aux_ptr(&self) -> u32 {
+        addr_of(DIRTY_TEXT_AUX) as u32
+    }
+
+    pub fn dirty_text2_main_ptr(&self) -> u32 {
+        addr_of(DIRTY_TEXT2_MAIN) as u32
+    }
+
+    pub fn dirty_text2_aux_ptr(&self) -> u32 {
+        addr_of(DIRTY_TEXT2_AUX) as u32
+    }
+
+    pub fn flash_rows_p2_ptr(&self) -> u32 {
+        addr_of(self.flash_rows_p2) as u32
+    }
+
     pub fn dirty_hires1_main_ptr(&self) -> u32 {
         addr_of(DIRTY_HIRES1_MAIN) as u32
     }
 
     pub fn dirty_hires2_main_ptr(&self) -> u32 {
         addr_of(DIRTY_HIRES2_MAIN) as u32
+    }
+
+    pub fn dirty_hires1_aux_ptr(&self) -> u32 {
+        addr_of(DIRTY_HIRES1_AUX) as u32
+    }
+
+    pub fn dirty_hires2_aux_ptr(&self) -> u32 {
+        addr_of(DIRTY_HIRES2_AUX) as u32
+    }
+
+    pub fn set_iie_mode(&mut self, enable: bool) {
+        self.is_iie = enable;
+        PAGE_TABLES_DIRTY = true;
+    }
+
+    pub fn is_iie(&self) -> bool {
+        self.is_iie
+    }
+
+    pub fn int_cx_rom_ptr(&self) -> u32 {
+        slab_base_ptr() +% OFF_INT_CX_ROM
+    }
+
+    pub fn set_int_cx_rom_byte(&mut self, offset: u16, val: u8) {
+        if offset < 4096u16 {
+            slab_write(OFF_INT_CX_ROM +% (offset as u32), val);
+        }
+    }
+
+    pub fn is_intcxrom(&self) -> bool {
+        self.sw.intcxrom
+    }
+
+    pub fn is_slotc3rom(&self) -> bool {
+        self.sw.slotc3rom
+    }
+
+    pub fn is_intc8rom(&self) -> bool {
+        self.sw.intc8rom
+    }
+
+    pub fn latch_c3_access(&mut self) {
+        if self.is_iie && !self.sw.slotc3rom && !self.sw.intc8rom {
+            self.sw.intc8rom = true;
+            PAGE_TABLES_DIRTY = true;
+        }
+    }
+
+    pub fn is_col80(&self) -> bool {
+        self.sw.col80
+    }
+
+    pub fn is_altcharset(&self) -> bool {
+        self.sw.altcharset
+    }
+
+    pub fn is_dhires(&self) -> bool {
+        self.sw.dhires
     }
 
     pub fn flash_rows_ptr(&self) -> u32 {
@@ -735,12 +840,94 @@ __mmu_clr_ram_lp:
         DIRTY_TEXT_MAIN.mark_all();
     }
 
+    pub fn text_aux_dirty_bitmap(&self) -> u32 {
+        DIRTY_TEXT_AUX.bitmap
+    }
+
+    pub fn text_aux_min_col(&self, row: u16) -> u8 {
+        DIRTY_TEXT_AUX.min_col[row]
+    }
+
+    pub fn text_aux_max_col(&self, row: u16) -> u8 {
+        DIRTY_TEXT_AUX.max_col[row]
+    }
+
+    pub fn clear_text_aux_dirty(&mut self) {
+        DIRTY_TEXT_AUX.clear();
+    }
+
+    pub fn mark_text_aux_all(&mut self) {
+        DIRTY_TEXT_AUX.mark_all();
+    }
+
+    pub fn is_text2_main_clean(&self) -> bool {
+        DIRTY_TEXT2_MAIN.is_clean()
+    }
+
+    pub fn text2_main_dirty_bitmap(&self) -> u32 {
+        DIRTY_TEXT2_MAIN.bitmap
+    }
+
+    pub fn text2_main_min_col(&self, row: u16) -> u8 {
+        DIRTY_TEXT2_MAIN.min_col[row]
+    }
+
+    pub fn text2_main_max_col(&self, row: u16) -> u8 {
+        DIRTY_TEXT2_MAIN.max_col[row]
+    }
+
+    pub fn clear_text2_main_dirty(&mut self) {
+        DIRTY_TEXT2_MAIN.clear();
+    }
+
+    pub fn mark_text2_main_all(&mut self) {
+        DIRTY_TEXT2_MAIN.mark_all();
+    }
+
+    pub fn text2_aux_dirty_bitmap(&self) -> u32 {
+        DIRTY_TEXT2_AUX.bitmap
+    }
+
+    pub fn text2_aux_min_col(&self, row: u16) -> u8 {
+        DIRTY_TEXT2_AUX.min_col[row]
+    }
+
+    pub fn text2_aux_max_col(&self, row: u16) -> u8 {
+        DIRTY_TEXT2_AUX.max_col[row]
+    }
+
+    pub fn clear_text2_aux_dirty(&mut self) {
+        DIRTY_TEXT2_AUX.clear();
+    }
+
+    pub fn mark_text2_aux_all(&mut self) {
+        DIRTY_TEXT2_AUX.mark_all();
+    }
+
     pub fn text_flash_rows(&self) -> u32 {
         self.flash_rows
     }
 
     pub fn clear_text_flash_row(&mut self, row: u16) {
         self.flash_rows = self.flash_rows & !(1u32 << (row as u32));
+    }
+
+    pub fn text2_flash_rows(&self) -> u32 {
+        self.flash_rows_p2
+    }
+
+    pub fn clear_text2_flash_row(&mut self, row: u16) {
+        self.flash_rows_p2 = self.flash_rows_p2 & !(1u32 << (row as u32));
+    }
+
+    pub fn is_text_p2_visible(&self) -> bool {
+        self.sw.page2 && !self.sw.store80 && (self.sw.text || !self.sw.hires || self.sw.mixed)
+    }
+
+    pub fn mark_all_text2_dirty(&mut self) {
+        DIRTY_TEXT2_MAIN.mark_all();
+        DIRTY_TEXT2_AUX.mark_all();
+        self.flash_rows_p2 = 0x00FFFFFFu32;
     }
 
     pub fn is_text(&self) -> bool {
@@ -799,8 +986,68 @@ __mmu_clr_ram_lp:
         DIRTY_HIRES2_MAIN.clear();
     }
 
+    pub fn mark_hires1_main_all(&mut self) {
+        DIRTY_HIRES1_MAIN.mark_all();
+    }
+
+    pub fn mark_hires2_main_all(&mut self) {
+        DIRTY_HIRES2_MAIN.mark_all();
+    }
+
+    pub fn is_hires1_aux_clean(&self) -> bool {
+        DIRTY_HIRES1_AUX.is_clean()
+    }
+
+    pub fn hires1_aux_bitmap_word(&self, w: u16) -> u32 {
+        DIRTY_HIRES1_AUX.bitmap_word(w)
+    }
+
+    pub fn hires1_aux_min_col(&self, r: u16) -> u8 {
+        DIRTY_HIRES1_AUX.min_col_at(r)
+    }
+
+    pub fn hires1_aux_max_col(&self, r: u16) -> u8 {
+        DIRTY_HIRES1_AUX.max_col_at(r)
+    }
+
+    pub fn clear_hires1_aux_dirty(&mut self) {
+        DIRTY_HIRES1_AUX.clear();
+    }
+
+    pub fn mark_hires1_aux_all(&mut self) {
+        DIRTY_HIRES1_AUX.mark_all();
+    }
+
+    pub fn is_hires2_aux_clean(&self) -> bool {
+        DIRTY_HIRES2_AUX.is_clean()
+    }
+
+    pub fn hires2_aux_bitmap_word(&self, w: u16) -> u32 {
+        DIRTY_HIRES2_AUX.bitmap_word(w)
+    }
+
+    pub fn hires2_aux_min_col(&self, r: u16) -> u8 {
+        DIRTY_HIRES2_AUX.min_col_at(r)
+    }
+
+    pub fn hires2_aux_max_col(&self, r: u16) -> u8 {
+        DIRTY_HIRES2_AUX.max_col_at(r)
+    }
+
+    pub fn clear_hires2_aux_dirty(&mut self) {
+        DIRTY_HIRES2_AUX.clear();
+    }
+
+    pub fn mark_hires2_aux_all(&mut self) {
+        DIRTY_HIRES2_AUX.mark_all();
+    }
+
     pub fn peek_main_ram(&self, addr: u16) -> u8 {
         slab_read(OFF_MAIN_RAM +% (addr as u32))
+    }
+
+    pub fn peek_aux_ram(&self, addr: u16) -> u8 {
+        slab_read(OFF_AUX_RAM +% (addr as u32))
     }
 
     pub fn rom_ptr(&self) -> u32 {
@@ -882,8 +1129,8 @@ __mmu_clr_ram_lp:
                     return;
                 }
                 APPLE_SLAB[off] = val;
-                if addr >= 0x0400u16 && addr < 0x4000u16 {
-                    Mmu::mark_aux_video_dirty(addr);
+                if addr >= 0x0400u16 && addr < 0x6000u16 {
+                    self.mark_aux_video_dirty(addr, val);
                 }
                 return;
             }
@@ -1075,6 +1322,50 @@ __mmu_clr_ram_lp:
         }
     }
 
+    // Lazily compute cycle offset within the current 17,030-cycle Apple II NTSC frame (0..17029)
+    // without a 32-bit divide, reusing vbl_frame_base.
+    fn current_frame_cycle(&mut self) -> u16 {
+        let mut diff: u32 = self.disk_cycle -% self.vbl_frame_base;
+        while diff >= 1703000u32 {
+            self.vbl_frame_base = self.vbl_frame_base +% 1703000u32;
+            diff = diff -% 1703000u32;
+        }
+        while diff >= 17030u32 {
+            self.vbl_frame_base = self.vbl_frame_base +% 17030u32;
+            diff = diff -% 17030u32;
+        }
+        diff as u16
+    }
+
+    // Exact Apple II / IIe video scanner address for floating-bus reads (Sather Chapter 5):
+    // 262 lines x 65 cycles/line = 17,030 cycles/frame (HBL h=0..24, active h=25..64;
+    // active lines v=0..191, VBL v=192..261). Always reads Main RAM (CPU phi2 phase).
+    #[cold]
+    pub fn floating_bus_read(&mut self) -> u8 {
+        let fc: u16 = self.current_frame_cycle();
+        let v: u16 = fc / 65u16;
+        let h: u16 = fc -% (v *% 65u16);
+        let v_hw: u16 = if v < 256u16 { v } else { v -% 6u16 };
+        let h_hw: u16 = if h == 0u16 { 0u16 } else { h +% 63u16 };
+        let v_a: u16 = (v_hw >> 6u16) & 3u16;
+        let v_b: u16 = (v_hw >> 3u16) & 7u16;
+        let h_hi: u16 = (h_hw >> 3u16) & 7u16;
+        let sum4: u16 = (13u16 +% (v_a *% 5u16) +% h_hi) & 0x0Fu16;
+        let lo10: u16 = (v_b << 7u16) | (sum4 << 3u16) | (h_hw & 7u16);
+        let page2_vis: bool = self.sw.page2 && !self.sw.store80;
+        let in_hires: bool = !self.sw.text
+            && self.sw.hires
+            && !(self.sw.mixed && v >= 160u16 && v < 192u16);
+        let addr: u16 = if in_hires {
+            let base: u16 = if page2_vis { 0x4000u16 } else { 0x2000u16 };
+            base | ((v_hw & 7u16) << 10u16) | lo10
+        } else {
+            let base: u16 = if page2_vis { 0x0800u16 } else { 0x0400u16 };
+            base | lo10
+        };
+        slab_read(OFF_MAIN_RAM +% (addr as u32))
+    }
+
     pub fn read_io(&mut self, reg: u8) -> u8 {
         if reg >= 0xE0u8 && reg <= 0xEFu8 {
             return disk2::slot6_read_io(reg -% 0xE0u8, self.disk_cycle);
@@ -1111,16 +1402,7 @@ __mmu_clr_ram_lp:
                     // Apple IIe RDVBLBAR: active-low (bit 7 = 0 during VBL, 1 during active display).
                     if likely(self.vbl_mode == VBL_MODE_CYCLE) {
                         // Exact emulated Apple IIe cadence: 17,030 cyc/frame, VBL during 12,480..17,029.
-                        let mut diff: u32 = self.disk_cycle -% self.vbl_frame_base;
-                        while diff >= 1703000u32 {
-                            self.vbl_frame_base = self.vbl_frame_base +% 1703000u32;
-                            diff = diff -% 1703000u32;
-                        }
-                        while diff >= 17030u32 {
-                            self.vbl_frame_base = self.vbl_frame_base +% 17030u32;
-                            diff = diff -% 17030u32;
-                        }
-                        if diff >= 12480u32 { 0x00u8 } else { 0x80u8 }
+                        if self.current_frame_cycle() >= 12480u16 { 0x00u8 } else { 0x80u8 }
                     } else if self.vbl_mode == VBL_MODE_HOST_1 {
                         // Raw host X68000 VBLANK passthrough on every host VSYNC (~55.5 Hz).
                         if vsync_x68k::mfp_vdisp_active() { 0x80u8 } else { 0x00u8 }
@@ -1153,19 +1435,22 @@ __mmu_clr_ram_lp:
         if (reg & 0xF0u8) == 0x30u8 {
             self.sw.speaker_toggles = self.sw.speaker_toggles +% 1u32;
             audio_x68k::on_c030(self.disk_cycle);
-            return 0u8;
+            return self.floating_bus_read();
         }
         match reg {
             0x00u8 => self.sw.key_latch,
-            // Video soft switches
-            0x50u8 => { self.sw.text = false; 0u8 }
-            0x51u8 => { self.sw.text = true; 0u8 }
-            0x52u8 => { self.sw.mixed = false; 0u8 }
-            0x53u8 => { self.sw.mixed = true; 0u8 }
-            0x54u8 => { self.sw.page2 = false; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } 0u8 }
-            0x55u8 => { self.sw.page2 = true; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } 0u8 }
-            0x56u8 => { self.sw.hires = false; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } 0u8 }
-            0x57u8 => { self.sw.hires = true; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } 0u8 }
+            // Video soft switches (reads also return the Apple II floating bus!)
+            0x50u8 => { self.sw.text = false; self.floating_bus_read() }
+            0x51u8 => { self.sw.text = true; self.floating_bus_read() }
+            0x52u8 => { self.sw.mixed = false; self.floating_bus_read() }
+            0x53u8 => { self.sw.mixed = true; self.floating_bus_read() }
+            0x54u8 => { self.sw.page2 = false; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } self.floating_bus_read() }
+            0x55u8 => { self.sw.page2 = true; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } self.floating_bus_read() }
+            0x56u8 => { self.sw.hires = false; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } self.floating_bus_read() }
+            0x57u8 => { self.sw.hires = true; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } self.floating_bus_read() }
+            // Annunciator 3 / Double-Res soft switches ($C05E = DHIRES ON, $C05F = DHIRES OFF)
+            0x5Eu8 => { self.sw.dhires = true; self.floating_bus_read() }
+            0x5Fu8 => { self.sw.dhires = false; self.floating_bus_read() }
             // Apple II Game I/O: pushbuttons ($C061-$C063, mirrored at $C069-$C06B)
             0x61u8 | 0x69u8 => if (self.pb_bits & 1u8) != 0u8 { 0x80u8 } else { 0u8 },
             0x62u8 | 0x6Au8 => if (self.pb_bits & 2u8) != 0u8 { 0x80u8 } else { 0u8 },
@@ -1187,9 +1472,15 @@ __mmu_clr_ram_lp:
             0x70u8 => {
                 self.paddle_trig_cyc = self.disk_cycle;
                 self.paddle_armed = true;
-                0u8
+                self.floating_bus_read()
             }
-            _ => 0u8,
+            // RDDHIRES ($C07F): bit 7 = 1 when DHIRES ON (also triggers PTRIG on IIe)
+            0x7Fu8 => {
+                self.paddle_trig_cyc = self.disk_cycle;
+                self.paddle_armed = true;
+                if self.is_iie && self.sw.dhires { 0x80u8 } else { 0u8 }
+            }
+            _ => self.floating_bus_read(),
         }
     }
 
@@ -1224,12 +1515,12 @@ __mmu_clr_ram_lp:
                 0x03u8 => { self.sw.ramrd = true; self.update_aux_flags(); PAGE_TABLES_DIRTY = true; }
                 0x04u8 => { self.sw.ramwrt = false; self.update_aux_flags(); PAGE_TABLES_DIRTY = true; }
                 0x05u8 => { self.sw.ramwrt = true; self.update_aux_flags(); PAGE_TABLES_DIRTY = true; }
-                0x06u8 => { self.sw.intcxrom = false; }
-                0x07u8 => { self.sw.intcxrom = true; }
+                0x06u8 => { self.sw.intcxrom = false; PAGE_TABLES_DIRTY = true; }
+                0x07u8 => { self.sw.intcxrom = true; PAGE_TABLES_DIRTY = true; }
                 0x08u8 => { self.sw.altzp = false; self.update_aux_flags(); PAGE_TABLES_DIRTY = true; }
                 0x09u8 => { self.sw.altzp = true; self.update_aux_flags(); PAGE_TABLES_DIRTY = true; }
-                0x0Au8 => { self.sw.slotc3rom = false; }
-                0x0Bu8 => { self.sw.slotc3rom = true; }
+                0x0Au8 => { self.sw.slotc3rom = false; PAGE_TABLES_DIRTY = true; }
+                0x0Bu8 => { self.sw.slotc3rom = true; PAGE_TABLES_DIRTY = true; }
                 0x0Cu8 => { self.sw.col80 = false; }
                 0x0Du8 => { self.sw.col80 = true; }
                 0x0Eu8 => { self.sw.altcharset = false; }
@@ -1254,6 +1545,8 @@ __mmu_clr_ram_lp:
             0x55u8 => { self.sw.page2 = true; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } }
             0x56u8 => { self.sw.hires = false; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } }
             0x57u8 => { self.sw.hires = true; if self.sw.store80 { PAGE_TABLES_DIRTY = true; } }
+            0x5Eu8 => { self.sw.dhires = true; }
+            0x5Fu8 => { self.sw.dhires = false; }
             // PTRIG ($C070): trigger all 4 analog paddle timers
             0x70u8 => {
                 self.paddle_trig_cyc = self.disk_cycle;
@@ -1275,6 +1568,15 @@ __mmu_clr_ram_lp:
                     self.flash_rows = self.flash_rows | (1u32 << (row as u32));
                 }
             }
+        } else if addr < 0x0C00u16 {
+            let rc: u16 = decode_text_offset(addr -% 0x0800u16);
+            if rc != 0xFFFFu16 {
+                let {row: u8, col: u8} = rc;
+                DIRTY_TEXT2_MAIN.mark(row, col);
+                if unlikely((val & 0xC0u8) == 0x40u8) {
+                    self.flash_rows_p2 = self.flash_rows_p2 | (1u32 << (row as u32));
+                }
+            }
         } else if addr >= 0x2000u16 && addr < 0x4000u16 {
             let rc: u16 = decode_hires_offset(addr -% 0x2000u16);
             if rc != 0xFFFFu16 {
@@ -1291,18 +1593,36 @@ __mmu_clr_ram_lp:
     }
 
     #[inline(never)]
-    fn mark_aux_video_dirty(addr: u16) {
+    fn mark_aux_video_dirty(&mut self, addr: u16, val: u8) {
         if addr >= 0x0400u16 && addr < 0x0800u16 {
             let rc: u16 = decode_text_offset(addr -% 0x0400u16);
             if rc != 0xFFFFu16 {
                 let {row: u8, col: u8} = rc;
                 DIRTY_TEXT_AUX.mark(row, col);
+                if unlikely((val & 0xC0u8) == 0x40u8) {
+                    self.flash_rows = self.flash_rows | (1u32 << (row as u32));
+                }
+            }
+        } else if addr >= 0x0800u16 && addr < 0x0C00u16 {
+            let rc: u16 = decode_text_offset(addr -% 0x0800u16);
+            if rc != 0xFFFFu16 {
+                let {row: u8, col: u8} = rc;
+                DIRTY_TEXT2_AUX.mark(row, col);
+                if unlikely((val & 0xC0u8) == 0x40u8) {
+                    self.flash_rows_p2 = self.flash_rows_p2 | (1u32 << (row as u32));
+                }
             }
         } else if addr >= 0x2000u16 && addr < 0x4000u16 {
             let rc: u16 = decode_hires_offset(addr -% 0x2000u16);
             if rc != 0xFFFFu16 {
                 let {row: u8, col: u8} = rc;
                 DIRTY_HIRES1_AUX.mark(row, col);
+            }
+        } else if addr >= 0x4000u16 && addr < 0x6000u16 {
+            let rc: u16 = decode_hires_offset(addr -% 0x4000u16);
+            if rc != 0xFFFFu16 {
+                let {row: u8, col: u8} = rc;
+                DIRTY_HIRES2_AUX.mark(row, col);
             }
         }
     }
@@ -1382,6 +1702,33 @@ __mmu_clr_ram_lp:
         if addr < 0xC100u16 {
             return self.read_io((addr & 0x00FFu16) as u8);
         }
+        // Enhanced Apple IIe $C100-$CFFF internal ROM & slot banking
+        if self.is_iie {
+            if addr == 0xCFFFu16 {
+                let ret_int: bool = self.sw.intcxrom || self.sw.intc8rom;
+                if self.sw.intc8rom {
+                    self.sw.intc8rom = false;
+                    PAGE_TABLES_DIRTY = true;
+                }
+                if ret_int {
+                    return slab_read(OFF_INT_CX_ROM +% 0x0FFFu32);
+                }
+                return self.floating_bus_read();
+            }
+            if !self.sw.slotc3rom && addr >= 0xC300u16 && addr < 0xC400u16 {
+                if !self.sw.intc8rom {
+                    self.sw.intc8rom = true;
+                    PAGE_TABLES_DIRTY = true;
+                }
+                return slab_read(OFF_INT_CX_ROM +% ((addr -% 0xC000u16) as u32));
+            }
+            if self.sw.intcxrom {
+                return slab_read(OFF_INT_CX_ROM +% ((addr -% 0xC000u16) as u32));
+            }
+            if self.sw.intc8rom && addr >= 0xC800u16 {
+                return slab_read(OFF_INT_CX_ROM +% ((addr -% 0xC000u16) as u32));
+            }
+        }
         // Slot 6 Disk II Boot ROM ($C600-$C6FF)
         if addr >= 0xC600u16 && addr < 0xC700u16 && self.is_disk2_rom_loaded() {
             return slab_read(OFF_DISK2_ROM +% ((addr -% 0xC600u16) as u32));
@@ -1390,13 +1737,7 @@ __mmu_clr_ram_lp:
         if addr >= 0xC700u16 && addr < 0xC800u16 && self.slot7_rom_enabled {
             return slab_read(OFF_PRODOS_ROM +% ((addr -% 0xC700u16) as u32));
         }
-        // $C100-$CFFF: Slot / internal CX ROM (placeholder: 0x00 until ROMs mounted)
-        if addr == 0xCFFFu16 {
-            self.sw.intc8rom = false;
-        } else if !self.sw.slotc3rom && addr >= 0xC300u16 && addr < 0xC400u16 {
-            self.sw.intc8rom = true;
-        }
-        0u8
+        self.floating_bus_read()
     }
 
     #[hot]
@@ -1419,8 +1760,8 @@ __mmu_clr_ram_lp:
                         return;
                     }
                     APPLE_SLAB[off] = val;
-                    if unlikely(addr >= 0x0400u16 && addr < 0x4000u16) {
-                        Mmu::mark_aux_video_dirty(addr);
+                    if unlikely(addr >= 0x0400u16 && addr < 0x6000u16) {
+                        self.mark_aux_video_dirty(addr, val);
                     }
                     return;
                 }
@@ -1440,6 +1781,19 @@ __mmu_clr_ram_lp:
             return;
         }
         if addr < 0xD000u16 {
+            if self.is_iie {
+                if addr == 0xCFFFu16 {
+                    if self.sw.intc8rom {
+                        self.sw.intc8rom = false;
+                        PAGE_TABLES_DIRTY = true;
+                    }
+                } else if !self.sw.slotc3rom && addr >= 0xC300u16 && addr < 0xC400u16 {
+                    if !self.sw.intc8rom {
+                        self.sw.intc8rom = true;
+                        PAGE_TABLES_DIRTY = true;
+                    }
+                }
+            }
             return;
         }
         // $D000-$FFFF: Language Card RAM write if enabled
@@ -1527,4 +1881,155 @@ fn mmu_language_card_two_read_and_iie_80store() {
     TEST_MMU.set_host_vsync_count(42u32);
     TEST_MMU.set_vbl_mode(99u8);
     assert!(TEST_MMU.vbl_mode() == VBL_MODE_CYCLE);
+}
+
+#[test]
+fn mmu_iie_cx_rom_banking_and_dhires() {
+    TEST_MMU.reset();
+    TEST_MMU.set_iie_mode(true);
+    // Populate internal $C100-$CFFF ROM markers and Slot 6/7 markers
+    TEST_MMU.set_int_cx_rom_byte(0x0100u16, 0x11u8); // internal $C100
+    TEST_MMU.set_int_cx_rom_byte(0x0300u16, 0x33u8); // internal $C300
+    TEST_MMU.set_int_cx_rom_byte(0x0600u16, 0x66u8); // internal $C600
+    TEST_MMU.set_int_cx_rom_byte(0x0800u16, 0x88u8); // internal $C800
+    TEST_MMU.set_int_cx_rom_byte(0x0FFFu16, 0xEEu8); // internal $CFFF
+    TEST_MMU.load_disk2_rom_byte(0u16, 0xD6u8);
+    TEST_MMU.set_disk2_rom_loaded(true);
+    TEST_MMU.set_disk_inserted(0u8, true);
+
+    // Default: INTCXROM=0, SLOTC3ROM=0, INTC8ROM=0
+    assert!(TEST_MMU.read_u8(0xC015u16) == 0u8);
+    assert!(TEST_MMU.read_u8(0xC017u16) == 0u8);
+    assert!(TEST_MMU.read_u8(0xC600u16) == 0xD6u8); // Slot 6 Disk II ROM visible
+    assert!(TEST_MMU.read_u8(0xC100u16) == 0x00u8); // Slot 1 empty
+    assert!(TEST_MMU.read_u8(0xC800u16) == 0x00u8); // C800 not latched yet
+
+    // Accessing $C300 with SLOTC3ROM=0 returns internal $C300 and latches INTC8ROM=1
+    assert!(TEST_MMU.read_u8(0xC300u16) == 0x33u8);
+    assert!(TEST_MMU.is_intc8rom());
+    assert!(TEST_MMU.read_u8(0xC800u16) == 0x88u8);
+    // Slot 6 stays Slot 6 while only INTC8ROM=1
+    assert!(TEST_MMU.read_u8(0xC600u16) == 0xD6u8);
+
+    // Reading $CFFF clears INTC8ROM=0 (returning internal $CFFF from that access)
+    assert!(TEST_MMU.read_u8(0xCFFFu16) == 0xEEu8);
+    assert!(!TEST_MMU.is_intc8rom());
+    assert!(TEST_MMU.read_u8(0xC800u16) == 0x00u8);
+
+    // SLOTC3ROM=1 ($C00B): $C300 maps to empty Slot 3 and does NOT latch INTC8ROM
+    TEST_MMU.write_u8(0xC00Bu16, 0u8);
+    assert!(TEST_MMU.read_u8(0xC017u16) == 0x80u8);
+    assert!(TEST_MMU.read_u8(0xC300u16) == 0x00u8);
+    assert!(!TEST_MMU.is_intc8rom());
+
+    // INTCXROM=1 ($C007): all of $C100-$CFFF maps to internal ROM (overrides Slot 6)
+    TEST_MMU.write_u8(0xC007u16, 0u8);
+    assert!(TEST_MMU.read_u8(0xC015u16) == 0x80u8);
+    assert!(TEST_MMU.read_u8(0xC100u16) == 0x11u8);
+    assert!(TEST_MMU.read_u8(0xC300u16) == 0x33u8);
+    assert!(TEST_MMU.read_u8(0xC600u16) == 0x66u8);
+    assert!(TEST_MMU.read_u8(0xC800u16) == 0x88u8);
+
+    // INTCXROM=0 ($C006): Slot 6 returns
+    TEST_MMU.write_u8(0xC006u16, 0u8);
+    assert!(TEST_MMU.read_u8(0xC600u16) == 0xD6u8);
+
+    // DHIRES ($C05E ON, $C05F OFF, $C07F RDDHIRES)
+    assert!(!TEST_MMU.is_dhires());
+    assert!(TEST_MMU.read_u8(0xC07Fu16) == 0u8);
+    let _d1: u8 = TEST_MMU.read_u8(0xC05Eu16);
+    assert!(TEST_MMU.is_dhires());
+    assert!(TEST_MMU.read_u8(0xC07Fu16) == 0x80u8);
+    TEST_MMU.write_u8(0xC05Fu16, 0u8);
+    assert!(!TEST_MMU.is_dhires());
+    assert!(TEST_MMU.read_u8(0xC07Fu16) == 0u8);
+
+    // Aux HIRES2 dirty tracking ($4000-$5FFF via RAMWRT)
+    TEST_MMU.clear_hires2_aux_dirty();
+    assert!(TEST_MMU.is_hires2_aux_clean());
+    TEST_MMU.write_u8(0xC005u16, 0u8); // RAMWRT ON
+    TEST_MMU.write_u8(0x4000u16, 0x55u8);
+    assert!(!TEST_MMU.is_hires2_aux_clean());
+    assert!(TEST_MMU.peek_aux_ram(0x4000u16) == 0x55u8);
+}
+
+#[test]
+fn mmu_floating_bus_video_scanner() {
+    TEST_MMU.reset();
+    // TEXT Page 1 ($0400): row 0 col 0 = $A1, row 0 col 39 = $A2, row 8 col 0 ($0428) = $B1,
+    // row 16 col 5 ($0455) = $C5, screen hole ($0478) = $EE (scanned at VBL v=192, h=25)
+    TEST_MMU.write_u8(0x0400u16, 0xA1u8);
+    TEST_MMU.write_u8(0x0427u16, 0xA2u8);
+    TEST_MMU.write_u8(0x0428u16, 0xB1u8);
+    TEST_MMU.write_u8(0x0455u16, 0xC5u8);
+    TEST_MMU.write_u8(0x0478u16, 0xEEu8);
+
+    // Line 0, active col 0 (cycle 25) -> $0400
+    TEST_MMU.set_disk_cycle(25u32);
+    assert!(TEST_MMU.read_u8(0xC020u16) == 0xA1u8);
+    // Line 0, active col 39 (cycle 64) -> $0427
+    TEST_MMU.set_disk_cycle(64u32);
+    assert!(TEST_MMU.read_u8(0xC051u16) == 0xA2u8);
+    // Line 64 (row 8), col 0 (cycle 64*65 + 25 = 4185) -> $0428
+    TEST_MMU.set_disk_cycle(4185u32);
+    assert!(TEST_MMU.read_u8(0xC040u16) == 0xB1u8);
+    // Line 128 (row 16), col 5 (cycle 128*65 + 30 = 8350) -> $0455
+    TEST_MMU.set_disk_cycle(8350u32);
+    assert!(TEST_MMU.read_u8(0xC100u16) == 0xC5u8);
+    // VBL line 192, h=25 (cycle 192*65 + 25 = 12505) -> screen hole $0478
+    TEST_MMU.set_disk_cycle(12505u32);
+    assert!(TEST_MMU.read_u8(0xC020u16) == 0xEEu8);
+
+    // HIRES Page 1 ($2000): y=1 (offset $0400), col 3 -> $2403
+    TEST_MMU.write_u8(0x2403u16, 0x7Du8);
+    TEST_MMU.write_u8(0xC050u16, 0u8); // GRAPHICS
+    TEST_MMU.write_u8(0xC057u16, 0u8); // HIRES
+    TEST_MMU.set_disk_cycle(65u32 +% 28u32); // v=1, h=28 (col 3)
+    assert!(TEST_MMU.read_u8(0xC020u16) == 0x7Du8);
+
+    // HIRES + MIXED: y=160 (row 20, $0650) switches scanner back to TEXT!
+    TEST_MMU.write_u8(0x0650u16, 0xD4u8);
+    TEST_MMU.write_u8(0xC053u16, 0u8); // MIXED
+    TEST_MMU.set_disk_cycle(160u32 *% 65u32 +% 25u32);
+    assert!(TEST_MMU.read_u8(0xC020u16) == 0xD4u8);
+
+    // TEXT Page 2 ($0800): PAGE2 ON without 80STORE switches scanner to $0800!
+    TEST_MMU.write_u8(0x0800u16, 0x5Au8);
+    TEST_MMU.write_u8(0xC051u16, 0u8); // TEXT
+    TEST_MMU.write_u8(0xC055u16, 0u8); // PAGE2 ON
+    TEST_MMU.set_disk_cycle(17030u32 *% 5u32 +% 25u32); // 5 frames + v=0, col 0
+    assert!(TEST_MMU.read_u8(0xC020u16) == 0x5Au8);
+}
+
+#[test]
+fn mmu_text_page2_dirty_and_80store_override() {
+    TEST_MMU.reset();
+    assert!(TEST_MMU.is_text_main_clean());
+    assert!(TEST_MMU.is_text2_main_clean());
+
+    // Write to TEXT Page 2 row 0 col 5 ($0805) and row 20 col 3 ($0A53, flashing $60)
+    TEST_MMU.write_u8(0x0805u16, 0xC1u8);
+    TEST_MMU.write_u8(0x0A53u16, 0x60u8);
+    assert!(TEST_MMU.is_text_main_clean());
+    assert!(!TEST_MMU.is_text2_main_clean());
+    assert!((TEST_MMU.text2_main_dirty_bitmap() & 1u32) != 0u32);
+    assert!(TEST_MMU.text2_main_min_col(0u16) == 5u8 && TEST_MMU.text2_main_max_col(0u16) == 5u8);
+    assert!((TEST_MMU.text2_main_dirty_bitmap() & (1u32 << 20u32)) != 0u32);
+    assert!((TEST_MMU.text2_flash_rows() & (1u32 << 20u32)) != 0u32);
+    assert!(TEST_MMU.text_flash_rows() == 0u32);
+
+    // Aux TEXT Page 2 ($0800-$0BFF via RAMWRT ON, NOT 80STORE!)
+    TEST_MMU.write_u8(0xC005u16, 0u8); // RAMWRT ON
+    TEST_MMU.write_u8(0x0800u16, 0xC2u8);
+    assert!((TEST_MMU.text2_aux_dirty_bitmap() & 1u32) != 0u32);
+    assert!(TEST_MMU.peek_aux_ram(0x0800u16) == 0xC2u8);
+    assert!(TEST_MMU.peek_main_ram(0x0800u16) == 0x00u8);
+
+    // Verify 80STORE + PAGE2 routes $0400-$07FF to Aux while leaving $0800-$0BFF on RAMWRT (Main)
+    TEST_MMU.write_u8(0xC004u16, 0u8); // RAMWRT OFF
+    TEST_MMU.write_u8(0xC001u16, 0u8); // 80STORE ON
+    TEST_MMU.write_u8(0xC055u16, 0u8); // PAGE2 ON
+    TEST_MMU.write_u8(0x0801u16, 0xC3u8); // Must write Main $0801, NOT Aux!
+    assert!(TEST_MMU.peek_main_ram(0x0801u16) == 0xC3u8);
+    assert!(TEST_MMU.peek_aux_ram(0x0801u16) == 0x00u8);
 }
