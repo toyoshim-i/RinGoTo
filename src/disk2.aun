@@ -5,6 +5,7 @@
 
 use super::dma_io;
 use super::m68k::x68k::dos;
+use super::osd_x68k;
 
 pub const NIBBLES_PER_TRACK: u16 = 6656u16;
 pub const NUM_TRACKS: u16 = 35u16;
@@ -79,6 +80,8 @@ pub fn slot6_reset() {
         s = s +% 1u16;
     }
     CACHE_CLOCK = 1u32;
+    osd_x68k::set_drive_mounted(osd_x68k::DRIVE_D1, false);
+    osd_x68k::set_drive_mounted(osd_x68k::DRIVE_D2, false);
 }
 
 pub fn slot6_soft_reset() {
@@ -119,6 +122,14 @@ pub fn slot6_is_wp(drive: u8) -> bool {
 
 pub fn slot6_is_motor_on() -> bool {
     SLOT6_DISK2.is_motor_on()
+}
+
+// Packed Disk II motor/drive/write state for OSD (honors 1.0s spin-down timeout on idle VSYNC).
+pub fn slot6_osd_state(now_cycle: u32) -> u8 {
+    SLOT6_DISK2.check_motor_timeout(now_cycle);
+    (if SLOT6_DISK2.motor_on { 1u8 } else { 0u8 })
+        | ((SLOT6_DISK2.drive_sel & 1u8) << 1u8)
+        | (if SLOT6_DISK2.q7 { 4u8 } else { 0u8 })
 }
 
 pub fn slot6_read_io(reg: u8, now_cycle: u32) -> u8 {
@@ -595,6 +606,7 @@ impl Disk2Ctrl {
             clear_pool_cache(self.buf1);
         }
         self.has_read = false;
+        osd_x68k::set_drive_mounted(drive, handle >= 0i32);
     }
 
     pub fn set_disk_inserted(&mut self, drive: u8, inserted: bool) {
@@ -616,6 +628,7 @@ impl Disk2Ctrl {
             }
         }
         self.has_read = false;
+        osd_x68k::set_drive_mounted(drive, inserted);
     }
 
     pub fn set_write_protect(&mut self, drive: u8, wp: bool) {
@@ -636,6 +649,8 @@ impl Disk2Ctrl {
         let tc: u8 = self.cached_track0; self.cached_track0 = self.cached_track1; self.cached_track1 = tc;
         let ts: u8 = self.active_slot0; self.active_slot0 = self.active_slot1; self.active_slot1 = ts;
         self.has_read = false;
+        osd_x68k::set_drive_mounted(0u8, self.inserted0);
+        osd_x68k::set_drive_mounted(1u8, self.inserted1);
     }
 
     #[cold]
@@ -652,6 +667,7 @@ impl Disk2Ctrl {
             CACHE_DIRTY[su] = 0u8;
             return;
         }
+        osd_x68k::pulse_drive(drive, true);
         let h: u16 = handle as u16;
         let offset: i32 = ((trk as u32) << 12u32) as i32; // trk * 4096
         let buf_ptr: u32 = addr_of(TRACK_IO_BUF[0u16]) as u32;
@@ -702,6 +718,7 @@ impl Disk2Ctrl {
             clear_pool_cache(self.buf1);
         }
         self.has_read = false;
+        osd_x68k::set_drive_mounted(drive, false);
     }
 
     #[cold]
@@ -803,6 +820,7 @@ impl Disk2Ctrl {
         if CACHE_DIRTY[victim as u16] != 0u8 {
             self.flush_slot(drive, victim);
         }
+        osd_x68k::pulse_drive(drive, false);
         let h: u16 = handle as u16;
         let offset: i32 = ((track as u32) << 12u32) as i32; // track * 4096
         let buf_ptr: u32 = addr_of(TRACK_IO_BUF[0u16]) as u32;
@@ -966,6 +984,7 @@ impl Disk2Ctrl {
         let slot: u8 = if is_d0 { self.active_slot0 } else { self.active_slot1 };
         DISK_CACHE[SLOT_OFFSETS[slot as u16] +% pos] = self.latch;
         CACHE_DIRTY[slot as u16] = 1u8;
+        osd_x68k::pulse_drive(self.drive_sel, true);
     }
 
     #[hot]

@@ -1,0 +1,641 @@
+// Sharp X68000 Cynthia Hardware Sprite OSD (Disk Access Lamps & Speed Indicator).
+//
+// Renders 8 hardware 16x16 sprites in the unused bottom margin (Y = 234..249)
+// of the 384x256 display (Apple II active area is X = 52..331, Y = 32..223):
+//   Sprites 0..3 (left,  X = 52, 72, 96, 116): [D1] [D2] [H1] [H2] drive lamps
+//   Sprites 4..7 (right, X = 300, 308, 316, 324): effective speed ("100%", up to 999%)
+//
+// Runtime overhead is effectively zero:
+// - PCG patterns (15 tiles) and sprite palettes (blocks 1..6, leaving TVRAM
+//   palette block 0 untouched) are uploaded once at startup.
+// - Drive lamp transitions write a single 16-bit word to Sprite Attribute RAM
+//   ($EB0000) only when state changes (and immediately before blocking DOS I/O).
+// - Speed percentage is computed every 32 VSYNCs (~0.58s) via a single division-
+//   free multiply-shift and updates sprite attribute words only when changed.
+// - OPT.1 menu overlay sets VICON_R2 = $0020 (Text only, bit 6 SP OFF), so the
+//   OSD automatically hides while the menu is open and restores with zero redraw.
+
+// X68000 Cynthia Sprite Attribute RAM ($EB0000, 128 sprites x 4 words),
+// Control Registers ($EB0800..$EB0810), PCG RAM ($EB8000, 256 tiles x 64 words),
+// and Sprite Palette RAM ($E82200, 16 blocks x 16 words; block 0 = TVRAM).
+volatile static mut SP_ATTR: [u16; 512] @ 0x00EB0000;
+volatile static mut SP_CTRL: [u16; 9] @ 0x00EB0800;
+volatile static mut PCG_RAM: [u16; 16384] @ 0x00EB8000;
+volatile static mut SPAL: [u16; 256] @ 0x00E82200;
+
+pub const DRIVE_D1: u8 = 0u8;
+pub const DRIVE_D2: u8 = 1u8;
+pub const DRIVE_H1: u8 = 2u8;
+pub const DRIVE_H2: u8 = 3u8;
+
+pub const LAMP_HIDDEN: u8 = 0u8;
+pub const LAMP_IDLE: u8 = 1u8;
+pub const LAMP_READ: u8 = 2u8;
+pub const LAMP_WRITE: u8 = 3u8;
+
+const PAL_IDLE: u16 = 1u16;
+const PAL_READ: u16 = 2u16;
+const PAL_WRITE: u16 = 3u16;
+const PAL_SPD_NORM: u16 = 4u16;
+const PAL_SPD_LAG: u16 = 5u16;
+const PAL_SPD_TURBO: u16 = 6u16;
+
+// PCG pattern codes: 0..9 = digits, 10 = '%', 11..14 = D1/D2/H1/H2 pills
+const PCG_PCT: u16 = 10u16;
+const PCG_DRIVE_BASE: u16 = 11u16;
+
+// Screen positions (+16 hardware sprite origin offset)
+const OSD_SPR_Y: u16 = 250u16; // screen Y = 234 (centered in bottom 32px margin 224..255)
+const DRIVE_SPR_X: [u16; 4] = [68u16, 88u16, 112u16, 132u16]; // X = 52, 72, 96, 116
+const SPEED_SPR_X: [u16; 4] = [316u16, 324u16, 332u16, 340u16]; // X = 300, 308, 316, 324
+
+const HOLD_VSYNCS: u8 = 10u8;       // ~0.18s visibility hold for block I/O pulses
+const SPEED_WINDOW_VSYNCS: u8 = 32u8; // ~0.576s averaging window @ 55.537 Hz
+
+// Compact 5x7 glyphs for '0'..'9' and '%' (11 chars x 7 rows, bit 4 = leftmost).
+const DIGITS_5X7: [u8; 77] = [
+    // '0'
+    0x0Eu8, 0x11u8, 0x13u8, 0x15u8, 0x19u8, 0x11u8, 0x0Eu8,
+    // '1'
+    0x04u8, 0x0Cu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8,
+    // '2'
+    0x0Eu8, 0x11u8, 0x01u8, 0x06u8, 0x08u8, 0x10u8, 0x1Fu8,
+    // '3'
+    0x1Fu8, 0x02u8, 0x04u8, 0x02u8, 0x01u8, 0x11u8, 0x0Eu8,
+    // '4'
+    0x02u8, 0x06u8, 0x0Au8, 0x12u8, 0x1Fu8, 0x02u8, 0x02u8,
+    // '5'
+    0x1Fu8, 0x10u8, 0x1Eu8, 0x01u8, 0x01u8, 0x11u8, 0x0Eu8,
+    // '6'
+    0x06u8, 0x08u8, 0x10u8, 0x1Eu8, 0x11u8, 0x11u8, 0x0Eu8,
+    // '7'
+    0x1Fu8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x08u8, 0x08u8,
+    // '8'
+    0x0Eu8, 0x11u8, 0x11u8, 0x0Eu8, 0x11u8, 0x11u8, 0x0Eu8,
+    // '9'
+    0x0Eu8, 0x11u8, 0x11u8, 0x0Fu8, 0x01u8, 0x02u8, 0x0Cu8,
+    // '%'
+    0x19u8, 0x19u8, 0x02u8, 0x04u8, 0x08u8, 0x13u8, 0x13u8,
+];
+
+// Compact 4x5 glyphs for drive labels: 0='D', 1='H', 2='1', 3='2' (bit 3 = leftmost).
+const LABEL_4X5: [u8; 20] = [
+    // 'D'
+    0x0Eu8, 0x09u8, 0x09u8, 0x09u8, 0x0Eu8,
+    // 'H'
+    0x09u8, 0x09u8, 0x0Fu8, 0x09u8, 0x09u8,
+    // '1'
+    0x06u8, 0x02u8, 0x02u8, 0x02u8, 0x07u8,
+    // '2'
+    0x0Eu8, 0x01u8, 0x06u8, 0x08u8, 0x0Fu8,
+];
+
+static mut HW_READY: bool = false;
+static mut OSD_ENABLED: bool = true;
+static mut MOUNTED_MASK: u8 = 0u8;
+static mut ACTIVE_HOLD_MASK: u8 = 0u8;
+static mut PREV_D2_STATE: u8 = 0xFFu8;
+static mut HOLD_CNT: [u8; 4] = [0u8, 0u8, 0u8, 0u8];
+static mut HOLD_WR: [u8; 4] = [0u8, 0u8, 0u8, 0u8];
+static mut SHOWN_LAMP: [u8; 4] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8];
+
+static mut PREV_VSYNC: u32 = 0u32;
+static mut EARLY_SAMPLE_DONE: bool = false;
+static mut PREV_APPLE_CYC: u32 = 0u32;
+static mut LAST_PCT: u16 = 0xFFFFu16;
+
+pub fn is_enabled() -> bool {
+    OSD_ENABLED
+}
+
+pub fn vicon_sp_bit() -> u16 {
+    if OSD_ENABLED { 0x0040u16 } else { 0u16 }
+}
+
+pub fn set_enabled(en: bool) {
+    OSD_ENABLED = en;
+}
+
+pub fn toggle_enabled() -> bool {
+    OSD_ENABLED = !OSD_ENABLED;
+    OSD_ENABLED
+}
+
+// Write one pixel into 16x16 PCG pattern `pat` at `xy = (y << 8) | x` with 4-bit `color`.
+#[inline(never)]
+#[cold]
+fn pcg_set_px(pat: u16, xy: u16, color: u16) {
+    let x: u16 = xy & 0x000Fu16;
+    let y: u16 = (xy >> 8u16) & 0x000Fu16;
+    let woff: u16 = (pat << 6u16)
+        +% ((x >> 3u16) << 5u16)
+        +% (y << 1u16)
+        +% ((x & 7u16) >> 2u16);
+    let shift: u16 = (3u16 -% (x & 3u16)) << 2u16;
+    let mask: u16 = !(0x000Fu16 << shift);
+    let cur: u16 = PCG_RAM[woff];
+    PCG_RAM[woff] = (cur & mask) | ((color & 0x000Fu16) << shift);
+}
+
+#[cold]
+fn pcg_clear(pat: u16) {
+    let base: u16 = pat << 6u16;
+    let mut i: u16 = 0u16;
+    while i < 64u16 {
+        PCG_RAM[base +% i] = 0u16;
+        i = i +% 1u16;
+    }
+}
+
+#[cold]
+fn build_digit_pcg(code: u16) {
+    pcg_clear(code);
+    let gbase: u16 = code *% 7u16;
+    let mut r: u16 = 0u16;
+    while r < 7u16 {
+        let bits: u8 = DIGITS_5X7[gbase +% r];
+        let y: u16 = 4u16 +% r;
+        let mut c: u16 = 0u16;
+        while c < 5u16 {
+            let mask: u8 = 0x10u8 >> (c as u8);
+            if (bits & mask) != 0u8 {
+                let x: u16 = 1u16 +% c;
+                // Subtle 1px drop shadow at (x+1, y+1) in color 4, foreground in color 2
+                pcg_set_px(code, ((y +% 1u16) << 8u16) | (x +% 1u16), 4u16);
+                pcg_set_px(code, (y << 8u16) | x, 2u16);
+            }
+            c = c +% 1u16;
+        }
+        r = r +% 1u16;
+    }
+}
+
+#[cold]
+fn build_drive_pcg(drive: u8) {
+    let pat: u16 = PCG_DRIVE_BASE +% (drive as u16);
+    pcg_clear(pat);
+
+    // 16x12 rounded bezel (y = 2..13): border color 1, dark fill color 4
+    let mut x: u16 = 1u16;
+    while x < 15u16 {
+        pcg_set_px(pat, (2u16 << 8u16) | x, 1u16);
+        pcg_set_px(pat, (13u16 << 8u16) | x, 1u16);
+        x = x +% 1u16;
+    }
+    let mut y: u16 = 3u16;
+    while y <= 12u16 {
+        pcg_set_px(pat, (y << 8u16) | 0u16, 1u16);
+        pcg_set_px(pat, (y << 8u16) | 15u16, 1u16);
+        let mut fx: u16 = 1u16;
+        while fx < 15u16 {
+            pcg_set_px(pat, (y << 8u16) | fx, 4u16);
+            fx = fx +% 1u16;
+        }
+        y = y +% 1u16;
+    }
+
+    // 4x5 drive label ("D1"/"D2"/"H1"/"H2") at y = 4..8, x = 3..6 and 9..12 (color 2)
+    let l_idx: u16 = if drive < 2u8 { 0u16 } else { 5u16 }; // 'D' or 'H'
+    let d_idx: u16 = if (drive & 1u8) == 0u8 { 10u16 } else { 15u16 }; // '1' or '2'
+    let mut r: u16 = 0u16;
+    while r < 5u16 {
+        let lb: u8 = LABEL_4X5[l_idx +% r];
+        let db: u8 = LABEL_4X5[d_idx +% r];
+        let ly: u16 = (4u16 +% r) << 8u16;
+        let mut c: u16 = 0u16;
+        while c < 4u16 {
+            let m: u8 = 0x08u8 >> (c as u8);
+            if (lb & m) != 0u8 {
+                pcg_set_px(pat, ly | (3u16 +% c), 2u16);
+            }
+            if (db & m) != 0u8 {
+                pcg_set_px(pat, ly | (9u16 +% c), 2u16);
+            }
+            c = c +% 1u16;
+        }
+        r = r +% 1u16;
+    }
+
+    // 10x2 LED bar at y = 10..11, x = 3..12 (color 3)
+    let mut lx: u16 = 3u16;
+    while lx <= 12u16 {
+        pcg_set_px(pat, (10u16 << 8u16) | lx, 3u16);
+        pcg_set_px(pat, (11u16 << 8u16) | lx, 3u16);
+        lx = lx +% 1u16;
+    }
+}
+
+#[cold]
+fn load_palettes() {
+    // Sprite palette blocks 1..6 ($E82220..$E822DF). Block 0 ($E82200) is TVRAM: untouched.
+    // Block 1: Drive IDLE (muted gray)
+    let b1: u16 = PAL_IDLE << 4u16;
+    SPAL[b1 +% 0u16] = 0x0000u16;
+    SPAL[b1 +% 1u16] = 0x4A52u16; // border: dark gray
+    SPAL[b1 +% 2u16] = 0x8420u16; // label: mid gray
+    SPAL[b1 +% 3u16] = 0x294Au16; // LED off: dim charcoal
+    SPAL[b1 +% 4u16] = 0x1084u16; // fill: near-black
+
+    // Block 2: Drive READ (vivid green LED)
+    let b2: u16 = PAL_READ << 4u16;
+    SPAL[b2 +% 0u16] = 0x0000u16;
+    SPAL[b2 +% 1u16] = 0xA298u16; // border: green-gray
+    SPAL[b2 +% 2u16] = 0xFFFEu16; // label: white
+    SPAL[b2 +% 3u16] = 0xF910u16; // LED: vivid green
+    SPAL[b2 +% 4u16] = 0x2844u16; // fill: dark green
+
+    // Block 3: Drive WRITE (vivid red LED)
+    let b3: u16 = PAL_WRITE << 4u16;
+    SPAL[b3 +% 0u16] = 0x0000u16;
+    SPAL[b3 +% 1u16] = 0x5594u16; // border: red-gray
+    SPAL[b3 +% 2u16] = 0xFFFEu16; // label: white
+    SPAL[b3 +% 3u16] = 0x2FC8u16; // LED: vivid red
+    SPAL[b3 +% 4u16] = 0x0982u16; // fill: dark red
+
+    // Block 4: Speed NORMAL (~100%, soft green-white)
+    let b4: u16 = PAL_SPD_NORM << 4u16;
+    SPAL[b4 +% 0u16] = 0x0000u16;
+    SPAL[b4 +% 2u16] = 0xFF38u16;
+    SPAL[b4 +% 4u16] = 0x318Cu16;
+
+    // Block 5: Speed LAG (< 96%, warm yellow)
+    let b5: u16 = PAL_SPD_LAG << 4u16;
+    SPAL[b5 +% 0u16] = 0x0000u16;
+    SPAL[b5 +% 2u16] = 0xDFCEu16;
+    SPAL[b5 +% 4u16] = 0x3202u16;
+
+    // Block 6: Speed TURBO (> 105%, bright cyan)
+    let b6: u16 = PAL_SPD_TURBO << 4u16;
+    SPAL[b6 +% 0u16] = 0x0000u16;
+    SPAL[b6 +% 2u16] = 0xF23Eu16;
+    SPAL[b6 +% 4u16] = 0x3050u16;
+}
+
+fn apply_drive_sprite(drive: u8, lamp: u8) {
+    let du: u16 = drive as u16;
+    if SHOWN_LAMP[du] == lamp {
+        return;
+    }
+    SHOWN_LAMP[du] = lamp;
+    if !HW_READY {
+        return;
+    }
+    let base: u16 = du << 2u16;
+    if lamp == LAMP_HIDDEN {
+        SP_ATTR[base +% 3u16] = 0x0000u16;
+        return;
+    }
+    let pal: u16 = if lamp == LAMP_WRITE {
+        PAL_WRITE
+    } else if lamp == LAMP_READ {
+        PAL_READ
+    } else {
+        PAL_IDLE
+    };
+    SP_ATTR[base +% 2u16] = (pal << 8u16) | (PCG_DRIVE_BASE +% du);
+    SP_ATTR[base +% 3u16] = 0x0003u16;
+}
+
+fn apply_speed_sprites(pct: u16) {
+    if LAST_PCT == pct {
+        return;
+    }
+    LAST_PCT = pct;
+    if !HW_READY {
+        return;
+    }
+    let pal: u16 = if pct >= 106u16 {
+        PAL_SPD_TURBO
+    } else if pct >= 96u16 {
+        PAL_SPD_NORM
+    } else {
+        PAL_SPD_LAG
+    };
+    let pal_hi: u16 = pal << 8u16;
+
+    let mut rem: u16 = pct;
+    let mut d2: u16 = 0u16;
+    while rem >= 100u16 {
+        rem = rem -% 100u16;
+        d2 = d2 +% 1u16;
+    }
+    let mut d1: u16 = 0u16;
+    while rem >= 10u16 {
+        rem = rem -% 10u16;
+        d1 = d1 +% 1u16;
+    }
+    let d0: u16 = rem;
+
+    // Sprite 4: hundreds (hidden when < 100)
+    if d2 > 0u16 {
+        SP_ATTR[18u16] = pal_hi | d2;
+        SP_ATTR[19u16] = 0x0003u16;
+    } else {
+        SP_ATTR[19u16] = 0x0000u16;
+    }
+    // Sprite 5: tens (hidden when < 10)
+    if d2 > 0u16 || d1 > 0u16 {
+        SP_ATTR[22u16] = pal_hi | d1;
+        SP_ATTR[23u16] = 0x0003u16;
+    } else {
+        SP_ATTR[23u16] = 0x0000u16;
+    }
+    // Sprite 6: ones
+    SP_ATTR[26u16] = pal_hi | d0;
+    SP_ATTR[27u16] = 0x0003u16;
+    // Sprite 7: '%'
+    SP_ATTR[30u16] = pal_hi | PCG_PCT;
+    SP_ATTR[31u16] = 0x0003u16;
+}
+
+// Convert Apple II 6502 cycles elapsed over 32 host VSYNCs (55.537 Hz -> 0.57619 s;
+// 100% realtime = 587,995 cycles) to percentage 0..=999 with a single u16 mulu + shift.
+// Formula: ((delta >> 8) * 2853 + 32768) >> 16  (exact to +-0.5% across 0..999%).
+pub fn cycles_32vsync_to_pct(delta: u32) -> u16 {
+    let mut q: u32 = delta >> 8u32;
+    if q > 23000u32 {
+        return 999u16;
+    }
+    let pct: u32 = (q *% 2853u32 +% 32768u32) >> 16u32;
+    if pct > 999u32 { 999u16 } else { pct as u16 }
+}
+
+// Must be called in supervisor mode after video_x68k::init_crtc_384x256().
+#[cold]
+pub fn init_osd() {
+    // Disable Cynthia display while uploading PCG patterns (zero wait/contention on real HW)
+    SP_CTRL[4u16] = 0x0000u16;
+    SP_CTRL[0u16] = 0x0000u16;
+    SP_CTRL[1u16] = 0x0000u16;
+    SP_CTRL[2u16] = 0x0000u16;
+    SP_CTRL[3u16] = 0x0000u16;
+    // Match 384x256 31.5kHz double-scan CRTC (R00=$4C, R02=$0E, R06=$28, R20=$11):
+    // H-Total = $00FF (IPLROM 31.5kHz standard), H-Disp = R02+4 = $0012,
+    // V-Disp = R06 = $0028, RES = $0011 (LH=1 31.5kHz, VRES=0 256, HRES=1 512-dot clock).
+    SP_CTRL[5u16] = 0x00FFu16;
+    SP_CTRL[6u16] = 0x0012u16;
+    SP_CTRL[7u16] = 0x0028u16;
+    SP_CTRL[8u16] = 0x0011u16;
+
+    // Clear all 128 hardware sprites
+    let mut i: u16 = 0u16;
+    while i < 512u16 {
+        SP_ATTR[i] = 0u16;
+        i = i +% 1u16;
+    }
+
+    // Upload 11 digit/'%' PCG tiles (0..10) + 4 drive badge tiles (11..14)
+    let mut c: u16 = 0u16;
+    while c < 11u16 {
+        build_digit_pcg(c);
+        c = c +% 1u16;
+    }
+    let mut d: u8 = 0u8;
+    while d < 4u8 {
+        build_drive_pcg(d);
+        d = d +% 1u8;
+    }
+
+    load_palettes();
+
+    // Position the 4 drive lamp sprites (0..3) and 4 speed sprites (4..7)
+    let mut s: u16 = 0u16;
+    while s < 4u16 {
+        let base: u16 = s << 2u16;
+        SP_ATTR[base] = DRIVE_SPR_X[s];
+        SP_ATTR[base +% 1u16] = OSD_SPR_Y;
+        SP_ATTR[base +% 2u16] = (PAL_IDLE << 8u16) | (PCG_DRIVE_BASE +% s);
+        SP_ATTR[base +% 3u16] = 0x0000u16;
+
+        let sbase: u16 = (4u16 +% s) << 2u16;
+        SP_ATTR[sbase] = SPEED_SPR_X[s];
+        SP_ATTR[sbase +% 1u16] = OSD_SPR_Y;
+        SP_ATTR[sbase +% 2u16] = (PAL_SPD_NORM << 8u16) | PCG_PCT;
+        SP_ATTR[sbase +% 3u16] = 0x0000u16;
+        s = s +% 1u16;
+    }
+
+    // Enable Cynthia sprite output (BG0/BG1 remain OFF)
+    SP_CTRL[4u16] = 0x0200u16;
+
+    HW_READY = true;
+    OSD_ENABLED = true;
+    ACTIVE_HOLD_MASK = 0u8;
+    PREV_D2_STATE = 0xFFu8;
+    PREV_VSYNC = 0u32;
+    EARLY_SAMPLE_DONE = false;
+    PREV_APPLE_CYC = 0u32;
+    LAST_PCT = 0xFFFFu16;
+
+    // Reflect any drives already mounted from CLI before init_osd() ran
+    let mut m: u8 = 0u8;
+    while m < 4u8 {
+        SHOWN_LAMP[m as u16] = 0xFFu8;
+        HOLD_CNT[m as u16] = 0u8;
+        HOLD_WR[m as u16] = 0u8;
+        let is_m: bool = (MOUNTED_MASK & (1u8 << m)) != 0u8;
+        apply_drive_sprite(m, if is_m { LAMP_IDLE } else { LAMP_HIDDEN });
+        m = m +% 1u8;
+    }
+}
+
+#[cold]
+pub fn shutdown_osd() {
+    if HW_READY {
+        SP_CTRL[4u16] = 0x0000u16;
+        let mut i: u16 = 0u16;
+        while i < 32u16 {
+            SP_ATTR[i] = 0u16;
+            i = i +% 1u16;
+        }
+        HW_READY = false;
+    }
+}
+
+pub fn set_drive_mounted(drive: u8, mounted: bool) {
+    if drive >= 4u8 {
+        return;
+    }
+    let bit: u8 = 1u8 << drive;
+    if mounted {
+        MOUNTED_MASK = MOUNTED_MASK | bit;
+        if SHOWN_LAMP[drive as u16] == LAMP_HIDDEN || SHOWN_LAMP[drive as u16] == 0xFFu8 {
+            apply_drive_sprite(drive, LAMP_IDLE);
+        }
+    } else {
+        MOUNTED_MASK = MOUNTED_MASK & !bit;
+        ACTIVE_HOLD_MASK = ACTIVE_HOLD_MASK & !bit;
+        HOLD_CNT[drive as u16] = 0u8;
+        HOLD_WR[drive as u16] = 0u8;
+        apply_drive_sprite(drive, LAMP_HIDDEN);
+    }
+    PREV_D2_STATE = 0xFFu8;
+}
+
+// Immediately light up a drive lamp (e.g., right before a blocking DOS read/write)
+// and hold it visible for HOLD_VSYNCS frames.
+pub fn pulse_drive(drive: u8, is_write: bool) {
+    if drive >= 4u8 {
+        return;
+    }
+    let du: u16 = drive as u16;
+    let bit: u8 = 1u8 << drive;
+    if (MOUNTED_MASK & bit) == 0u8 {
+        return;
+    }
+    if is_write || HOLD_CNT[du] == 0u8 {
+        HOLD_WR[du] = if is_write { 1u8 } else { 0u8 };
+    }
+    HOLD_CNT[du] = HOLD_VSYNCS;
+    ACTIVE_HOLD_MASK = ACTIVE_HOLD_MASK | bit;
+    apply_drive_sprite(drive, if HOLD_WR[du] != 0u8 { LAMP_WRITE } else { LAMP_READ });
+}
+
+// Reset speed measurement anchor (call on startup, menu resume, and Cold Reset
+// so time spent paused inside the menu never causes a fake 0% dip).
+pub fn reset_speed_sample(cur_apple_cycles: u32, cur_host_vsync: u32) {
+    PREV_APPLE_CYC = cur_apple_cycles;
+    PREV_VSYNC = cur_host_vsync;
+    EARLY_SAMPLE_DONE = false;
+}
+
+// Per-VSYNC lightweight OSD update (3 args).
+// `cur_host_vsync`: monotonic host 55.54 Hz VSYNC counter.
+// `disk2_state`: bit 0 = motor_on, bit 1 = selected drive (0=D1, 1=D2), bit 2 = write mode (q7).
+pub fn on_vsync(cur_apple_cycles: u32, cur_host_vsync: u32, disk2_state: u8) {
+    if unlikely(ACTIVE_HOLD_MASK != 0u8 || disk2_state != PREV_D2_STATE) {
+        PREV_D2_STATE = disk2_state;
+        let motor_on: bool = (disk2_state & 1u8) != 0u8;
+        let d2_sel: u8 = (disk2_state >> 1u8) & 1u8;
+        let d2_wr: bool = (disk2_state & 4u8) != 0u8;
+
+        let mut d: u8 = 0u8;
+        while d < 4u8 {
+            let du: u16 = d as u16;
+            let bit: u8 = 1u8 << d;
+            let mounted: bool = (MOUNTED_MASK & bit) != 0u8;
+            if !mounted {
+                apply_drive_sprite(d, LAMP_HIDDEN);
+            } else {
+                let mut want: u8 = LAMP_IDLE;
+                if motor_on && d == d2_sel {
+                    want = if d2_wr { LAMP_WRITE } else { LAMP_READ };
+                }
+                if HOLD_CNT[du] > 0u8 {
+                    HOLD_CNT[du] = HOLD_CNT[du] -% 1u8;
+                    if HOLD_CNT[du] > 0u8 {
+                        if HOLD_WR[du] != 0u8 {
+                            want = LAMP_WRITE;
+                        } else if want == LAMP_IDLE {
+                            want = LAMP_READ;
+                        }
+                    } else {
+                        HOLD_WR[du] = 0u8;
+                        ACTIVE_HOLD_MASK = ACTIVE_HOLD_MASK & !bit;
+                    }
+                }
+                apply_drive_sprite(d, want);
+            }
+            d = d +% 1u8;
+        }
+    }
+
+    let elapsed_v: u32 = cur_host_vsync -% PREV_VSYNC;
+    if elapsed_v > 256u32 {
+        PREV_VSYNC = cur_host_vsync;
+        PREV_APPLE_CYC = cur_apple_cycles;
+        return;
+    }
+    if !EARLY_SAMPLE_DONE && elapsed_v >= 8u32 && elapsed_v < (SPEED_WINDOW_VSYNCS as u32) {
+        EARLY_SAMPLE_DONE = true;
+        let delta: u32 = cur_apple_cycles -% PREV_APPLE_CYC;
+        let norm: u32 = if elapsed_v == 8u32 {
+            delta << 2u32
+        } else {
+            (delta >> 5u32) *% (1024u32 / elapsed_v)
+        };
+        apply_speed_sprites(cycles_32vsync_to_pct(norm));
+    } else if elapsed_v >= (SPEED_WINDOW_VSYNCS as u32) {
+        let delta: u32 = cur_apple_cycles -% PREV_APPLE_CYC;
+        PREV_VSYNC = cur_host_vsync;
+        PREV_APPLE_CYC = cur_apple_cycles;
+        let norm: u32 = if elapsed_v == (SPEED_WINDOW_VSYNCS as u32) {
+            delta
+        } else {
+            (delta >> 5u32) *% (1024u32 / elapsed_v)
+        };
+        apply_speed_sprites(cycles_32vsync_to_pct(norm));
+    }
+}
+
+#[test]
+fn osd_speed_math_and_lamp_state_machine() {
+    // 1. Speed percentage accuracy across 0..999% (587,995 cycles / 32 VSYNCs = 100%)
+    assert!(cycles_32vsync_to_pct(0u32) == 0u16);
+    assert!(cycles_32vsync_to_pct(146_999u32) == 25u16);
+    assert!(cycles_32vsync_to_pct(241_078u32) == 41u16);
+    assert!(cycles_32vsync_to_pct(264_598u32) == 45u16);
+    assert!(cycles_32vsync_to_pct(587_995u32) == 100u16);
+    assert!(cycles_32vsync_to_pct(1_175_990u32) == 200u16);
+    assert!(cycles_32vsync_to_pct(2_939_975u32) == 500u16);
+    assert!(cycles_32vsync_to_pct(5_874_071u32) == 999u16);
+    assert!(cycles_32vsync_to_pct(99_000_000u32) == 999u16);
+
+    // 2. Drive lamp mount, pulse, write-priority, and motor-on lifecycle (HW_READY=false)
+    HW_READY = false;
+    MOUNTED_MASK = 0u8;
+    ACTIVE_HOLD_MASK = 0u8;
+    PREV_D2_STATE = 0xFFu8;
+    let mut i: u16 = 0u16;
+    while i < 4u16 {
+        SHOWN_LAMP[i] = 0xFFu8;
+        HOLD_CNT[i] = 0u8;
+        HOLD_WR[i] = 0u8;
+        i = i +% 1u16;
+    }
+
+    set_drive_mounted(DRIVE_D1, true);
+    set_drive_mounted(DRIVE_H1, true);
+    assert!(SHOWN_LAMP[0u16] == LAMP_IDLE);
+    assert!(SHOWN_LAMP[1u16] == 0xFFu8); // never mounted
+    assert!(SHOWN_LAMP[2u16] == LAMP_IDLE);
+
+    // Pulse H1 read, then write overrides read
+    pulse_drive(DRIVE_H1, false);
+    assert!(SHOWN_LAMP[2u16] == LAMP_READ);
+    pulse_drive(DRIVE_H1, true);
+    assert!(SHOWN_LAMP[2u16] == LAMP_WRITE);
+
+    // Hold lasts HOLD_VSYNCS-1 active VSYNCs and drops cleanly to IDLE on the HOLD_VSYNCS-th
+    // VSYNC even when disk2_state stays constant (0x01)!
+    reset_speed_sample(0u32, 0u32);
+    let mut f: u32 = 0u32;
+    while f < ((HOLD_VSYNCS -% 1u8) as u32) {
+        on_vsync((f +% 1u32) *% 18_375u32, f +% 1u32, 0x01u8); // D1 motor ON read
+        assert!(SHOWN_LAMP[0u16] == LAMP_READ);
+        assert!(SHOWN_LAMP[2u16] == LAMP_WRITE);
+        f = f +% 1u32;
+    }
+    // HOLD_VSYNCS-th VSYNC with disk2_state STILL 0x01: H1 MUST return to IDLE & clear ACTIVE_HOLD_MASK!
+    on_vsync(183_750u32, HOLD_VSYNCS as u32, 0x01u8);
+    assert!(SHOWN_LAMP[0u16] == LAMP_READ);
+    assert!(SHOWN_LAMP[2u16] == LAMP_IDLE);
+    assert!(ACTIVE_HOLD_MASK == 0u8);
+    // Next VSYNC: D1 motor OFF -> returns to IDLE too
+    on_vsync(250_000u32, (HOLD_VSYNCS as u32) +% 1u32, 0x00u8);
+    assert!(SHOWN_LAMP[0u16] == LAMP_IDLE);
+    assert!(SHOWN_LAMP[2u16] == LAMP_IDLE);
+    // Early speed sample fired at VSYNC 8: 8 * 18375 = 147000 -> 100%
+    assert!(LAST_PCT == 100u16);
+
+    // Unmount D1 -> hidden
+    set_drive_mounted(DRIVE_D1, false);
+    assert!(SHOWN_LAMP[0u16] == LAMP_HIDDEN);
+
+    // Toggle OSD enabled & VICON bit
+    set_enabled(true);
+    assert!(vicon_sp_bit() == 0x0040u16);
+    assert!(!toggle_enabled());
+    assert!(vicon_sp_bit() == 0u16);
+    assert!(toggle_enabled());
+}

@@ -2,6 +2,7 @@
 // and Apple II 40-column TEXT dirty-range renderer.
 
 use super::mmu::Mmu;
+use super::osd_x68k;
 
 // X68000 CRTC ($E80000..$E80028), Graphic Palette ($E82000..$E8201E),
 // VICON R2 ($E82600), System Port 4 ($E8E007, bit 1 = HRL dot-clock select),
@@ -431,8 +432,9 @@ __bhs_nr:
 pub fn show_text_page() {
     PREV_LORES_MODE = false;
     PREV_MIXED_MODE = false;
-    PREV_VICON_R2 = 0x0004u16;
-    VICON_R2 = 0x0004u16;
+    let r2: u16 = 0x0004u16 | osd_x68k::vicon_sp_bit();
+    PREV_VICON_R2 = r2;
+    VICON_R2 = r2;
 }
 
 fn draw_text_cell(row: u16, col: u16, ch: u8, flash_on: bool) {
@@ -641,13 +643,14 @@ pub fn render_video_dirty(mmu: &mut Mmu, flash_on: bool) {
     }
 
     // 3. Switch displayed GVRAM pages via VICON_R2 (zero redraw for HIRES/TEXT/PAGE2/MIXED switch)
-    let want_r2: u16 = if text_mode || !hires_mode {
+    let base_r2: u16 = if text_mode || !hires_mode {
         0x0004u16 // Page 2 (TEXT or LORES)
     } else if !page2_mode {
         if mixed_mode { 0x0009u16 } else { 0x0001u16 } // Page 0 (+ Page 3 if MIXED)
     } else {
         if mixed_mode { 0x000Au16 } else { 0x0002u16 } // Page 1 (+ Page 3 if MIXED)
     };
+    let want_r2: u16 = base_r2 | osd_x68k::vicon_sp_bit();
     if want_r2 != PREV_VICON_R2 {
         PREV_VICON_R2 = want_r2;
         VICON_R2 = want_r2;
@@ -728,7 +731,9 @@ pub fn menu_open_overlay() {
 }
 
 pub fn menu_close_overlay() {
-    VICON_R2 = PREV_VICON_R2;
+    let r2: u16 = (PREV_VICON_R2 & 0x000Fu16) | osd_x68k::vicon_sp_bit();
+    PREV_VICON_R2 = r2;
+    VICON_R2 = r2;
 }
 
 // Word-aligned scratch buffer for X68000 IOCS _FNTGET ($19, size=8):

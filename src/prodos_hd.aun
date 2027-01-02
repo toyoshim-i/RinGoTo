@@ -5,6 +5,7 @@
 
 use super::dma_io;
 use super::m68k::x68k::dos;
+use super::osd_x68k;
 
 pub const BLOCK_BYTES: u32 = 512u32;
 pub const MAX_PRODOS_BLOCKS: u32 = 65535u32;
@@ -174,6 +175,8 @@ pub fn slot7_reset() {
     SLOT7_HD.sp_ret_lo = 0u8;
     SLOT7_HD.sp_ret_hi = 0u8;
     HD_CACHE_VALID = false;
+    osd_x68k::set_drive_mounted(osd_x68k::DRIVE_H1, false);
+    osd_x68k::set_drive_mounted(osd_x68k::DRIVE_H2, false);
 }
 
 pub fn slot7_soft_reset() {
@@ -225,6 +228,7 @@ pub fn slot7_unmount(drive: u8) {
         SLOT7_HD.blocks1 = 0u32;
         SLOT7_HD.inserted1 = false;
     }
+    osd_x68k::set_drive_mounted(osd_x68k::DRIVE_H1 +% drive, false);
 }
 
 pub fn slot7_close_all() {
@@ -305,6 +309,7 @@ pub fn slot7_mount_file(drive: u8, handle: i32, force_wp: bool) -> bool {
         SLOT7_HD.inserted1 = true;
         SLOT7_HD.wp1 = wp;
     }
+    osd_x68k::set_drive_mounted(osd_x68k::DRIVE_H1 +% drive, true);
     true
 }
 
@@ -401,6 +406,7 @@ pub fn read_block_to_buf(drive: u8, block: u32) -> u8 {
     if handle < 0i32 {
         return ERR_IOERR;
     }
+    osd_x68k::pulse_drive(osd_x68k::DRIVE_H1 +% drive, false);
     if HD_CACHE_VALID && HD_CACHE_DRIVE == drive && block >= HD_CACHE_BASE {
         let rel: u32 = block -% HD_CACHE_BASE;
         if rel < HD_CACHE_COUNT {
@@ -477,6 +483,7 @@ pub fn write_block_from_buf(drive: u8, block: u32) -> u8 {
     if handle < 0i32 {
         return ERR_IOERR;
     }
+    osd_x68k::pulse_drive(osd_x68k::DRIVE_H1 +% drive, true);
     let data_off: u32 = if drive == 0u8 { SLOT7_HD.data_off0 } else { SLOT7_HD.data_off1 };
     let file_off: i32 = (data_off +% (block << 9u32)) as i32;
     let h: u16 = handle as u16;

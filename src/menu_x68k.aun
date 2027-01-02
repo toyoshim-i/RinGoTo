@@ -10,6 +10,7 @@ use super::m68k::mem;
 use super::m68k::x68k::dos;
 use super::m68k::x68k::iocs;
 use super::mmu::{Mmu, VBL_MODE_CYCLE, VBL_MODE_HOST_1, VBL_MODE_HOST_2};
+use super::osd_x68k;
 use super::video_x68k;
 
 // Return codes from run_menu()
@@ -117,6 +118,12 @@ const S_AUDIO_PFX: [u8; 18] = [
 ];
 const S_AUDIO_OPM: [u8; 9] = [b'O', b'P', b'M', b' ', b'(', b'F', b'M', b')', 0u8];
 const S_AUDIO_OFF: [u8; 9] = [b'O', b'F', b'F', b' ', b' ', b' ', b' ', b' ', 0u8];
+const S_OSD_PFX: [u8; 18] = [
+    b'[', b'O', b']', b' ', b'O', b'S', b'D', b':', b' ', b' ', b' ',
+    b' ', b' ', b' ', b' ', b' ', b' ', 0u8,
+];
+const S_OSD_ON: [u8; 4] = [b'O', b'N', b' ', 0u8];
+const S_OSD_OFF: [u8; 4] = [b'O', b'F', b'F', 0u8];
 const S_RESET: [u8; 19] = [
     b'[', b'R', b']', b' ', b'R', b'E', b'S', b'E', b'T', b' ', b'A', b'P',
     b'P', b'L', b'E', b' ', b'I', b'I', 0u8,
@@ -728,9 +735,18 @@ fn draw_main_item(mmu: &Mmu, idx: u8, flags: u8) {
         };
         video_x68k::menu_draw_str(rc(11u16, 20u16), aud_ptr, val_color);
     } else if idx == 9u8 {
+        video_x68k::menu_draw_char(rc(12u16, 1u16), cursor_ch, color);
+        video_x68k::menu_draw_str(rc(12u16, 3u16), addr_of(S_OSD_PFX[0u16]) as u32, color);
+        let osd_ptr: u32 = if osd_x68k::is_enabled() {
+            addr_of(S_OSD_ON[0u16]) as u32
+        } else {
+            addr_of(S_OSD_OFF[0u16]) as u32
+        };
+        video_x68k::menu_draw_str(rc(12u16, 20u16), osd_ptr, val_color);
+    } else if idx == 10u8 {
         video_x68k::menu_draw_char(rc(13u16, 1u16), cursor_ch, color);
         video_x68k::menu_draw_str(rc(13u16, 3u16), addr_of(S_RESET[0u16]) as u32, color);
-    } else if idx == 10u8 {
+    } else if idx == 11u8 {
         video_x68k::menu_draw_char(rc(14u16, 1u16), cursor_ch, color);
         video_x68k::menu_draw_str(rc(14u16, 3u16), addr_of(S_QUIT[0u16]) as u32, color);
     }
@@ -742,7 +758,7 @@ fn draw_main_menu(mmu: &Mmu, sel: u8) {
     draw_curdir_line(1u16);
 
     let mut i: u8 = 0u8;
-    while i < 11u8 {
+    while i < 12u8 {
         draw_main_item(mmu, i, if sel == i { 1u8 } else { 0u8 });
         i = i +% 1u8;
     }
@@ -782,14 +798,14 @@ pub fn run_menu(mmu: &mut Mmu, is_turbo: bool, render_div: u8) -> u8 {
         }
         if scan == 0x3Cu8 || ch == b'K' {
             let old_sel: u8 = sel;
-            if sel > 0u8 { sel = sel -% 1u8; } else { sel = 10u8; }
+            if sel > 0u8 { sel = sel -% 1u8; } else { sel = 11u8; }
             draw_main_item(mmu, old_sel, 0u8);
             draw_main_item(mmu, sel, 1u8);
             continue;
         }
         if scan == 0x3Eu8 || ch == b'J' {
             let old_sel: u8 = sel;
-            if sel < 10u8 { sel = sel +% 1u8; } else { sel = 0u8; }
+            if sel < 11u8 { sel = sel +% 1u8; } else { sel = 0u8; }
             draw_main_item(mmu, old_sel, 0u8);
             draw_main_item(mmu, sel, 1u8);
             continue;
@@ -799,7 +815,7 @@ pub fn run_menu(mmu: &mut Mmu, is_turbo: bool, render_div: u8) -> u8 {
             if sel <= 3u8 {
                 toggle_drive_wp(mmu, sel);
                 continue;
-            } else if sel >= 4u8 && sel <= 8u8 {
+            } else if sel >= 4u8 && sel <= 9u8 {
                 // Fall through to act = sel below
             } else {
                 continue;
@@ -842,10 +858,12 @@ pub fn run_menu(mmu: &mut Mmu, is_turbo: bool, render_div: u8) -> u8 {
             act = 7u8;
         } else if ch == b'A' {
             act = 8u8;
-        } else if ch == b'R' {
+        } else if ch == b'O' {
             act = 9u8;
-        } else if ch == b'Q' {
+        } else if ch == b'R' {
             act = 10u8;
+        } else if ch == b'Q' {
+            act = 11u8;
         }
 
         if act <= 3u8 {
@@ -882,9 +900,12 @@ pub fn run_menu(mmu: &mut Mmu, is_turbo: bool, render_div: u8) -> u8 {
             let _am: u8 = audio_x68k::toggle_audio_mode();
             draw_main_item(mmu, 8u8, if sel == 8u8 { 1u8 } else { 0u8 });
         } else if act == 9u8 {
+            let _oe: bool = osd_x68k::toggle_enabled();
+            draw_main_item(mmu, 9u8, if sel == 9u8 { 1u8 } else { 0u8 });
+        } else if act == 10u8 {
             result = MENU_RESET;
             break;
-        } else if act == 10u8 {
+        } else if act == 11u8 {
             result = MENU_QUIT;
             break;
         }
