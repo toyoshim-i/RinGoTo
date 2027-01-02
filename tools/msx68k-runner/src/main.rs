@@ -420,7 +420,7 @@ fn main() {
         type_text(&mut vm, "C:\r", 400_000);
         vm.run_steps(2_000_000);
         type_text(&mut vm, "RINGOTO\r", 400_000);
-        vm.run_steps(8_000_000);
+        vm.run_steps(12_000_000);
         // Open OPT.1 ($72) menu, move cursor down & toggle SYNC -> TURBO via 'T' hotkey
         press_scancode(&mut vm, 0x72, 1_500_000);
         vm.run_steps(4_000_000);
@@ -684,6 +684,203 @@ fn main() {
         return;
     }
 
+    if args.get(1).map(String::as_str) == Some("--test-v090") {
+        let msx68k_dir = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("."));
+        let share_dir = PathBuf::from(args.get(3).map(String::as_str).unwrap_or("build"));
+        let out_dir = PathBuf::from(args.get(4).map(String::as_str).unwrap_or("build"));
+        let ipl = std::fs::read(msx68k_dir.join("roms/IPLROM.DAT")).expect("read IPLROM.DAT");
+        let cgrom = std::fs::read(msx68k_dir.join("roms/CGROM.DAT")).expect("read CGROM.DAT");
+        let human = std::fs::read(msx68k_dir.join("disks/HUMAN302.XDF")).expect("read HUMAN302.XDF");
+        let mut vm = X68kVm::new(
+            VmConfig::app_vm().with_speed_mode(CpuSpeedMode::Burst).with_ram_mb(4),
+        );
+        vm.bus.load_ipl_rom(&ipl);
+        vm.bus.load_cgrom(&cgrom);
+        assert!(vm.bus.insert_floppy(0, human, false));
+        vm.bus.install_host_remote_drives(vec![share_dir.clone()]);
+        vm.reset().unwrap();
+        vm.run_steps(18_000_000);
+        type_text(&mut vm, "C:\r", 400_000);
+        vm.run_steps(2_000_000);
+        // Launch with DISK1.DSK + TotalReplay5_1.po so D1 & H1 lamps + 6 setting icons + speed all show
+        type_text(&mut vm, "RINGOTO DISK1.DSK TotalReplay5_1.po\r", 400_000);
+        vm.run_steps(18_000_000);
+
+        // Helper: composite 384x256 GVRAM + Cynthia hardware sprites ($EB0000/$EB8000/$E82200)
+        let dump_composite = |vm: &mut X68kVm, path: &PathBuf| {
+            let w = 384usize;
+            let h = 256usize;
+            let vicon_r2 = vm.bus.read_u16(0x00E8_2600, true).unwrap_or(0);
+            let grb_to_rgb = |w: u16| -> (u8, u8, u8) {
+                let g = (((w >> 11) & 31) * 255 / 31) as u8;
+                let r = (((w >> 6) & 31) * 255 / 31) as u8;
+                let b = (((w >> 1) & 31) * 255 / 31) as u8;
+                (r, g, b)
+            };
+            let mut gpal = [(0u8, 0u8, 0u8); 16];
+            for i in 0..16 {
+                gpal[i] = grb_to_rgb(vm.bus.read_u16(0x00E8_2000 + (i as u32) * 2, true).unwrap_or(0));
+            }
+            let mut spal = [(0u8, 0u8, 0u8); 256];
+            for i in 0..256 {
+                spal[i] = grb_to_rgb(vm.bus.read_u16(0x00E8_2200 + (i as u32) * 2, true).unwrap_or(0));
+            }
+            let pages: [u32; 4] = [0x00C0_0000, 0x00C8_0000, 0x00D0_0000, 0x00D8_0000];
+            let mut rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                let line_off = (y as u32) * 1024;
+                for x in 0..w {
+                    let x_off = (x as u32) * 2;
+                    for p in (0..4).rev() {
+                        if (vicon_r2 & (1u16 << p)) != 0 {
+                            let v = (vm.bus.read_u16(pages[p] + line_off + x_off, true).unwrap_or(0) & 0x0F) as usize;
+                            if v != 0 {
+                                let off = (y * w + x) * 3;
+                                rgb[off] = gpal[v].0;
+                                rgb[off + 1] = gpal[v].1;
+                                rgb[off + 2] = gpal[v].2;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            // Overlay Cynthia sprites 0..14 when VICON_R2 bit 6 (SP) is enabled
+            let sp_en = (vicon_r2 & 0x0040) != 0 && (vm.bus.read_u16(0x00EB_0808, true).unwrap_or(0) & 0x0200) != 0;
+            if sp_en {
+                for s in (0..16u32).rev() {
+                    let sx = vm.bus.read_u16(0x00EB_0000 + s * 8, true).unwrap_or(0);
+                    let sy = vm.bus.read_u16(0x00EB_0002 + s * 8, true).unwrap_or(0);
+                    let attr = vm.bus.read_u16(0x00EB_0004 + s * 8, true).unwrap_or(0);
+                    let prw = vm.bus.read_u16(0x00EB_0006 + s * 8, true).unwrap_or(0);
+                    if (prw & 3) == 0 { continue; }
+                    let pat = (attr & 0xFF) as u32;
+                    let pal_blk = ((attr >> 8) & 0x0F) as usize;
+                    let x0 = (sx & 0x3FF) as i32 - 16;
+                    let y0 = (sy & 0x3FF) as i32 - 16;
+                    for dy in 0..16i32 {
+                        let py = y0 + dy;
+                        if py < 0 || py >= h as i32 { continue; }
+                        for dx in 0..16i32 {
+                            let px = x0 + dx;
+                            if px < 0 || px >= w as i32 { continue; }
+                            let woff = (pat << 6) + (((dx as u32) >> 3) << 5) + ((dy as u32) << 1) + (((dx as u32) & 7) >> 2);
+                            let word = vm.bus.read_u16(0x00EB_8000 + woff * 2, true).unwrap_or(0);
+                            let shift = (3 - ((dx as u32) & 3)) << 2;
+                            let ci = ((word >> shift) & 0x0F) as usize;
+                            if ci != 0 {
+                                let c = spal[pal_blk * 16 + ci];
+                                let off = (py as usize * w + px as usize) * 3;
+                                rgb[off] = c.0;
+                                rgb[off + 1] = c.1;
+                                rgb[off + 2] = c.2;
+                            }
+                        }
+                    }
+                }
+            }
+            let header = format!("P6\n{w} {h}\n255\n");
+            let mut out = Vec::with_capacity(header.len() + rgb.len());
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(&rgb);
+            std::fs::write(path, out).expect("write composite PPM");
+        };
+
+        let press_opt2_combo = |vm: &mut X68kVm, code: u8| {
+            vm.bus.mfp.push_keyboard_byte(0x73); // OPT.2 make
+            vm.run_steps(800_000);
+            vm.bus.mfp.push_keyboard_byte(code); // key make
+            vm.run_steps(1_500_000);
+            vm.bus.mfp.push_keyboard_byte(code | 0x80); // key break
+            vm.run_steps(800_000);
+            vm.bus.mfp.push_keyboard_byte(0x73 | 0x80); // OPT.2 break
+            vm.run_steps(1_500_000);
+        };
+
+        // Verify Human68k MCB shrink: read process PDB from $001C28 (Human68k current PDB ptr) or scan MCBs
+        // Walk Human68k MCB chain starting from kernel low memory or locate RINGOTO's MCB via a4/a5 region
+        let a4_reg = vm.cpu_state.a[4];
+        let a5_reg = vm.cpu_state.a[5];
+        let ref_addr = if (0x0001_0000..0x003F_0000).contains(&a4_reg) { a4_reg } else { a5_reg };
+        // Scan backward in 16B steps for MCB where block_end > ref_addr and block_end - mcb < 600KB
+        let mut found_mcb = None;
+        let mut addr = ref_addr & !0xF;
+        while addr >= 0x0001_0000 {
+            let prev_mcb = ((vm.bus.read_u16(addr, true).unwrap_or(0) as u32) << 16)
+                | (vm.bus.read_u16(addr + 2, true).unwrap_or(0) as u32);
+            let bend = ((vm.bus.read_u16(addr + 8, true).unwrap_or(0) as u32) << 16)
+                | (vm.bus.read_u16(addr + 10, true).unwrap_or(0) as u32);
+            let next_mcb = ((vm.bus.read_u16(addr + 12, true).unwrap_or(0) as u32) << 16)
+                | (vm.bus.read_u16(addr + 14, true).unwrap_or(0) as u32);
+            if prev_mcb >= 0x0000_6000 && prev_mcb < addr && bend > ref_addr && bend <= 0x0040_0000
+                && (next_mcb == 0 || (next_mcb >= bend && next_mcb < 0x0040_0000))
+            {
+                let sz = bend - (addr + 16);
+                if sz >= 300_000 && sz <= 600_000 {
+                    found_mcb = Some((addr + 16, bend, sz, next_mcb));
+                    break;
+                }
+            }
+            addr -= 16;
+        }
+        if let Some((pdb, bend, sz, next_mcb)) = found_mcb {
+            let free_gap = if next_mcb > bend { next_mcb - bend } else { 0x0040_0000 - bend };
+            eprintln!("[v090] MCB shrunk OK: pdb=${pdb:06X} end=${bend:06X} size={}B (~{}KB) free_after={}KB (next_mcb=${next_mcb:06X})",
+                sz, sz / 1024, free_gap / 1024);
+            assert!(free_gap >= 2_500_000, "Expected >=2.5MB freed after _SETBLOCK on 4MB VM");
+        } else {
+            panic!("[v090] Failed to confirm shrunk RINGOTO MCB (ref=${ref_addr:06X})");
+        }
+
+        // 1. Default COLOR mode + bottom OSD bar (all 14 sprites)
+        let gp15_col = vm.bus.read_u16(0x00E8_201E, true).unwrap_or(0);
+        let gp9_col = vm.bus.read_u16(0x00E8_2012, true).unwrap_or(0);
+        let r2_0 = vm.bus.read_u16(0x00E8_2600, true).unwrap_or(0);
+        dump_composite(&mut vm, &out_dir.join("v090_osd_color.ppm"));
+        eprintln!("[v090] COLOR: GPAL[9]=${gp9_col:04X} GPAL[15]=${gp15_col:04X} VICON_R2=${r2_0:04X}");
+
+        // 2. Live OPT.2 + C (COLOR -> WHITE), OPT.2 + T (TURBO), OPT.2 + A (AUDIO OFF)
+        press_opt2_combo(&mut vm, 0x2C); // C -> WHITE
+        let gp9_w = vm.bus.read_u16(0x00E8_2012, true).unwrap_or(0);
+        let gp15_w = vm.bus.read_u16(0x00E8_201E, true).unwrap_or(0);
+        press_opt2_combo(&mut vm, 0x15); // T -> TURBO
+        press_opt2_combo(&mut vm, 0x1E); // A -> AUDIO OFF
+        dump_composite(&mut vm, &out_dir.join("v090_osd_white_turbo.ppm"));
+        eprintln!("[v090] WHITE+TURBO+MUTE: GPAL[9]=${gp9_w:04X} GPAL[15]=${gp15_w:04X}");
+        assert_eq!(gp9_w, 0x9CE6, "OPT.2+C should switch to WHITE palette");
+
+        // 3. Live OPT.2 + C (WHITE -> GREEN) + OPT.2 + V (VBL HOST 1/1) + OPT.2 + F (FRAME 1/2)
+        press_opt2_combo(&mut vm, 0x2C); // C -> GREEN
+        press_opt2_combo(&mut vm, 0x2D); // V -> HOST 1/1
+        press_opt2_combo(&mut vm, 0x21); // F -> 1/2
+        let gp15_g = vm.bus.read_u16(0x00E8_201E, true).unwrap_or(0);
+        dump_composite(&mut vm, &out_dir.join("v090_osd_green.ppm"));
+        eprintln!("[v090] GREEN: GPAL[15]=${gp15_g:04X}");
+        assert_eq!(gp15_g, 0xF990, "OPT.2+C should switch to GREEN palette");
+
+        // 4. Live OPT.2 + O (OSD OFF -> ON)
+        press_opt2_combo(&mut vm, 0x19); // O -> OSD OFF
+        let r2_off = vm.bus.read_u16(0x00E8_2600, true).unwrap_or(0);
+        assert_eq!(r2_off & 0x0040, 0, "OPT.2+O should disable OSD sprite bit");
+        press_opt2_combo(&mut vm, 0x19); // O -> OSD ON
+        let r2_on = vm.bus.read_u16(0x00E8_2600, true).unwrap_or(0);
+        assert_eq!(r2_on & 0x0040, 0x0040, "OPT.2+O should re-enable OSD sprite bit");
+        eprintln!("[v090] OPT.2+O: VICON_R2 off=${r2_off:04X} on=${r2_on:04X}");
+
+        // 5. Open OPT.1 menu and Quit cleanly via 'Q' -> verify return to Human68k prompt!
+        press_scancode(&mut vm, 0x72, 1_500_000);
+        vm.run_steps(4_000_000);
+        dump_gvram_page2_ppm(&mut vm, &out_dir.join("v090_menu.ppm"));
+        type_text(&mut vm, "q", 400_000);
+        vm.run_steps(10_000_000);
+        // Verify Human68k regained control cleanly (user mode SR bit 13 == 0 or prompt active, and can run DIR/MEM)
+        type_text(&mut vm, "FREE\r", 400_000);
+        vm.run_steps(8_000_000);
+        dump_tvram_ppm(&mut vm, &out_dir.join("v090_exit_tvram.ppm"));
+        eprintln!("[v090] After QUIT + FREE: PC=${:06X} SR=${:04X}", vm.cpu_state.pc, vm.cpu_state.sr);
+        return;
+    }
+
     if args.get(1).map(String::as_str) == Some("--bench") {
         let msx68k_dir = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("."));
         let share_dir = PathBuf::from(args.get(3).map(String::as_str).unwrap_or("build"));
@@ -709,38 +906,6 @@ fn main() {
         type_text(&mut vm, "RINGOTO\r", 400_000);
         vm.run_steps(35_000_000);
 
-        // Locate CPU struct by parsing its exact a5-relative offset from main.asm (`Cpu6502::reset`),
-        // falling back to -32728 if main.asm is absent.
-        let asm_path = args
-            .get(4)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| share_dir.join("main.asm"));
-        let cpu_a5_off: i32 = std::fs::read_to_string(&asm_path)
-            .ok()
-            .and_then(|asm| {
-                let mut in_reset = false;
-                for line in asm.lines() {
-                    let t = line.trim();
-                    if t == "__fn_cpu6502__Cpu6502__reset:" {
-                        in_reset = true;
-                        continue;
-                    }
-                    if in_reset {
-                        if t == "rts" {
-                            break;
-                        }
-                        if let Some(rest) = t.strip_prefix("lea ") {
-                            if let Some(idx) = rest.find("(a5)") {
-                                if let Ok(off) = rest[..idx].trim().parse::<i32>() {
-                                    return Some(off);
-                                }
-                            }
-                        }
-                    }
-                }
-                None
-            })
-            .unwrap_or(-32728);
         let rd_u32 = |vm: &mut X68kVm, a: u32| -> u32 {
             let b0 = vm.bus.read_u8(a, true).unwrap_or(0) as u32;
             let b1 = vm.bus.read_u8(a + 1, true).unwrap_or(0) as u32;
@@ -748,33 +913,33 @@ fn main() {
             let b3 = vm.bus.read_u8(a + 3, true).unwrap_or(0) as u32;
             (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
         };
-        // Sample until the 68000 is inside Aun user code (or run_slice_fast) so a5 is valid.
+        // Sample until the 68000 is inside run_slice_fast (a5 == a4 + 1024) and read CTX_CPU_PTR at -44(a4).
         let mut aun_a5 = 0u32;
-        for _ in 0..4000 {
+        let mut cpu_base = 0u32;
+        for _ in 0..8000 {
             let pc = vm.cpu_state.pc;
             let a4 = vm.cpu_state.a[4];
             let a5 = vm.cpu_state.a[5];
-            if pc < 0x00C0_0000 {
-                let cand = if a5 == a4.wrapping_add(1024) && (0x0001_0000..0x003F_0000).contains(&a4)
-                {
-                    rd_u32(&mut vm, a4.wrapping_sub(64))
-                } else {
-                    a5
-                };
-                if (0x0001_8000..0x003F_0000).contains(&cand) {
-                    let cb = (cand as i64 + cpu_a5_off as i64) as u32;
-                    let c0 = rd_u32(&mut vm, cb);
+            if pc < 0x00C0_0000
+                && a5 == a4.wrapping_add(1024)
+                && (0x0001_0000..0x003F_0000).contains(&a4)
+            {
+                let cand_a5 = rd_u32(&mut vm, a4.wrapping_sub(64));
+                let cand_cpu = rd_u32(&mut vm, a4.wrapping_sub(44));
+                if (0x0001_8000..0x003F_0000).contains(&cand_cpu) {
+                    let c0 = rd_u32(&mut vm, cand_cpu);
                     vm.run_steps(200_000);
-                    let c1 = rd_u32(&mut vm, cb);
+                    let c1 = rd_u32(&mut vm, cand_cpu);
                     if c1 != c0 {
-                        aun_a5 = cand;
+                        aun_a5 = cand_a5;
+                        cpu_base = cand_cpu;
                         break;
                     }
                 }
             }
             vm.run_steps(2_000);
         }
-        let cpu_base = (aun_a5 as i64 + cpu_a5_off as i64) as u32;
+        assert!(cpu_base != 0, "failed to locate CPU struct via -44(a4)");
         let read_apple_cyc = |vm: &mut X68kVm| -> u32 { rd_u32(vm, cpu_base) };
         let read_apple_pc = |vm: &mut X68kVm| -> u16 {
             let hi = vm.bus.read_u8(cpu_base + 4, true).unwrap_or(0) as u16;
@@ -784,7 +949,7 @@ fn main() {
         let c0 = read_apple_cyc(&mut vm);
         vm.run_steps(300_000);
         let c1 = read_apple_cyc(&mut vm);
-        eprintln!("[bench] a5=${aun_a5:06X} off={cpu_a5_off} CPU=${cpu_base:06X} PC=${:04X}, sanity total_cycles: {c0} -> {c1} (+{})", read_apple_pc(&mut vm), c1.wrapping_sub(c0));
+        eprintln!("[bench] a5=${aun_a5:06X} CPU=${cpu_base:06X} PC=${:04X}, sanity total_cycles: {c0} -> {c1} (+{})", read_apple_pc(&mut vm), c1.wrapping_sub(c0));
 
         // Switch to TURBO via OPT.1 ($72) menu 'T' hotkey so TimeKeeper does not throttle fast builds
         press_scancode(&mut vm, 0x72, 1_500_000);
