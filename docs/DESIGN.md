@@ -1,62 +1,62 @@
-# RinGoTo — X68000用 Apple II / IIe エミュレータ 設計計画書
+# RinGoTo — Design Specification for an Apple II / IIe Emulator on X68000
 
-2026年12月28日 · @toyoshim
+December 28, 2026 · @toyoshim
 
-## 目的と前提
+## Purpose and Assumptions
 
-X68000 実機上で Apple II シリーズをサイクル精度で再現し、ホストの速度が足りる機種では実時間同期まで到達するエミュレータを **Aun (`toyoshim-i/aun`, `m68k` バックエンド)** で構築する。速度が足りない機種でも、遅いだけで動作は正しいことを保証する。
+Build a cycle-accurate Apple II series emulator on real Sharp X68000 hardware using **Aun (`toyoshim-i/aun`, `m68k` backend)** that achieves full real-time synchronization on hosts with sufficient speed. On slower hosts, execution must still remain completely accurate, simply running slower than real time.
 
-**ゲスト**: 第一マイルストーンは Apple II Plus 相当（6502、RAM 48K + ランゲージカード 16K、Disk II ×2、スピーカ、パドル）。さらに **Apple IIe（Enhanced IIe: 65C02、128KB Main/Aux、80桁テキスト、DHGR/DLGR、MouseText、内蔵/スロット ROM 切替）までを視野に入れ**、最初から作り直しにならない器（物理 128KB 配置、MMU ページ表切替、物理基準ダーティ管理、6502/65C02 差し替え可能ディスパッチ表、2 レンダラ分離）で設計する。
+**Guest**: The first milestone targets an Apple II Plus equivalent (6502, 48 KB RAM + 16 KB Language Card, 2× Disk II drives, speaker, paddles). With **Apple IIe (Enhanced IIe: 65C02, 128 KB Main/Aux RAM, 80-column text, DHGR/DLGR, MouseText, internal/slot ROM switching) planned from the outset**, the foundational architecture is designed so it will not need a rewrite (128 KB physical memory layout, MMU page-table switching, physical-address dirty tracking, swappable 6502/65C02 dispatch tables, and two decoupled video renderers).
 
-**ホスト**: Human68k 上の `.X` 実行ファイルとして起動し、スーパーバイザモードでハードウェアを直接操作する。割り込みベクタと CRTC 設定は終了時に復元する。メモリは 2MB 以上を推奨（128KB RAM + ニブル化ディスク 2 枚約 470KB + LUT 群で約 1MB 未満に収まる）。Apple II / IIe の ROM イメージは利用者が用意する。
+**Host**: Runs as a `.X` executable on Human68k and operates the hardware directly in supervisor mode. Interrupt vectors and CRTC settings are cleanly restored upon exit. At least 2 MB of RAM is recommended (128 KB guest RAM + ~470 KB for two nibblized disks + LUTs fit under ~1 MB). Users supply their own Apple II / IIe ROM images.
 
-**実装言語と最適化方針**:
-- 原則として **フル Aun** で記述する（Aun の WPO・静的 RAM 配置・第一級状態機械を最大限に活用）。
-- フェーズ 0〜1 の実測において、6502 コアの固定レジスタ割り付けやインデックスアドレッシング、VRAM 転送ループ等で生成コードが目標性能に届かない箇所が確認された場合のみ、アセンブリによる局所最適化を検討する。
-- Aun コンパイラは `third_party/aun` にチェックアウトし、実際の機能・文法・生成コードを確認しながら開発を進め、不足機能や改善要望は実測・検証に基づいて起票する。
+**Implementation Language and Optimization Policy**:
+- Write in **pure Aun** by default (making full use of Aun's whole-program optimization, static RAM placement, and first-class state machines).
+- Only consider localized inline assembly optimization if Phase 0–1 measurements show that generated code falls short of performance targets in areas such as 6502 fixed register allocation, indexed addressing, or VRAM transfer loops.
+- Keep the Aun compiler checked out in `third_party/aun`, developing while inspecting actual compiler capabilities, syntax, and generated code, and filing issues for missing features or improvements backed by concrete measurements.
 
-**成功基準**:
-- DOS 3.3 と ProDOS のディスクが、10MHz 機を含む全対象機で正しく起動する（速度は問わない）。
-- X68030 クラス以上で実時間 100% を維持し、スピーカ音が破綻しない。
-- 画面が静止しているフレームの VRAM 書き込みは 0 語。
-- 後続フェーズで Enhanced IIe（65C02 / 128KB / 80 桁 / DHGR）へ自然に拡張できる。
-
----
-
-## 設計原則
-
-遅い機種で足りないのは一貫して 6502 コアの速度で、画面のバス転送ではない。最適化の工数は CPU コアに集中させ、映像と I/O は単純な構成にとどめる。
-
-1. **正しさはエミュレーション時間だけで決める。** ディスク、スピーカ、パドル、VBL/フローティングバスなど結果に影響する要素は、すべて 6502/65C02 のサイクルカウンタを基準に動く。実時間は見ない。
-2. **表示と入出力は実時間で動かす。** 画面確定、キー走査、音声出力はホストの VSYNC に従う。エミュ時間が遅れても、この側は止めない。
-3. **画面は変更のあった範囲だけ描く。** Apple 側メモリへの書き込みは物理メモリ基準で行ごとの変更範囲を記録するだけにし、VSYNC 時にグラフィック面へ素直に描く。書き込み元が 1MHz の 6502 なので、1 フレームの変更量には自然な上限がある。シャドウ比較や描画予算のような削減策は持たない。
-4. **切替はレジスタで済ませる（標準経路）。** 40 桁 / LORES / HIRES の表示モード切替とページフリップは、16 色 4 ページの表示 ON/OFF で行う。再描画を伴わない。
-5. **I/O は遅延評価する。** デバイスの状態は、アクセスされた瞬間にサイクルカウンタから計算する。定期イベントは最小限にする。
-6. **アクセラレータ共通の作法を守る。** 自己書き換えコードは使わない。68060 で未実装の命令（`MOVEP` など）は使わない。コアと表はキャッシュに収まる大きさにする。作業領域はハイメモリがあればそこに置く。
-7. **DMA は原則使わない。** DMA 転送の対象になった領域は、アクセラレータのキャッシュ制御でキャッシュ不可にされる。速度も CPU 転送と大差なく、ハイメモリは DMAC から見えない。使うのは ADPCM 出力だけとし、そのバッファはコアや表から離したメインメモリ上の専用領域に置く。
+**Success Criteria**:
+- DOS 3.3 and ProDOS disk images boot cleanly on all target machines, including 10 MHz models (regardless of speed).
+- X68030-class machines and above sustain 100% real-time speed without breaking speaker audio.
+- Static frames perform **0 words** of VRAM writes.
+- Subsequent phases naturally extend to Enhanced IIe (65C02 / 128 KB / 80-column / DHGR).
 
 ---
 
-## 全体アーキテクチャ
+## Design Principles
 
-システムを「エミュレーション時間ドメイン」と「実時間ドメイン」に分け、両者の接点を Apple 側物理メモリとダーティ範囲、ソフトスイッチ状態、タイムスタンプ付きイベント列の 3 つに限定する。
+On slower machines, the bottleneck is consistently 6502 core throughput rather than display bus bandwidth. Concentrate optimization effort on the CPU core while keeping video and I/O simple.
+
+1. **Correctness is determined solely by emulated time.** Everything that affects program behavior—disks, speaker, paddles, VBL/floating bus—operates strictly on the 6502/65C02 cycle counter, never wall-clock time.
+2. **Display and host I/O run in real time.** Screen commits, keyboard scanning, and audio output follow host VSYNC. Even when emulated time lags behind, real-time tasks continue uninterrupted.
+3. **Render only modified screen regions.** Writes to Apple video memory merely record per-scanline dirty ranges in physical memory; on VSYNC, those spans are straightforwardly drawn to graphic VRAM. Because the writer is a 1 MHz 6502, the per-frame mutation volume has a natural upper bound—no shadow-buffer comparisons or draw-budget throttling are needed.
+4. **Perform mode/page switches via hardware registers (standard path).** Switching among 40-column TEXT / LORES / HIRES and flipping pages uses hardware display ON/OFF across 4 16-color GVRAM pages, requiring zero redraw.
+5. **Evaluate I/O lazily.** Device state is computed on demand from the cycle counter at the instant an I/O address is accessed, minimizing periodic events.
+6. **Follow accelerator-safe conventions.** No self-modifying code. Never use instructions unimplemented on 68060 (such as `MOVEP`). Keep the core and dispatch tables small enough to stay cache-resident. Place working memory in high memory when available.
+7. **Avoid DMA in principle.** Memory regions touched by DMA are marked non-cacheable by accelerator cache controllers, DMA speed offers little advantage over CPU transfers, and high memory is invisible to the DMAC. Restrict DMA to ADPCM audio output only, using a dedicated buffer in main memory kept separate from the core and lookup tables.
+
+---
+
+## Overall Architecture
+
+Divide the system into an **Emulated-Time Domain** and a **Real-Time Domain**, restricting their interface to three shared structures: Apple physical memory with dirty ranges, soft-switch state, and timestamped event queues.
 
 ```mermaid
 flowchart LR
-  subgraph EMU[エミュ時間ドメイン]
-    CPU[6502 / 65C02 コア<br/>サイクルカウンタ]
-    MEM[MMU / メモリマップ<br/>ソフトスイッチ]
-    DSK[Disk II<br/>遅延評価]
+  subgraph EMU["Emulated-Time Domain"]
+    CPU["6502 / 65C02 Core<br/>Cycle Counter"]
+    MEM["MMU / Memory Map<br/>Soft Switches"]
+    DSK["Disk II<br/>Lazy Evaluation"]
   end
-  subgraph IF[接点]
-    SH[Apple 物理 RAM 128KB<br/>行ごとの変更範囲]
-    EV[スピーカ<br/>トグル時刻列]
+  subgraph IF["Interface"]
+    SH["Apple Physical RAM 128KB<br/>Per-Row Dirty Ranges"]
+    EV["Speaker<br/>Toggle Timestamps"]
   end
-  subgraph RT[実時間ドメイン]
-    VS[VSYNC 割り込み<br/>サイクル配給]
-    VID[映像確定<br/>標準 / 高解像度レンダラ]
-    AUD[音声出力<br/>FM / ADPCM]
-    KEY[キー・ジョイ走査]
+  subgraph RT["Real-Time Domain"]
+    VS["VSYNC Interrupt<br/>Cycle Budget"]
+    VID["Video Commit<br/>Standard / Hi-Res Renderer"]
+    AUD["Audio Output<br/>FM / ADPCM"]
+    KEY["Key / Joypad Scan"]
   end
   CPU --> MEM --> SH --> VID
   MEM --> DSK
@@ -65,244 +65,244 @@ flowchart LR
   KEY --> MEM
 ```
 
-実行は単一のメインループで、割り込みハンドラは最小限にする。VSYNC 割り込みはフレーム数を進め、配給サイクルを加算し、フラグを立てるだけ。重い処理はすべてメインループ側で、CPU スライスの切れ目に行う。
+Execution runs in a single main loop while keeping interrupt handlers minimal. The VSYNC interrupt simply increments the frame counter, adds to the cycle budget, and sets a flag. All heavy work occurs in the main loop at CPU slice boundaries.
 
-| 要素 | ドメイン | 基準 |
+| Component | Domain | Time Base |
 | --- | --- | --- |
-| 6502/65C02、MMU、ソフトスイッチ | エミュ時間 | サイクルカウンタ |
-| Disk II の回転位置 | エミュ時間 | モータ ON 時刻からの経過サイクル |
-| スピーカのトグル時刻、パドルのタイマ | エミュ時間 | サイクルカウンタ |
-| VBL 相当の位相（`$C019` 含む）、フローティングバス | エミュ時間 | サイクル mod 17,030 |
-| FLASH の点滅位相 | エミュ時間 | エミュフレーム数（反映は VSYNC 時） |
-| 映像確定、キー走査、音声出力 | 実時間 | ホスト VSYNC |
+| 6502/65C02, MMU, soft switches | Emulated time | Cycle counter |
+| Disk II rotational position | Emulated time | Elapsed cycles since motor ON |
+| Speaker toggle timestamps, paddle timers | Emulated time | Cycle counter |
+| VBL phase (incl. `$C019`), floating bus | Emulated time | `cycles mod 17,030` |
+| `FLASH` blink phase | Emulated time | Emulated frame count (applied on VSYNC) |
+| Video commit, key scanning, audio output | Real time | Host VSYNC |
 
 ---
 
-## 時間管理
+## Time Management
 
-VSYNC 割り込みが実時間に比例したサイクルを「配給」し、CPU コアがそれを「消費」する。配給に追いつけている間は両ドメインが同期し、追いつけなくなったらエミュ時間だけが遅れる。
+The VSYNC interrupt "rations" cycles proportional to real time, and the CPU core "consumes" them. As long as the CPU keeps up with the ration, both domains stay synchronized; when it falls behind, only emulated time slows down.
 
-**エミュ時間の表現**: スライス終了までの残サイクルを減算し、負になったらスライスを抜ける。絶対時刻は「スライス終了時刻 − 残サイクル」で求める。I/O ハンドラには命令内オフセットを定数で足して渡し、命令途中のアクセス時刻も表せるようにする。
+**Representing emulated time**: Subtract instruction cycles from the remaining slice budget and exit the slice when the counter goes negative. Absolute time is computed as `slice_end_time - remaining_cycles`. I/O handlers receive a constant intra-instruction cycle offset so mid-instruction bus accesses have exact timestamps.
 
-**配給量**: Apple II の実効クロックは約 1,020,484Hz、1 フレームは 17,030 サイクル（約 59.92Hz）。X68000 の VSYNC は 31kHz 系で約 55.46Hz、15kHz 系で約 61.46Hz なので一致しない。1 VSYNC あたりの配給は 31kHz 系で約 18,400 サイクルとなる。端数は誤差蓄積型の加算で吸収し、長期ドリフトをなくす。
+**Cycle ration**: The Apple II effective clock is ~1,020,484 Hz, with 17,030 cycles per frame (~59.92 Hz). X68000 VSYNC runs at ~55.46 Hz (31 kHz mode) or ~61.46 Hz (15 kHz mode), so the rates do not match directly. In 31 kHz mode, each VSYNC grants roughly 18,400 cycles. Fractional remainders are absorbed with an error-accumulating adder to eliminate long-term drift.
 
-**スライス**: スライス長は「次のエミュイベントまで」と「上限値」の小さい方にする。上限は遅い機種で 512〜1,024 サイクル程度とし、実時間側の処理が VSYNC から数 ms 以内に始まるようにする。速い機種では上限を 1 フレーム分まで伸ばす。
+**Slices**: Slice length is the minimum of "cycles until the next emulated event" and an upper cap. On slower machines, capping slices around 512–1,024 cycles ensures real-time processing starts within a few milliseconds of VSYNC. On faster machines, the cap can extend up to a full frame.
 
 ```mermaid
 stateDiagram-v2
-  SYNC: SYNC 配給に追従
-  LAG: LAG エミュ時間が遅延
-  TURBO: TURBO 配給を無視
-  SYNC --> LAG: 負債が 1 フレーム超
-  LAG --> SYNC: 負債を解消
-  SYNC --> TURBO: ディスクモータ ON (任意)
-  TURBO --> SYNC: モータ OFF
+  SYNC: "SYNC (Tracking cycle budget)"
+  LAG: "LAG (Emulated time lagging)"
+  TURBO: "TURBO (Ignoring cycle budget)"
+  SYNC --> LAG: Debt exceeds 1 frame
+  LAG --> SYNC: Debt cleared
+  SYNC --> TURBO: Disk motor ON (optional)
+  TURBO --> SYNC: Motor OFF
 ```
 
-この `SYNC / LAG / TURBO` 遷移は Aun の第一級状態機械（`machine`）で表現する。
+This `SYNC / LAG / TURBO` state machine is modeled using Aun's first-class `machine` construct.
 
-| 状態 | CPU | 映像 | 音 |
+| State | CPU | Video | Audio |
 | --- | --- | --- | --- |
-| SYNC | 配給分を実行し、余りは VSYNC 待ち | 毎 VSYNC で確定 | FM 音源（既定）または ADPCM |
-| LAG | 休まず実行。負債は 2 フレームで打ち切り | 毎 VSYNC で確定（変更範囲のみ） | FM 音源。音程は正しく、テンポだけ伸びる |
-| TURBO | 配給を無視して全力 | 数フレームに 1 回 | 無音 |
+| `SYNC` | Executes rationed cycles, waits for VSYNC when ahead | Committed every VSYNC | FM synth (default) or ADPCM |
+| `LAG` | Runs continuously; debt capped at 2 frames | Committed every VSYNC (dirty ranges only) | FM synth: pitch stays accurate, only tempo stretches |
+| `TURBO` | Ignores budget, runs full speed | Once every few frames | Muted |
 
-**エミュイベントは少数に保つ**: 候補はスライス上限、フレーム境界（17,030 サイクルごと）、将来の割り込み源（マウスカード、Mockingboard）だけ。ディスク、スピーカ、パドルはイベントを使わず、遅延評価で処理する。
+**Keep emulated events minimal**: The only scheduled events are slice caps, frame boundaries (every 17,030 cycles), and future interrupt sources (Mouse card, Mockingboard). Disks, speaker, and paddles use lazy evaluation with no scheduled events.
 
 ---
 
-## 6502 / 65C02 CPU コア
+## 6502 / 65C02 CPU Core
 
-全体の実行時間の大半はここで決まる。まずフル Aun で実装し、フェーズ 0〜1 の実測と生成アセンブリの検査を踏まえて最適化（Aun 側改善または局所アセンブリ化）を行う。
+Most total execution time is spent here. Start with a pure Aun implementation, then optimize (either via Aun compiler improvements or localized assembly) based on Phase 0–1 benchmarks and generated-assembly inspection.
 
-### 理想とする 68000 レジスタ割り付け（目標像）
+### Target 68000 Register Allocation
 
-| 68000 側 | 用途 |
+| 68000 Register | Purpose |
 | --- | --- |
-| A0 | 6502 の PC。ホストポインタとして保持し、`(a0)+` でフェッチ |
-| A1 | 実効アドレス計算用の作業ポインタ |
-| A2 / A3 | ゼロページ基底 / スタックページ基底（IIe の `ALTZP` は基底の差し替えで対応） |
-| A4 / A5 | 読み出しページ表 / 書き込みページ表 |
-| A6 | ジャンプ表基底 |
-| D0 | オペコード・作業用（上位は常に 0） |
-| D1〜D4 | A、X、Y、SP（`SP` は上位バイト常時 0 維持で `$0100–$01FF` ラップを保証） |
-| D5 | N/Z の元になる最終結果バイト（フラグは遅延評価） |
-| D6 | C、V、D、I のフラグ |
-| D7 | スライス残サイクル |
+| `A0` | 6502 `PC` held as a host pointer; fetches via `(a0)+` |
+| `A1` | Scratch pointer for effective-address calculation |
+| `A2` / `A3` | Zero-page base / Stack-page base (IIe `ALTZP` handled by swapping bases) |
+| `A4` / `A5` | Read page table / Write page table |
+| `A6` | Jump table base |
+| `D0` | Opcode / scratch (upper bits always 0) |
+| `D1–D4` | `A`, `X`, `Y`, `SP` (`SP` upper byte kept 0 to guarantee `$0100–$01FF` wrap) |
+| `D5` | Last result byte for lazy `N`/`Z` flag evaluation |
+| `D6` | `C`, `V`, `D`, `I` flags |
+| `D7` | Remaining cycles in current slice |
 
-### 主要設計詳細
+### Key Design Details
 
-- **ディスパッチ方式**: 6502 と 65C02（Enhanced IIe）で表を差し替えつつハンドラ本体を共有でき、キャッシュ（合計 8KB 以下目標）にも収めやすい **256 エントリのワード表方式**を第一候補とする。フェーズ 0 で Aun の `match` 生成コードと等間隔配置方式を比較実測する。
-- **サイクル計上**: 各命令ハンドラが基本サイクルを減算し、ページ跨ぎ・分岐成立・65C02 BCD の追加分は該当経路だけで引く。負になったらスライスを抜ける。
-- **PC の扱い**: PC はホストポインタのまま進め、制御移行（JMP/JSR/RTS/RTI/分岐）およびバンク切替時だけページ表を通して再計算する。バンク 2 の `$D000–$DFFF` は `$E000–$FFFF` の直前に連続配置する。
-- **68000 インデックス符号拡張対策**: ページ表エントリを「ページ基底 − ページアドレス」として 16bit アドレスをそのままインデックスにする場合、68000 の `(a1, d0.w)` は `d0.w` を符号拡張する（`$8000–$FFFF` が負になる）。**ページ表構築時に `$8000` 以上のエントリに `+65536` を補正しておく**ことで、`.w` インデックスのまま上位ワードのゼロクリア無しで正しくアクセスできる。
-- **高速経路と低速経路（負値判定）**:
-  - 通常 RAM は正のポインタ、ROM 書き込みの捨てページも実在する 256B ダミー領域への正のポインタにして高速経路で無害に吸収する。
-  - 負値（bit 31 = 1）による低速経路は、**ビデオ書き込み**と **I/O（`$C000–$C0FF` および IIe の `$C3xx`/`$CFFF` フック）**だけに絞る。
-  - 起動時のメモリ確保（ハイメモリ含む）で、確保アドレスの bit 31 が 0 であることを検証する。
-- **6502 / 65C02 固有仕様**:
-  - **Decimal Mode (`ADC`/`SBC`)**: 68000 の `ABCD`/`SBCD` と N/V/Z フラグ仕様が異なるため、D=1 の時だけ専用ヘルパへ分岐し、NMOS 6502 と 65C02（N/V/Z 確定・+1 サイクル）の双方を正確に実装する。
-  - **ラップアラウンド**: `(zp,X)` / `(zp),Y` のゼロページ内ラップ、NMOS 6502 の `JMP ($xxFF)` ページ内ラップ（65C02 では修正）、スタック `$0100–$01FF` ラップを規約として厳守する。
-- **検証**: Klaus Dormann の 6502 / 65C02 機能テストを通す。サイクル数は既存高精度エミュレータの命令トレースと突き合わせる。
-
----
-
-## メモリマップ・MMU・ソフトスイッチ（IIe 128KB 視野）
-
-読み出し用・書き込み用に 256 エントリずつのページ表を持ち、バンク切替は表の書き換え（またはテンプレート切替）だけで済ませる。メモリのコピーは行わない。
-
-### 物理メモリレイアウト（最初から 128KB 確保）
-
-- **Main RAM 64KB**: `$0000–$BFFF`（48KB）+ LC Bank1（4KB）+ LC Bank2（4KB）+ LC `$E000–$FFFF`（8KB）
-- **Aux RAM 64KB**: Main と対称構成（II Plus モードでは未使用、IIe モードで有効化）
-- **ROM**: II Plus（12KB）または Enhanced IIe（16KB/32KB: 内蔵 `$C100–$CFFF` 含む）+ スロット ROM（Disk II 等）
-
-| 領域 | 読み出し | 書き込み |
-| --- | --- | --- |
-| `0000h–01FFh` ZP/Stack | `A2`/`A3` 直接（`ALTZP` で Main/Aux 切替） | `A2`/`A3` 直接 |
-| `0200h–BFFFh` RAM | ページ表経由で直接（`RAMRD` で Main/Aux） | ページ表経由で直接（`RAMWRT` で Main/Aux） |
-| テキスト/LORES `0400h–0BFFh` | 直接（`80STORE`+`PAGE2` 優先） | 格納 + 物理基準ダーティ記録 |
-| HIRES `2000h–5FFFh` | 直接（`80STORE`+`HIRES`+`PAGE2` 優先） | 格納 + 物理基準ダーティ記録 |
-| I/O `C000h–C0FFh` | ハンドラ表（256 本） | ハンドラ表（256 本） |
-| スロット/内蔵 ROM `C100h–CFFFh` | ページ表経由（`INTCXROM`/`SLOTC3ROM`/`INTC8ROM` 切替、`C3xx`/`CFFF` フック） | 捨てページ（正ポインタ） |
-| `D000h–FFFFh` | ROM または LC RAM（`ALTZP` 連動で Main/Aux） | LC RAM または捨てページ |
-
-### IIe MMU 切替の高速化
-IIe の 80 桁テキストや DHGR 描画では、`80STORE`/`PAGE2`/`RAMRD`/`RAMWRT`/`ALTZP` が 1 フレーム内に数十〜数百回切り替わる。
-- **ベースページ表テンプレート**: Main ベース／Aux ベースのページ表を複数枚あらかじめ用意しておき、`RAMRD`/`RAMWRT` 切替時は 190 ページ分のループ書き換えを避けてポインタ差し替え＋`80STORE`/LC の差分ページ（4〜48 ページ）だけパッチする。
-- **`ALTZP` と LC の連動**: `ALTZP` 変更時は `A2`/`A3` だけでなく `$D000–$FFFF` の LC マップも Main/Aux 間で同時に更新する。
-- **ランゲージカード**: `C080h–C08Fh` の 2 回読みによる書き込み許可状態機械を正確に再現し、切替後は PC ポインタを再計算する。
-- **ソフトスイッチリードバック（IIe）**: `$C011–$C01F` の各スイッチ状態リードバック（bit 7）、`$C019`（VBL ステータス）、`$C010`（Any-Key-Down）をソフトスイッチ構造体から直接返せるようにする。
-- **VBL とフローティングバス**: サイクル mod 17,030 からビデオスキャナ位置を逆算して遅延評価する（常時コスト 0）。
+- **Dispatch strategy**: A **256-entry word offset table** is the primary candidate—it lets 6502 and 65C02 (Enhanced IIe) share handler bodies while swapping tables, and keeps the core + table compact enough for CPU caches (targeting `<= 8 KB` total). Phase 0 benchmarks Aun's `match` codegen against fixed-stride dispatch.
+- **Cycle accounting**: Each instruction handler subtracts its base cycle count; extra cycles for page crossings, taken branches, and 65C02 BCD are subtracted only on those paths. The loop exits the slice once `D7` goes negative.
+- **PC handling**: `PC` advances directly as a host pointer and is only re-resolved through the page table on control transfers (`JMP`/`JSR`/`RTS`/`RTI`/branches) and bank switches. Language Card Bank 2 (`$D000–$DFFF`) is placed contiguously immediately before `$E000–$FFFF`.
+- **68000 index sign-extension trick**: When page-table entries store `page_base - page_addr` so a 16-bit guest address can index directly via `(a1, d0.w)`, the 68000 sign-extends `d0.w` (making `$8000–$FFFF` negative). **Pre-compensating entries at `$8000` and above by adding `+65536` when building the page table** allows `.w` indexing to work accurately without zero-extending the upper word.
+- **Fast path vs. slow path (sign-bit check)**:
+  - Normal RAM uses positive pointers; ROM writes point to a real 256-byte dummy discard page with a positive pointer so they are harmlessly absorbed on the fast path.
+  - Negative pointers (`bit 31 = 1`) trigger the slow path **only** for **video writes** and **I/O (`$C000–$C0FF` plus IIe `$C3xx`/`$CFFF` hooks)**.
+  - Memory allocation at startup (including high memory) verifies that `bit 31 == 0` for all allocated addresses.
+- **6502 / 65C02 specifics**:
+  - **Decimal Mode (`ADC`/`SBC`)**: Because 68000 `ABCD`/`SBCD` differ in `N`/`V`/`Z` semantics, branch to a dedicated helper when `D = 1` to accurately implement both NMOS 6502 and 65C02 (valid `N`/`V`/`Z`, `+1` cycle).
+  - **Wraparound rules**: Strictly enforce zero-page wrap for `(zp,X)` / `(zp),Y`, NMOS 6502 `JMP ($xxFF)` page-boundary wrap (fixed on 65C02), and stack `$0100–$01FF` wrap.
+- **Verification**: Pass Klaus Dormann's 6502 / 65C02 functional tests and cross-check instruction cycle counts against reference cycle-accurate traces.
 
 ---
 
-## 映像出力（ダーティ管理と 2 レンダラの分離）
+## Memory Map, MMU, and Soft Switches (IIe 128 KB Ready)
 
-Apple II 側の書き込み記録（物理メモリ基準）と、VSYNC 時の X68000 VRAM 展開（レンダラ）を完全に分離する。
+Maintain separate 256-entry Read and Write page tables so bank switching only updates table entries (or swaps table templates) without copying memory.
 
-### 1. 書き込み側のダーティ管理（全モード共通）
-- 値が変化しない書き込みは無視する。
-- 変化した場合は物理アドレス（Main/Aux の TEXT1/TEXT2/HIRES1/HIRES2）から行番号・桁を引き、その行の `[min_col, max_col]` を広げると同時に、**ダーティ行ビットマップ**（HIRES なら 192bit = 6 ロングワード、TEXT なら 24bit = 1 ロングワード）の該当ビットを立てる。
-- VSYNC 時、ビットマップが全 0 なら即終了するため、**静止フレームの VRAM 書き込み 0 語判定が数命令で終わる**。
+### Physical Memory Layout (128 KB Allocated Upfront)
 
-### 2. 標準レンダラ（384×256 または 512×256、16 色 4 ページ）
-Apple II Plus 全モード、および IIe の 40 桁 / LORES / HIRES を担当。
+- **Main RAM 64 KB**: `$0000–$BFFF` (48 KB) + LC Bank 1 (4 KB) + LC Bank 2 (4 KB) + LC `$E000–$FFFF` (8 KB)
+- **Aux RAM 64 KB**: Symmetrical layout to Main RAM (unused in II Plus mode, enabled in IIe mode)
+- **ROM**: II Plus (12 KB) or Enhanced IIe (16 KB / 32 KB including internal `$C100–$CFFF`) + Slot ROMs (Disk II, etc.)
 
-| グラフィック面 | 内容 | 表示される条件 |
+| Region | Read | Write |
 | --- | --- | --- |
-| ページ 0 | HIRES PAGE1 | HIRES かつ PAGE1 |
-| ページ 1 | HIRES PAGE2 | HIRES かつ PAGE2 |
-| ページ 2 | TEXT/LORES（全 24 行） | TEXT、または GR (LORES) |
-| ページ 3 | テキスト下 4 行の複製 | HIRES かつ MIXED（VICON でページ 0/1 の手前に重ねる。上 160 ラインは色 0 で透明） |
+| `0000h–01FFh` ZP/Stack | Direct via `A2`/`A3` (`ALTZP` switches Main/Aux) | Direct via `A2`/`A3` |
+| `0200h–BFFFh` RAM | Direct via page table (`RAMRD` Main/Aux) | Direct via page table (`RAMWRT` Main/Aux) |
+| TEXT/LORES `0400h–0BFFh` | Direct (`80STORE`+`PAGE2` overrides) | Store + physical-address dirty tracking |
+| HIRES `2000h–5FFFh` | Direct (`80STORE`+`HIRES`+`PAGE2` overrides) | Store + physical-address dirty tracking |
+| I/O `C000h–C0FFh` | Handler table (256 entries) | Handler table (256 entries) |
+| Slot / Internal ROM `C100h–CFFFh` | Via page table (`INTCXROM`/`SLOTC3ROM`/`INTC8ROM`, `$C3xx`/`$CFFF` hooks) | Discard page (positive pointer) |
+| `D000h–FFFFh` | ROM or LC RAM (follows `ALTZP` for Main/Aux) | LC RAM or discard page |
 
-- **パレット**: LORES の 16 色をそのままグラフィックパレット 16 色に配置。HIRES 6 色・テキスト白はその部分集合。モノクロ表示はパレット差し替えのみ。
-- **LUT と転送**:
-  - **TEXT**: 256 字 × 7×8 語（約 28KB）。IIe の AltCharSet（MouseText, `$C00E/$C00F`）用に 2 セット目（+28KB）を持てる構造にする。
-  - **LORES**: 7×8 語（上下 4 ラインずつ 2 色塗りつぶし）。
-  - **HIRES**: 「左隣 1bit + 当該バイト 8bit + 右隣 1bit + 桁偶奇 1bit」= 2,048 エントリの 7 画素表。1 エントリを **8 語（16 バイト、合計 32KB）にアライン**し、`lsl.w #4` 一発で引けるようにする。
-  - 1 画素 1 語のため、7 ドット幅の描画は `move.l` ×3（2 画素同時）+ `move.w` ×1 の 4 回転送でバス効率を高める。
-- **TEXT / GR / TEXT PAGE2 切替**: 同一ページ 2 を共有するため、切替時のみページ 2 を全面描き直す（VSYNC あたり最大 1 回）。
-- **FLASH**: 点滅切替時に FLASH 属性の文字だけを描き直す（AltCharSet 有効時は点滅せず MouseText として描画）。
-- **CRTC モード**: 384×256 系を第一候補とし、映らない環境向けに 512×256 系へ切替可能にする。
+### Accelerating IIe MMU Switching
+In IIe 80-column text and DHGR rendering, `80STORE`/`PAGE2`/`RAMRD`/`RAMWRT`/`ALTZP` can toggle tens to hundreds of times per frame.
+- **Base page-table templates**: Pre-build Main-based and Aux-based page-table templates so switching `RAMRD`/`RAMWRT` swaps a table pointer and patches only the `80STORE`/LC delta pages (4–48 pages) instead of rewriting all 190 pages.
+- **Coupling `ALTZP` and LC**: Updating `ALTZP` updates not only `A2`/`A3`, but also the `$D000–$FFFF` Language Card mapping between Main and Aux.
+- **Language Card**: Accurately model the `$C080–$C08F` two-read write-enable state machine and re-resolve the `PC` host pointer after switching.
+- **Soft-switch readback (IIe)**: Return `$C011–$C01F` switch states (bit 7), `$C019` (VBL status), and `$C010` (Any-Key-Down) directly from the soft-switch state struct.
+- **VBL and floating bus**: Lazily back-calculate video scanner position from `cycles mod 17,030` (zero steady-state overhead).
 
-### 3. 高解像度レンダラ（768×512、16 色 1 ページ — 後続フェーズ）
-IIe の **80 桁テキスト（560×192）** と **DHGR / DLGR（560×192 16 色）** を担当。
-- X68000 の 768×512 16 色モードはグラフィック面が 1 ページ固定のため、560×384（縦 2 倍）で表示し、ページ切替や MIXED はダーティ管理されたソフトウェア合成で描く。
-- ダーティ構造が Main/Aux 物理メモリ基準で共通化されているため、標準レンダラと差し替えるだけで追加できる。
+---
 
-### その他の面
-- テキスト VRAM: 設定メニュー・状態表示。
-- スプライト: ディスク LED、エミュ速度(%)・LAG 率の計測表示。
+## Video Output (Decoupled Dirty Tracking & Dual Renderers)
+
+Completely decouple Apple II write recording (keyed on physical memory) from VSYNC-time X68000 VRAM expansion (renderers).
+
+### 1. Write-Side Dirty Tracking (Shared Across All Modes)
+- Ignore writes that do not change the stored byte value.
+- On an actual change, map the physical address (Main/Aux `TEXT1`/`TEXT2`/`HIRES1`/`HIRES2`) to its row and column, widen `[min_col, max_col]` for that row, and set the corresponding bit in a **dirty-row bitmap** (192 bits = 6 longwords for HIRES; 24 bits = 1 longword for TEXT).
+- On VSYNC, if the bitmap is all zero, exit immediately—**detecting a 0-word static frame takes only a few instructions**.
+
+### 2. Standard Renderer (`384×256` or `512×256`, 16-Color, 4 Pages)
+Handles all Apple II Plus modes plus IIe 40-column TEXT / LORES / HIRES.
+
+| Graphic Plane | Contents | Visibility Condition |
+| --- | --- | --- |
+| Page 0 | `HIRES PAGE1` | `HIRES` and `PAGE1` |
+| Page 1 | `HIRES PAGE2` | `HIRES` and `PAGE2` |
+| Page 2 | `TEXT`/`LORES` (all 24 rows) | `TEXT` or `GR` (`LORES`) |
+| Page 3 | Mirror of bottom 4 text rows | `HIRES` and `MIXED` (composited in front of Page 0/1 via VICON; top 160 lines use color 0 transparent) |
+
+- **Palette**: Map the 16 LORES colors directly to the 16 graphic palette entries; the 6 HIRES colors and white text are subsets. Monochrome display requires only a palette swap.
+- **LUTs and transfers**:
+  - **TEXT**: 256 glyphs × 7×8 words (~28 KB), structured to allow a second set (+28 KB) for IIe AltCharSet (MouseText, `$C00E/$C00F`).
+  - **LORES**: 7×8 words (top 4 scanlines / bottom 4 scanlines filled in two colors).
+  - **HIRES**: "left neighbor 1 bit + current byte 8 bits + right neighbor 1 bit + column parity 1 bit" = 2,048 entries of 7 pixels. Align each entry to **8 words (16 bytes, 32 KB total)** so lookup is a single `lsl.w #4`.
+  - At 1 word per pixel, each 7-pixel cell transfers via `move.l` ×3 (2 pixels per write) + `move.w` ×1 (4 bus writes total) for bus efficiency.
+- **`TEXT` / `GR` / `TEXT PAGE2` switching**: Because they share Page 2, redraw Page 2 in full only when switching between them (at most once per VSYNC).
+- **`FLASH`**: Redraw only characters carrying the `FLASH` attribute on blink phase transitions (when AltCharSet is active, render as MouseText without blinking).
+- **CRTC mode**: Target `384×256` as primary, with an option to switch to `512×256` for monitors or scan converters that do not sync to `384×256`.
+
+### 3. Hi-Res Renderer (`768×512`, 16-Color, 1 Page — Later Phase)
+Handles IIe **80-column text (`560×192`)** and **DHGR / DLGR (`560×192`, 16 colors)**.
+- Because X68000 `768×512` 16-color mode provides only 1 graphic plane, display at `560×384` (2× vertical) and handle page flips and `MIXED` via dirty-tracked software compositing.
+- Because dirty tracking is unified around Main/Aux physical memory, this renderer plugs in cleanly alongside the standard renderer.
+
+### Other Planes
+- **Text VRAM**: System settings menu and status overlays.
+- **Sprites**: Disk activity LEDs, emulation speed (`%`), and LAG ratio readout.
 
 ---
 
 ## Disk II
 
-ディスクの回転位置はイベントで進めず、データラッチが読まれた瞬間にサイクルカウンタから計算する。
+Do not advance platter rotation via scheduled events; compute the rotational position from the cycle counter on demand when the data latch is read.
 
-- **第一段階（ニブル単位）**: マウント時にイメージ全体をメモリへ読み込み、`.dsk`/`.do`/`.po` は 35 トラック × 6,656 ニブル（約 233KB）に 6-and-2 ニブル化する（DOS 3.3 / ProDOS セクタインターリーブ対応）。`.nib` はそのまま使う。
-- **位置計算とオーバーフロー防止**: 位置は `((現在サイクル − 基準サイクル) >> 5) mod トラック長` とし、1 ニブルは 32 サイクル有効。同一ニブルの再読み出し時は最上位ビットを落とした値を返す。68000 の `divu.w` オーバーフローを防ぐため、フレーム境界またはモータ ON 時に基準サイクルを剰余で正規化する。
-- **ヘッド移動**: ステッパ相 `C0E0h–C0E7h` の励磁順からハーフトラック単位で追跡し、トラック移動後も回転位置を引き継ぐ。
-- **書き込みと書き戻し**: 書き込みモードではメモリ上のトラックへ反映しトラック単位のダーティ印を付ける。モータ OFF から一定時間後またはイジェクト時に Human68k の DOS コールで書き戻す。
-  - `.dsk` への書き戻しは 6-and-2 デコードで戻す。非標準フォーマットが書き込まれた場合は `.nib` として別名保存するか警告を出し、元イメージ破損を防ぐ。
-  - **OS 割り込み整合**: DOS コール実行中はエミュ時間を止め、差し替えていた VSYNC 割り込みベクタを一時復元する（または初期設計から Human68k の既存 VSYNC ベクタへチェインする方式を採る）。
-- **第二段階（ビット単位・後続）**: WOZ 形式とコピープロテクト対応（約 4 サイクル/ビット + シーケンサ）。階層 D 向け選択機能。
-- **ディスクターボ（任意）**: モータ ON 中は実時間同期を外して全力回転。
+- **Stage 1 (Nibble-level)**: Load disk images into memory on mount; encode `.dsk`/`.do`/`.po` into 35 tracks × 6,656 nibbles (~233 KB) via 6-and-2 nibblization (supporting both DOS 3.3 and ProDOS sector interleaves). Use `.nib` images directly.
+- **Position calculation and overflow prevention**: Compute byte index as `((current_cycles - base_cycles) >> 5) mod track_len`, where each nibble remains valid for 32 cycles. Re-reading the same nibble returns the byte with bit 7 cleared. Normalize `base_cycles` modulo track length on frame boundaries or motor ON to prevent 68000 `divu.w` overflow.
+- **Head movement**: Track half-track position from stepper-phase `$C0E0–$C0E7` excitation sequences while preserving rotational phase across seeks.
+- **Writing and write-back**: Writes modify the in-memory track and mark it dirty per track. Flush dirty tracks back via Human68k DOS calls after motor-off cooldown or on eject.
+  - `.dsk` write-back decodes 6-and-2 sectors back to raw sectors. If non-standard formatting is written, save separately as `.nib` or warn the user to prevent corrupting the original image.
+  - **OS interrupt safety**: Pause emulated time during DOS calls and temporarily restore the replaced VSYNC interrupt vector (or chain onto Human68k's existing VSYNC vector from the start).
+- **Stage 2 (Bit-level — later phase)**: WOZ format and copy-protection support (~4 cycles/bit + logic state sequencer), optional for Tier D hosts.
+- **Disk Turbo (optional)**: Disengage real-time pacing while the disk motor is spinning.
 
 ---
 
-## 音・キーボード・その他 I/O
+## Audio, Keyboard, and Other I/O
 
-| 機能 | エミュ時間側 | 実時間側 |
+| Feature | Emulated-Time Side | Real-Time Side |
 | --- | --- | --- |
-| スピーカ `C030h` | トグル間隔をサイクル単位で記録 | FM 音源（既定）または ADPCM |
-| キーボード `C000h` / `C010h` | ラッチ・ストローブクリア・Any-Key-Down (`$C010` bit 7) | VSYNC ごとにキー走査し Apple II 文字コードへ変換 |
-| パドル `C070h`, `C064h–` | トリガ時刻を記録し、読み出し時に経過サイクルと比較 | ジョイスティック入力を端と中央の値へ変換 |
-| ボタン `C061h–` | 状態変数を返す（Open/Closed Apple 兼用） | ジョイスティックのトリガおよび `OPT.1`/`OPT.2`（または `XF1`/`XF2`）を反映 |
+| Speaker `$C030` | Record toggle intervals in cycles | FM synth (default) or ADPCM |
+| Keyboard `$C000` / `$C010` | Latch, strobe clear, Any-Key-Down (`$C010` bit 7) | Scan keyboard each VSYNC and map to Apple II ASCII |
+| Paddles `$C070`, `$C064–` | Record trigger timestamp; compare elapsed cycles on read | Map joystick/input axes to edge and center values |
+| Buttons `$C061–` | Return button state flags (also Open/Closed Apple) | Reflect joystick triggers and `OPT.1`/`OPT.2` (or `XF1`/`XF2`) |
 
-**FM 音源（既定）**:
-- モジュレータ 2 : キャリア 1 の奇数次倍音パッチで矩形波に近い音色を用意。
-- 連続 2 回のトグル間隔の和を周期とし、正規化して 1 オクターブ分の KC/KF 表（OPM 4MHz 前提）を引く。
-- 音程更新はスライスの切れ目に行い、音程変化・キー ON/OFF 時のみ OPM レジスタへ書き込む。LAG 時も音程は正しくテンポだけ伸びる。ばらつきが大きい時は OPM ノイズ、単発クリックは短い減衰音へ振り分ける。
+**FM Synth (Default)**:
+- Prepare a square-wave-like patch using a 2:1 modulator-to-carrier odd-harmonic ratio.
+- Sum two consecutive toggle intervals as the wave period, normalize it, and look up a 1-octave KC/KF table (targeting 4 MHz OPM).
+- Update pitch at slice boundaries, writing OPM registers only on frequency changes or key ON/OFF. Even during `LAG`, pitch stays accurate while tempo stretches. High-variance intervals route to OPM noise; single clicks trigger a short decaying pulse.
 
-**ADPCM（任意・階層 C 以上）**: トグル時刻列を 15.6kHz 矩形波へ展開・符号化し、メインメモリ上の専用バッファから DMA 転送。
+**ADPCM (Optional — Tier C and above)**: Expand toggle timestamps into a 15.6 kHz square wave, encode ADPCM, and stream via DMA from a dedicated main-memory buffer.
 
 ---
 
-## 性能予算と機種別ターゲット
+## Performance Budget and Machine Tiers
 
-以下の数値は概算であり、フェーズ 0 の実測（`msx68k` のサイクル精度モード＋実機）で置き換える。
+The figures below are initial estimates to be replaced with Phase 0 measurements (`msx68k` cycle-accurate mode + real hardware).
 
-| 階層 | 想定機種 | CPU 速度（概算） | 既定の構成 |
+| Tier | Target Hardware | Est. CPU Speed | Default Configuration |
 | --- | --- | --- | --- |
-| A | 初代〜PRO 系、10MHz 68000 | 20〜30% | FM 音源、スライス上限 512、ディスクターボ有効 |
-| B | XVI 16MHz、クロックアップ機 | 35〜60% | FM 音源 |
-| C | X68030、68030 系アクセラレータ | 90〜130% | SYNC 常用、ADPCM 選択可、ディスクターボ |
-| D | 040turbo、060turbo、それ以上 | 300% 以上 | 上記 + ビット単位ディスク、高解像度経路（80 桁/DHGR）、IIe 全機能 |
+| A | Original–PRO, 10 MHz 68000 | 20–30% | FM audio, slice cap 512, Disk Turbo enabled |
+| B | XVI 16 MHz, overclocked models | 35–60% | FM audio |
+| C | X68030, 68030 accelerators | 90–130% | Continuous `SYNC`, optional ADPCM, Disk Turbo |
+| D | 040turbo, 060turbo, and faster | 300%+ | All of the above + bit-level disk, Hi-Res path (80-col/DHGR), full IIe |
 
-**メモリ配置**: コア、表、Apple 側 RAM（128KB）はハイメモリがあればそこへ置く。メインメモリのみのアクセラレータ機向けに、コアとジャンプ表は合計 8KB 以下を目標とする。
+**Memory placement**: Place the CPU core, lookup tables, and 128 KB Apple RAM in high memory when present. For main-memory-only accelerators, target `<= 8 KB` combined size for the core and jump table.
 
-**計測機能**: エミュ速度(%)、VSYNC あたりの書き込み語数、LAG 滞在率を常時集計し、スプライトで画面隅に表示できるようにする。
-
----
-
-## テスト・検証戦略（Aun + msx68k + 実機）
-
-1. **`aun test`（ホスト単体テスト）**: ニブル変換（6-and-2 エンコード/デコード）、ランゲージカード＆IIe MMU 状態機械、配給サイクル誤差蓄積、HIRES LUT 生成など純粋ロジックを高速に自動検証。
-2. **`msx68k`（統合テスト＆事前ベンチマーク）**:
-   - `--remote-drive` でビルドした `.X` とテストディスクを直接マウントして実行。
-   - `burst` モードで Klaus Dormann 6502/65C02 テストや DOS 3.3 / ProDOS 起動を高速回帰テスト。
-   - `68000_10mhz` / `68000_16mhz` / `68000_24mhz`（VRAM/I/O ウェイト＋VICON コンテンション込み）で、実機計測前の相対性能評価とリグレッション監視を実施。
-   - `--gdb` で 68000 レベルのデバッグを実施。
-3. **X68000 実機（フェーズ 0 および節目）**: CRTC 384×256 表示相性、030/040/060 の実キャッシュ挙動・ハイメモリ速度の最終確認。
+**Telemetry**: Continuously track emulation speed (`%`), VRAM words written per VSYNC, and `LAG` ratio, displayable in a screen corner via hardware sprites.
 
 ---
 
-## 開発フェーズとマイルストーン
+## Testing and Verification Strategy (Aun + msx68k + Real Hardware)
 
-| フェーズ | 内容 | 完了条件 |
+1. **`aun test` (host unit tests)**: Fast automated tests for pure logic—6-and-2 nibblization encode/decode, Language Card & IIe MMU state machines, cycle-ration error accumulation, and HIRES LUT generation.
+2. **`msx68k` (integration testing & pre-hardware benchmarks)**:
+   - Mount the built `.X` binary and test disks directly via `--remote-drive`.
+   - Use `burst` mode for rapid regression runs of Klaus Dormann 6502/65C02 tests and DOS 3.3 / ProDOS booting.
+   - Use `68000_10mhz` / `68000_16mhz` / `68000_24mhz` (with VRAM/I/O wait states and VICON contention) for relative performance evaluation and regression monitoring prior to real-machine testing.
+   - Use `--gdb` for 68000-level debugging.
+3. **Real X68000 hardware (Phase 0 and major milestones)**: Final verification of `384×256` CRTC monitor compatibility, actual 030/040/060 cache behavior, and high-memory speed.
+
+---
+
+## Development Phases and Milestones
+
+| Phase | Scope | Exit Criteria |
 | --- | --- | --- |
-| 0 疎通・実測 | Aun (`--format x`) による最小 `.X` の `msx68k` 起動、GVRAM 書き込み速度（ウェイト込み）、ディスパッチ方式と Aun 生成コード評価、384×256 系 CRTC 設定、ハイメモリ検出 | `.X` が `msx68k` と実機で動作し、性能予算表を実測値へ更新。インラインアセンブリ要否を判断 |
-| 1 CPU コア | 6502 全公式命令、サイクル計上、128KB 物理前提のページ表、テストハーネス | Klaus Dormann 6502 テスト通過、トレースとサイクル数一致 |
-| 2 起動 | ROM 配置、ソフトスイッチ、標準レンダラ TEXT 描画、キーボード | Applesoft BASIC のプロンプトで入力・実行できる |
-| 3 時間管理 | VSYNC 配給、SYNC/LAG/TURBO 状態機械、負債打ち切り、計測表示 | 階層 A で LAG、階層 C で SYNC が安定 |
-| 4 Disk II | ニブル化、遅延評価の回転（正規化込み）、ステッパ、書き込みと書き戻し | DOS 3.3 と ProDOS が全階層で起動・保存できる |
-| 5 グラフィック | LORES、HIRES（16B アライン LUT）、ページ切替、MIXED、VBL とフローティングバス | 代表的ゲームが全階層で正しく表示され、同期待ちでハングしない |
-| 6 音と入力 | FM 音源スピーカ、パドル、ボタン（Open/Closed Apple）。ADPCM は余力があれば | FM 音源で全階層の音程が合う |
-| 7 IIe コア（40 桁・128KB） | 65C02 表、Aux RAM（`RAMRD`/`RAMWRT`/`80STORE`/`ALTZP` テンプレート切替）、`INTCXROM`/`INTC8ROM`、`$C01x` リードバック、AltCharSet（MouseText） | Klaus Dormann 65C02 テスト通過、Enhanced IIe ROM / ProDOS 2.4 が起動 |
-| 8 最適化・仕上げ・拡張 | 階層別既定値、設定メニュー、高解像度レンダラ（768×512 で 80 桁・DHGR・DLGR）、WOZ、フレーム途中モード切替 | 実用性能の確認、拡張項目ごとに判断 |
+| 0 Bring-up & Profiling | Boot minimal `.X` built with Aun (`--format x`) on `msx68k`, measure GVRAM write bandwidth (with wait states), evaluate dispatch strategy & Aun codegen, verify `384×256` CRTC setup and high-memory detection | `.X` runs on `msx68k` and real hardware; update performance budget with measured numbers; decide inline assembly scope |
+| 1 CPU Core | All official 6502 opcodes, cycle accounting, 128 KB-ready page tables, test harness | Pass Klaus Dormann 6502 functional test; cycle counts match reference traces |
+| 2 Boot | ROM loading, soft switches, standard renderer TEXT output, keyboard | Interactive Applesoft BASIC prompt executes commands |
+| 3 Time Management | VSYNC cycle ration, `SYNC`/`LAG`/`TURBO` state machine, debt cap, speed telemetry | Stable `LAG` on Tier A and stable `SYNC` on Tier C |
+| 4 Disk II | Nibblization, lazy rotation (with normalization), stepper, write & write-back | DOS 3.3 and ProDOS boot and save reliably across all tiers |
+| 5 Graphics | LORES, HIRES (16 B-aligned LUT), page flipping, MIXED, VBL & floating bus | Representative games render properly across all tiers without hanging on sync waits |
+| 6 Audio & Input | FM synth speaker, paddles, buttons (Open/Closed Apple); ADPCM if time permits | FM synth maintains accurate pitch across all tiers |
+| 7 IIe Core (40-col, 128 KB) | 65C02 table, Aux RAM (`RAMRD`/`RAMWRT`/`80STORE`/`ALTZP` template switching), `INTCXROM`/`INTC8ROM`, `$C01x` readback, AltCharSet (MouseText) | Pass Klaus Dormann 65C02 test; Enhanced IIe ROM and ProDOS 2.4 boot |
+| 8 Optimization, Polish & Extensions | Tier defaults, settings menu, Hi-Res renderer (`768×512` 80-col/DHGR/DLGR), WOZ, mid-frame mode switches | Confirm practical performance; prioritize optional extensions individually |
 
 ---
 
-## リスクと未決事項
+## Risks and Open Items
 
-| リスク | 影響 | 対応 |
+| Risk | Impact | Mitigation |
 | --- | --- | --- |
-| フル Aun 生成コードで 6502 コアのレジスタ常駐が理想に届かない | 階層 A〜C の速度が目標に届かない | フェーズ 0〜1 でアセンブリ出力と実測を確認し、Aun 側改善またはホットパスの局所アセンブリ化で対処 |
-| 階層 A（10MHz 68000）が 20〜30% にとどまる | 10MHz 機は動作確認用途に限られる | フェーズ 0 の実測で最低対象機種を判断。ディスクターボは階層 A でも有効化 |
-| 384×256 系 CRTC 設定がモニタや変換器で映らない | 既定の画面モードが使えない | 512×256 系へ切替可能にする（BG/スプライト非依存なので設定変更のみ） |
-| ホスト VSYNC（55.46/61.46Hz）と Apple II（59.92Hz）の不一致 | スクロールに周期的なカクつき | 許容する。配給は誤差蓄積で長期ドリフトのみ除去 |
-| Human68k DOS コールと独自 VSYNC 割り込みの干渉 | Disk II 書き戻し時にハングや FDD 異常 | DOS コール時は VSYNC ベクタを一時復元する、または既存ベクタへチェインする方針をフェーズ 0 で検証 |
-| アクセラレータごとの差（キャッシュ、ハイメモリ、未実装命令、DMA キャッシュ不可化） | 特定環境での不具合・速度低下 | 自己書き換え禁止、`MOVEP` 不使用、DMA は ADPCM のみ、起動時に CPU 種別・メモリ・bit 31=0 を検証 |
-| 命令単位の時刻精度では WOZ とプロテクトが通らない | 一部タイトルが起動しない | I/O 経路だけ命令内オフセットを加算する設計を最初から維持 |
+| Pure Aun codegen does not achieve ideal register residency in the 6502 core | Tiers A–C miss speed targets | Inspect assembly and benchmark in Phases 0–1; improve Aun or hand-optimize hot paths in localized assembly |
+| Tier A (10 MHz 68000) stays at 20–30% | 10 MHz hosts limited mainly to functional verification | Determine practical minimum host tier from Phase 0 measurements; enable Disk Turbo on Tier A |
+| `384×256` CRTC timing fails to sync on some monitors or upscalers | Default video mode unusable on affected displays | Provide fallback switch to `512×256` (BG/sprite-independent, register setup change only) |
+| Mismatch between host VSYNC (55.46 / 61.46 Hz) and Apple II (59.92 Hz) | Periodic scroll judder | Accept periodic judder; eliminate long-term drift via error-accumulating cycle ration |
+| Interference between Human68k DOS calls and custom VSYNC interrupt | Hangs or FDD faults during Disk II write-back | Temporarily restore VSYNC vector during DOS calls, or chain onto existing VSYNC vector (verify in Phase 0) |
+| Accelerator differences (caches, high memory, unimplemented instructions, DMA cache-inhibit) | Environment-specific crashes or slowdowns | Ban self-modifying code and `MOVEP`; limit DMA to ADPCM only; validate CPU type, memory, and `bit 31 == 0` at startup |
+| Instruction-level timing granularity breaks WOZ / copy protection | Some protected titles fail to boot | Preserve intra-instruction cycle offset on I/O paths from the initial design |
