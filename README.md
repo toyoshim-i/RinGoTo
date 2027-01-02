@@ -19,7 +19,7 @@ Place these ROM files (not included) in the same directory as `RINGOTO.X`:
 
 | File | Size | Notes |
 | --- | --- | --- |
-| `APPLE2.ROM` | 12 KB | Required. Apple II / II Plus / IIe system ROM |
+| `APPLE2E.ROM` or `APPLE2.ROM` | 16 / 32 KB (IIe) or 12 KB (II+) | Required. Prefers `APPLE2E.ROM` (Enhanced IIe); falls back to `APPLE2.ROM` |
 | `DISK2.ROM` | 256 B | Required for floppies (Slot 6 Disk II 16-sector boot ROM) |
 
 ### Usage
@@ -30,6 +30,7 @@ RINGOTO [options] [image1 [image2 ...]]
 
 Positional arguments auto-detect 140 KB floppies (`.dsk`/`.do`/`.po`, 35/36 tracks → Slot 6 Disk II) vs. larger HDD images (`.po`/`.hdv`/`.2mg` → Slot 7 ProDOS HDD). With no arguments, boots into ROM Applesoft BASIC.
 
+- `-iiplus` — Force Apple II Plus mode (`APPLE2.ROM` / 6502)
 - `-hd1 <file>`, `-hd2 <file>` — Mount Slot 7 HDD 1 / 2
 - `-ro`, `-ro1`, `-ro2`, `-rohd1`, `-rohd2` — Write-protect all / Disk II 1–2 / HDD 1–2
 - `-h`, `/?` — Show help
@@ -78,7 +79,7 @@ Human68k（v3.02 推奨）・メモリ 2 MB 以上が必要です。
 
 | ファイル名 | サイズ | 備考 |
 | --- | --- | --- |
-| `APPLE2.ROM` | 12 KB | 必須。Apple II / II Plus / IIe 本体 ROM |
+| `APPLE2E.ROM` または `APPLE2.ROM` | 16 / 32 KB（IIe）または 12 KB（II+） | 必須。`APPLE2E.ROM`（Enhanced IIe）を優先読込、無ければ `APPLE2.ROM` |
 | `DISK2.ROM` | 256 B | フロッピー使用時必須（Slot 6 Disk II 16 セクタ用ブート ROM） |
 
 ### 使い方
@@ -89,6 +90,7 @@ RINGOTO [オプション] [イメージ1 [イメージ2 ...]]
 
 イメージを引数に渡すとサイズから自動判別します（35/36 トラックの `.dsk`/`.do`/`.po` → Slot 6 Disk II、それ以上の `.po`/`.hdv`/`.2mg` → Slot 7 ProDOS HDD）。引数なしで ROM 版 Applesoft BASIC を起動します。
 
+- `-iiplus` — Apple II Plus モード（`APPLE2.ROM` / 6502）を強制
 - `-hd1 <file>`, `-hd2 <file>` — Slot 7 HDD 1 / 2 を明示マウント
 - `-ro`, `-ro1`, `-ro2`, `-rohd1`, `-rohd2` — 全ドライブ / Disk II 1–2 / HDD 1–2 を書き込み禁止
 - `-h`, `/?` — ヘルプ表示
