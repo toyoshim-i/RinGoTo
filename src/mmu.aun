@@ -176,7 +176,7 @@ pub struct Mmu {
     flash_rows: u32,
     host_vsync_count: u32,
     paddle_trig_cyc: u32,
-    paddle_axes: u32, // (X0<<24)|(Y0<<16)|(X1<<8)|Y1, default 0x80808080 (center)
+    paddle_thresh: [u32; 4], // precomputed (pv*11+8) cycles for X0, Y0, X1, Y1 (default 1416)
     flat_mode: bool,
     disk2_rom_loaded: bool,
     slot6_rom_enabled: bool,
@@ -220,7 +220,10 @@ impl Mmu {
         self.slot7_rom_enabled = false;
         self.paddle_armed = false;
         self.paddle_trig_cyc = 0u32;
-        self.paddle_axes = 0x8080_8080u32;
+        self.paddle_thresh[0u16] = 1416u32;
+        self.paddle_thresh[1u16] = 1416u32;
+        self.paddle_thresh[2u16] = 1416u32;
+        self.paddle_thresh[3u16] = 1416u32;
         self.pb_bits = 0u8;
         DIRTY_TEXT_MAIN.clear();
         DIRTY_TEXT_AUX.clear();
@@ -436,6 +439,16 @@ __mmu_clr_ram_lp:
         addr_of(self.pb_bits) as u32
     }
 
+    pub fn paddle_thresh_ptr(&self) -> u32 {
+        addr_of(self.paddle_thresh[0u16]) as u32
+    }
+
+    #[hot]
+    pub fn access_lc(&mut self, reg: u8, is_write: bool) {
+        self.sw.access_lc(reg, is_write);
+        PAGE_TABLES_DIRTY = true;
+    }
+
     // Keep out-of-line so 8 call sites in write_io do not duplicate 460 B of short-circuit logic.
     #[inline(never)]
     fn update_aux_flags(&mut self) {
@@ -558,8 +571,16 @@ __mmu_clr_ram_lp:
 
     // Update Game I/O state: axes = (X0<<24)|(Y0<<16)|(X1<<8)|Y1, pb_bits = bit0..2 (PB0..PB2).
     // Packed into 2 scalar args (+ self) to stay <= 3 args (aun#1058 guard).
+    // Precomputes u16 (pv * 11 + 8) thresholds once per VSYNC using native 68000 MULU.W.
     pub fn set_game_io(&mut self, axes: u32, pb_bits: u8) {
-        self.paddle_axes = axes;
+        let x0: u16 = ((axes >> 24u32) & 0xFFu32) as u16;
+        let y0: u16 = ((axes >> 16u32) & 0xFFu32) as u16;
+        let x1: u16 = ((axes >> 8u32) & 0xFFu32) as u16;
+        let y1: u16 = (axes & 0xFFu32) as u16;
+        self.paddle_thresh[0u16] = ((x0 *% 11u16) +% 8u16) as u32;
+        self.paddle_thresh[1u16] = ((y0 *% 11u16) +% 8u16) as u32;
+        self.paddle_thresh[2u16] = ((x1 *% 11u16) +% 8u16) as u32;
+        self.paddle_thresh[3u16] = ((y1 *% 11u16) +% 8u16) as u32;
         self.pb_bits = pb_bits;
     }
 
@@ -633,6 +654,14 @@ __mmu_clr_ram_lp:
 
     pub fn is_lc_bank2(&self) -> bool {
         self.sw.lc_bank2
+    }
+
+    pub fn is_lc_prewrite(&self) -> bool {
+        self.sw.lc_prewrite
+    }
+
+    pub fn lc_bank2_ptr(&self) -> u32 {
+        addr_of(self.sw.lc_bank2) as u32
     }
 
     // Slot 6 Disk II Boot ROM ($C600-$C6FF) stays active across mid-game disk ejects and is
@@ -1046,7 +1075,7 @@ __mmu_clr_ram_lp:
         }
     }
 
-    fn read_io(&mut self, reg: u8) -> u8 {
+    pub fn read_io(&mut self, reg: u8) -> u8 {
         if reg >= 0xE0u8 && reg <= 0xEFu8 {
             return disk2::slot6_read_io(reg -% 0xE0u8, self.disk_cycle);
         }
@@ -1151,9 +1180,7 @@ __mmu_clr_ram_lp:
                     self.paddle_armed = false;
                     return 0u8;
                 }
-                let shift: u32 = (3u32 -% ((reg & 3u8) as u32)) << 3u32;
-                let pv: u32 = (self.paddle_axes >> shift) & 0xFFu32;
-                let thresh: u32 = (pv *% 11u32) +% 8u32;
+                let thresh: u32 = self.paddle_thresh[(reg & 3u8) as u16];
                 if elapsed < thresh { 0x80u8 } else { 0u8 }
             }
             // PTRIG ($C070): trigger all 4 analog paddle timers
@@ -1166,7 +1193,7 @@ __mmu_clr_ram_lp:
         }
     }
 
-    fn write_io(&mut self, reg: u8, val: u8) {
+    pub fn write_io(&mut self, reg: u8, val: u8) {
         if reg >= 0xE0u8 && reg <= 0xEFu8 {
             disk2::slot6_write_io(reg -% 0xE0u8, val, self.disk_cycle);
             return;

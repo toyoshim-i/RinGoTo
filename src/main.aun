@@ -695,6 +695,7 @@ pub fn main() -> u16 {
 
         input_x68k::poll_input(&mut MMU);
         audio_x68k::on_vsync(CPU.total_cycles);
+        cpu6502_m68k::on_vsync_lc(&MMU);
         let cur_osd_vsync: u32 = if use_vsync_irq { last_vsync } else { host_vsync_cnt };
         osd_x68k::on_vsync(
             CPU.total_cycles,
@@ -728,6 +729,7 @@ pub fn main() -> u16 {
                 video_x68k::show_text_page();
                 CPU.total_cycles = 0u32;
                 CPU.reset(&mut MMU);
+                cpu6502_m68k::reset_paddle_trig();
                 cpu6502_m68k::sync_ctx(&MMU);
                 osd_x68k::reset_speed_sample(0u32, if use_vsync_irq { last_vsync } else { host_vsync_cnt });
             } else {

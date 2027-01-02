@@ -28,8 +28,20 @@ use super::mmu::Mmu;
 //   FAST_MEM[528..784] (1024(a5)..2044(a5)): PC_DELTA_TBL[256] ((p<<8) - RD_PAGE_TBL[p], or 0 for slow)
 //   FAST_MEM[784]      (2048(a5)):          CTX_PB_BITS (&MMU.pb_bits for $C061-$C063 fast path)
 //   FAST_MEM[785]      (2052(a5)):          CTX_AUDIO_MODE (&AUDIO_MODE for $C030 realtime OPM hook)
-static mut FAST_MEM: [u32; 786];
+//   FAST_MEM[786]      (2056(a5)):          CTX_PADDLE_THRESH (&MMU.paddle_thresh[0] for $C064-$C067)
+//   FAST_MEM[787]      (2060(a5)):          CTX_PADDLE_TRIG (last $C070 trigger cycle; 0xFFFF0000 = unarmed)
+//   FAST_MEM[788]      (2064(a5)):          CTX_PADDLE_K (slice_end - trig_cyc for stackless elapsed)
+//   FAST_MEM[789]      (2068(a5)):          CTX_LC_RD_BASE (active $D000 bank base + $3000 for 0(a1,d0.w))
+//   FAST_MEM[790]      (2072(a5)):          CTX_LC_WR_BASE (active $D000 bank base + $3000 for 0(a1,d0.w))
+//   FAST_MEM[791]      (2076(a5)):          CTX_LC_B2_BASE (LC Bank 2 base + $3000)
+//   FAST_MEM[792]      (2080(a5)):          CTX_LC_B1_BASE (LC Bank 1 base + $3000)
+//   FAST_MEM[793]      (2084(a5)):          CTX_LC_DYN_RW (1 when O(1) dynamic $C083/$C08B mode active)
+//   FAST_MEM[794]      (2088(a5)):          CTX_LC_BANK2_PTR (&MMU.sw.lc_bank2)
+//   FAST_MEM[795]      (2092(a5)):          CTX_LC_DYN_HITS (non-zero if $C083/$C08B fast path ran this VSYNC)
+static mut FAST_MEM: [u32; 796];
 static mut DUMMY_WR_PAGE: [u8; 256];
+static mut LAST_LC_MASK: u8 = 0xFFu8;
+static mut LC_BANK_FLIPS: u16 = 0u16;
 
 const CTX_AUN_A5: u16        = 0u16;  // -64(a4)
 const CTX_ZP_BASE: u16       = 1u16;  // -60(a4)
@@ -51,9 +63,198 @@ const CTX_WAIT_PHYS_PC: u16  = 15u16; // -4(a4): physical addr of ROM $FCA8 WAIT
 const RD_TBL_OFF: u16 = 16u16;
 const WR_TBL_OFF: u16 = 272u16;
 const PC_TBL_OFF: u16 = 528u16;
-const CTX_PB_BITS: u16    = 784u16; // 2048(a5)
-const CTX_AUDIO_MODE: u16 = 785u16; // 2052(a5)
+const CTX_PB_BITS: u16       = 784u16; // 2048(a5)
+const CTX_AUDIO_MODE: u16    = 785u16; // 2052(a5)
+const CTX_PADDLE_THRESH: u16 = 786u16; // 2056(a5)
+const CTX_PADDLE_TRIG: u16   = 787u16; // 2060(a5)
+const CTX_PADDLE_K: u16      = 788u16; // 2064(a5)
+const CTX_LC_RD_BASE: u16    = 789u16; // 2068(a5)
+const CTX_LC_WR_BASE: u16    = 790u16; // 2072(a5)
+const CTX_LC_B2_BASE: u16    = 791u16; // 2076(a5)
+const CTX_LC_B1_BASE: u16    = 792u16; // 2080(a5)
+const CTX_LC_DYN_RW: u16     = 793u16; // 2084(a5)
+const CTX_LC_BANK2_PTR: u16  = 794u16; // 2088(a5)
+const CTX_LC_DYN_HITS: u16   = 795u16; // 2092(a5)
 const SLOW_BIT: u32   = 0x80000000u32;
+
+fn current_lc_mask(mmu: &Mmu) -> u8 {
+    let mut m: u8 = 0u8;
+    if mmu.is_lc_read_ram() {
+        m = m | 1u8;
+    }
+    if mmu.is_lc_write_enabled() {
+        m = m | 2u8;
+    }
+    if mmu.is_lc_bank2() {
+        m = m | 4u8;
+    }
+    if mmu.is_altzp() {
+        m = m | 8u8;
+    }
+    if mmu.has_standard_wait_rom() {
+        m = m | 16u8;
+    }
+    m
+}
+
+// Fast differential Language Card ($D0-$FF) page-table sync for $C080-$C08F switches:
+//   - Unchanged LC state (e.g. 2nd read of $C083/$C08B): 0-cycle instant return.
+//   - Bank1 <-> Bank2 only ($C083 <-> $C08B): updates only 16 pages ($D0-$DF) in ~870 cycles
+//     vs ~140,000 cycles for full 256-page sync_ctx (~160x faster).
+//   - Read/Write enable change: updates only 48 pages ($D0-$FF) + $FC WAIT hook.
+#[hot]
+fn sync_lc_only(mmu: &Mmu) {
+    let was_dyn: bool = FAST_MEM[CTX_LC_DYN_RW] != 0u32;
+    if was_dyn {
+        FAST_MEM[CTX_LC_DYN_RW] = 0u32;
+        LAST_LC_MASK = 0xFFu8;
+    }
+    let cur: u8 = current_lc_mask(mmu);
+    if cur == LAST_LC_MASK {
+        return;
+    }
+    let diff: u8 = cur ^ LAST_LC_MASK;
+
+    let altzp: bool = (cur & 8u8) != 0u8;
+    let lc_hi: u32 = if altzp { mmu.aux_lc_hi_ptr() } else { mmu.lc_hi_ptr() };
+    let lc_b1: u32 = if altzp { mmu.aux_lc_b1_ptr() } else { mmu.lc_b1_ptr() };
+    let rom: u32 = mmu.rom_ptr();
+    let dummy_wr: u32 = addr_of(DUMMY_WR_PAGE[0u16]) as u32;
+    let lc_rd: bool = (cur & 1u8) != 0u8;
+    let lc_wr: bool = (cur & 2u8) != 0u8;
+    let lc_b2: bool = (cur & 4u8) != 0u8;
+
+    // Adaptive O(1) Dynamic Bank1<->Bank2 Mode: when a game rapidly toggles $C083 <-> $C08B
+    // (>= 4 pure bank flips in a single frame, e.g. Ultima IV title screen), redirect $D0-$DF
+    // through CTX_LC_RD_BASE/CTX_LC_WR_BASE so subsequent $C083/$C08B reads switch banks in
+    // 7 m68k instructions (~80c) with zero page-table rebuilds and zero bridge calls.
+    if !was_dyn && diff == 4u8 && lc_rd && lc_wr && mmu.is_lc_prewrite() {
+        LC_BANK_FLIPS = LC_BANK_FLIPS +% 1u16;
+        if LC_BANK_FLIPS >= 4u16 {
+            let b2_adj: u32 = lc_hi +% 0x3000u32;
+            let b1_adj: u32 = lc_b1 +% 0x3000u32;
+            let cur_adj: u32 = if lc_b2 { b2_adj } else { b1_adj };
+            FAST_MEM[CTX_LC_B2_BASE] = b2_adj;
+            FAST_MEM[CTX_LC_B1_BASE] = b1_adj;
+            FAST_MEM[CTX_LC_RD_BASE] = cur_adj;
+            FAST_MEM[CTX_LC_WR_BASE] = cur_adj;
+            let mut p: u16 = 0xD0u16;
+            while p < 0xE0u16 {
+                FAST_MEM[RD_TBL_OFF +% p] = SLOW_BIT;
+                FAST_MEM[WR_TBL_OFF +% p] = SLOW_BIT;
+                FAST_MEM[PC_TBL_OFF +% p] = 0u32;
+                p = p +% 1u16;
+            }
+            FAST_MEM[CTX_LC_DYN_RW] = 1u32;
+            FAST_MEM[CTX_LC_DYN_HITS] = 1u32;
+            LAST_LC_MASK = 0xFFu8;
+            return;
+        }
+    }
+
+    LAST_LC_MASK = cur;
+    let d_rd_base: u32 = if !lc_rd { rom } else if lc_b2 { lc_hi } else { lc_b1 };
+    let d_wr_base: u32 = if !lc_wr { dummy_wr } else if lc_b2 { lc_hi } else { lc_b1 };
+    let d_wr_step: u32 = if lc_wr { 0x0100u32 } else { 0u32 };
+    let d_pc_delta: u32 = 0xD000u32 -% d_rd_base;
+    let rd_d0_ptr: u32 = addr_of(FAST_MEM[RD_TBL_OFF +% 0xD0u16]) as u32;
+    let d_cnt: u32 = 3u32; // 4 x 4 = 16 pages ($D0-$DF)
+    unsafe {
+        asm!(
+            "
+            lea     1024(a0), a1
+            lea     2048(a0), a2
+            move.l  #$00000100, d5
+__slc_d_lp:
+            move.l  d0, (a0)+
+            move.l  d1, (a1)+
+            move.l  d2, (a2)+
+            add.l   d5, d0
+            add.l   d3, d1
+            move.l  d0, (a0)+
+            move.l  d1, (a1)+
+            move.l  d2, (a2)+
+            add.l   d5, d0
+            add.l   d3, d1
+            move.l  d0, (a0)+
+            move.l  d1, (a1)+
+            move.l  d2, (a2)+
+            add.l   d5, d0
+            add.l   d3, d1
+            move.l  d0, (a0)+
+            move.l  d1, (a1)+
+            move.l  d2, (a2)+
+            add.l   d5, d0
+            add.l   d3, d1
+            dbra    d4, __slc_d_lp
+            ",
+            in("a0") rd_d0_ptr,
+            in("d0") d_rd_base,
+            in("d1") d_wr_base,
+            in("d2") d_pc_delta,
+            in("d3") d_wr_step,
+            in("d4") d_cnt,
+            clobbers(d0, d1, d4, d5, a0, a1, a2)
+        );
+    }
+
+    if likely((diff & !4u8) == 0u8) {
+        return;
+    }
+
+    // Read/write enable (or altzp) changed: also update 32 pages $E0-$FF + $FC WAIT hook.
+    let e_rd_raw: u32 = if lc_rd { lc_hi } else { rom };
+    let e_rd_base: u32 = e_rd_raw +% 0x1000u32;
+    let e_wr_base: u32 = if lc_wr { lc_hi +% 0x1000u32 } else { dummy_wr };
+    let e_pc_delta: u32 = 0xD000u32 -% e_rd_raw;
+    let rd_e0_ptr: u32 = addr_of(FAST_MEM[RD_TBL_OFF +% 0xE0u16]) as u32;
+    let e_cnt: u32 = 7u32; // 8 x 4 = 32 pages ($E0-$FF)
+    unsafe {
+        asm!(
+            "
+            lea     1024(a0), a1
+            lea     2048(a0), a2
+            move.l  #$00000100, d5
+__slc_e_lp:
+            move.l  d0, (a0)+
+            move.l  d1, (a1)+
+            move.l  d2, (a2)+
+            add.l   d5, d0
+            add.l   d3, d1
+            move.l  d0, (a0)+
+            move.l  d1, (a1)+
+            move.l  d2, (a2)+
+            add.l   d5, d0
+            add.l   d3, d1
+            move.l  d0, (a0)+
+            move.l  d1, (a1)+
+            move.l  d2, (a2)+
+            add.l   d5, d0
+            add.l   d3, d1
+            move.l  d0, (a0)+
+            move.l  d1, (a1)+
+            move.l  d2, (a2)+
+            add.l   d5, d0
+            add.l   d3, d1
+            dbra    d4, __slc_e_lp
+            ",
+            in("a0") rd_e0_ptr,
+            in("d0") e_rd_base,
+            in("d1") e_wr_base,
+            in("d2") e_pc_delta,
+            in("d3") d_wr_step,
+            in("d4") e_cnt,
+            clobbers(d0, d1, d4, d5, a0, a1, a2)
+        );
+    }
+
+    if !lc_rd && (cur & 16u8) != 0u8 {
+        FAST_MEM[PC_TBL_OFF +% 0xFCu16] = 0u32;
+        FAST_MEM[CTX_WAIT_PHYS_PC] = rom +% 0x2CA8u32;
+    } else {
+        FAST_MEM[CTX_WAIT_PHYS_PC] = 0u32;
+    }
+}
 
 pub fn flush_fast_c0ec() {
     if FAST_MEM[CTX_C0EC_PTR] != 0u32 {
@@ -82,6 +283,11 @@ pub fn sync_ctx(mmu: &Mmu) {
     FAST_MEM[CTX_FLASH_ROWS] = mmu.flash_rows_ptr();
     FAST_MEM[CTX_PB_BITS] = mmu.pb_bits_ptr();
     FAST_MEM[CTX_AUDIO_MODE] = audio_x68k::audio_mode_ptr();
+    FAST_MEM[CTX_PADDLE_THRESH] = mmu.paddle_thresh_ptr();
+    FAST_MEM[CTX_LC_BANK2_PTR] = mmu.lc_bank2_ptr();
+    FAST_MEM[CTX_LC_DYN_RW] = 0u32;
+    FAST_MEM[CTX_LC_DYN_HITS] = 0u32;
+    LC_BANK_FLIPS = 0u16;
 
     FAST_MEM[RD_TBL_OFF] = zp_base;
     FAST_MEM[RD_TBL_OFF +% 1u16] = zp_base +% 0x0100u32;
@@ -203,11 +409,30 @@ pub fn sync_ctx(mmu: &Mmu) {
     } else {
         FAST_MEM[CTX_WAIT_PHYS_PC] = 0u32;
     }
+    FAST_MEM[CTX_LC_B2_BASE] = lc_hi +% 0x3000u32;
+    FAST_MEM[CTX_LC_B1_BASE] = lc_b1 +% 0x3000u32;
+    LAST_LC_MASK = current_lc_mask(mmu);
+}
+
+// Per-VSYNC housekeeping: resets LC flip counter and automatically restores direct $D0-$DF
+// page tables as soon as rapid $C083/$C08B bank thrashing stops.
+pub fn on_vsync_lc(mmu: &Mmu) {
+    LC_BANK_FLIPS = 0u16;
+    if unlikely(FAST_MEM[CTX_LC_DYN_RW] != 0u32) {
+        if FAST_MEM[CTX_LC_DYN_HITS] == 0u32 {
+            sync_lc_only(mmu);
+        } else {
+            FAST_MEM[CTX_LC_DYN_HITS] = 0u32;
+        }
+    }
 }
 
 #[export("__fn_cpu6502_m68k__bridge_recalc_pc")]
 pub fn bridge_recalc_pc(virt_pc: u16) -> u32 {
     let page: u16 = virt_pc >> 8u16;
+    if unlikely(page >= 0xD0u16 && page < 0xE0u16 && FAST_MEM[CTX_LC_DYN_RW] != 0u32) {
+        sync_lc_only(&super::MMU);
+    }
     let lo: u32 = (virt_pc & 0x00FFu16) as u32;
     let entry: u32 = FAST_MEM[RD_TBL_OFF +% page];
     let phys: u32 = if (entry & SLOW_BIT) == 0u32 {
@@ -219,10 +444,18 @@ pub fn bridge_recalc_pc(virt_pc: u16) -> u32 {
     phys
 }
 
+#[hot]
 #[export("__fn_cpu6502_m68k__bridge_slow_read")]
 pub fn bridge_slow_read(addr: u16, now_cycle: u32) -> u8 {
-    flush_fast_c0ec();
-    if likely(addr == 0xC0ECu16) {
+    if unlikely(FAST_MEM[CTX_C0EC_PTR] != 0u32) {
+        flush_fast_c0ec();
+    }
+    if unlikely(addr >= 0xC080u16 && addr <= 0xC08Fu16) {
+        super::MMU.access_lc((addr & 0x00FFu16) as u8, false);
+        sync_lc_only(&super::MMU);
+        return 0u8;
+    }
+    if unlikely(addr == 0xC0ECu16) {
         let v: u8 = disk2::slot6_read_c0ec(now_cycle);
         let ptr: u32 = disk2::slot6_c0ec_track_ptr();
         if ptr != 0u32 {
@@ -234,26 +467,39 @@ pub fn bridge_slow_read(addr: u16, now_cycle: u32) -> u8 {
         return v;
     }
     super::MMU.set_disk_cycle(now_cycle);
-    let v: u8 = super::MMU.read_u8(addr);
-    // Only resync CPU page tables on LC switches ($C080-$C08F) or PAGE2/HIRES ($C054-$C057) when 80STORE is active.
-    if (addr >= 0xC080u16 && addr <= 0xC08Fu16)
-        || (super::MMU.is_store80() && addr >= 0xC054u16 && addr <= 0xC057u16)
-    {
+    let v: u8 = if likely((addr & 0xFF00u16) == 0xC000u16) {
+        super::MMU.read_io((addr & 0x00FFu16) as u8)
+    } else {
+        super::MMU.read_u8(addr)
+    };
+    if unlikely(super::MMU.is_store80() && addr >= 0xC054u16 && addr <= 0xC057u16) {
         sync_ctx(&super::MMU);
     }
     v
 }
 
+#[hot]
 #[export("__fn_cpu6502_m68k__bridge_slow_write")]
 pub fn bridge_slow_write(addr: u16, val: u8, now_cycle: u32) {
-    flush_fast_c0ec();
+    if unlikely(FAST_MEM[CTX_C0EC_PTR] != 0u32) {
+        flush_fast_c0ec();
+    }
+    if unlikely(addr >= 0xC080u16 && addr <= 0xC08Fu16) {
+        super::MMU.access_lc((addr & 0x00FFu16) as u8, true);
+        sync_lc_only(&super::MMU);
+        return;
+    }
     super::MMU.set_disk_cycle(now_cycle);
-    super::MMU.write_u8(addr, val);
+    if likely((addr & 0xFF00u16) == 0xC000u16) {
+        super::MMU.write_io((addr & 0x00FFu16) as u8, val);
+    } else {
+        super::MMU.write_u8(addr, val);
+    }
     // Skip expensive sync_ctx on keyboard strobe ($C010), speaker ($C030), and non-80STORE display flips.
-    if (addr >= 0xC000u16 && addr <= 0xC009u16)
-        || (addr >= 0xC080u16 && addr <= 0xC08Fu16)
-        || (super::MMU.is_store80() && addr >= 0xC054u16 && addr <= 0xC057u16)
-    {
+    if unlikely(
+        (addr >= 0xC000u16 && addr <= 0xC009u16)
+            || (super::MMU.is_store80() && addr >= 0xC054u16 && addr <= 0xC057u16),
+    ) {
         sync_ctx(&super::MMU);
     }
 }
@@ -321,8 +567,13 @@ pub fn bridge_bcd_sbc(a: u8, val: u8, p: u8) -> u16 {
     ((np as u16) << 8u16) | (na as u16)
 }
 
+pub fn reset_paddle_trig() {
+    FAST_MEM[CTX_PADDLE_TRIG] = 0xFFFF_0000u32;
+}
+
 pub fn init_fast_core(cpu: &mut Cpu6502, mmu: &Mmu) {
     FAST_MEM[CTX_CPU_PTR] = addr_of(*cpu) as u32;
+    FAST_MEM[CTX_PADDLE_TRIG] = 0xFFFF_0000u32;
     sync_ctx(mmu);
 }
 
@@ -345,6 +596,8 @@ pub fn run_slice_fast(cpu: &mut Cpu6502, mmu: &mut Mmu, budget: i16) -> u16 {
             ext.l   d1
             add.l   d1, d0
             move.l  d0, -48(a4)
+            sub.l   2060(a5), d0
+            move.l  d0, 2064(a5)
             moveq   #0, d2
             move.b  8(a1), d2
             moveq   #0, d3
@@ -3138,6 +3391,8 @@ __op_10_bpl:
             tst.w   d5
             bmi.s   __br_bpl_nt
             move.b  (a0)+, d0
+            cmpi.b  #$FB, d0
+            beq.s   __br_bpl_fb_tramp
             ext.w   d0
             move.w  a0, d1
             adda.w  d0, a0
@@ -3162,6 +3417,8 @@ __br_bpl_nt:
             add.w   d0, d0
             move.w  (a6, d0.w), d0
             jmp     (a6, d0.w)
+__br_bpl_fb_tramp:
+            bra     __cold_bpl_fb
 
 __op_30_bmi:
             tst.w   d5
@@ -3641,30 +3898,86 @@ __c65_rd_16:
 
 __c65_rd_slow:
             cmpi.w  #$C0EC, d0
-            beq.s   __c65_rd_c0ec
+            beq     __c65_rd_c0ec
+            cmpi.w  #$C080, d0
+            bcc     __c65_rd_hi_io
+            cmpi.w  #$C060, d0
+            bcs     __c65_rd_lo_io
+            cmpi.w  #$C070, d0
+            beq     __c65_rd_c070
+            move.w  d0, d1
+            andi.w  #$FFF7, d1
+            subi.w  #$C064, d1
+            bcs     __c65_rd_pb
+            cmpi.w  #3, d1
+            bhi     __c65_rd_bridge
+            add.w   d1, d1
+            add.w   d1, d1
+            movea.l 2056(a5), a1
+            movea.l (a1, d1.w), a1
+            move.w  d7, d1
+            ext.l   d1
+            neg.l   d1
+            add.l   2064(a5), d1
+            cmpa.l  d1, a1
+            bls     __c65_rd_zero
+            move.l  #$00000080, d1
+            rts
+__c65_rd_hi_io:
+            cmpi.w  #$D000, d0
+            bcc.s   __c65_rd_lc_d0
+            tst.l   2084(a5)
+            beq     __c65_rd_bridge
+            cmpi.w  #$C083, d0
+            beq.s   __c65_rd_c083
+            cmpi.w  #$C08B, d0
+            bne     __c65_rd_bridge
+            move.l  2080(a5), d1
+            move.l  d1, 2068(a5)
+            move.l  d1, 2072(a5)
+            movea.l 2088(a5), a1
+            clr.b   (a1)
+            addq.l  #1, 2092(a5)
+            moveq   #0, d1
+            rts
+__c65_rd_c083:
+            move.l  2076(a5), d1
+            move.l  d1, 2068(a5)
+            move.l  d1, 2072(a5)
+            movea.l 2088(a5), a1
+            move.b  #1, (a1)
+            addq.l  #1, 2092(a5)
+            moveq   #0, d1
+            rts
+__c65_rd_lc_d0:
+            movea.l 2068(a5), a1
+            moveq   #0, d1
+            move.b  0(a1, d0.w), d1
+            rts
+__c65_rd_pb:
+            addq.w  #3, d1
+            bmi     __c65_rd_bridge
+            movea.l 2048(a5), a1
+            btst    d1, (a1)
+            beq.s   __c65_rd_zero
+            move.l  #$00000080, d1
+            rts
+__c65_rd_c070:
+            move.w  d7, d1
+            ext.l   d1
+            move.l  d1, 2064(a5)
+            neg.l   d1
+            add.l   -48(a4), d1
+            move.l  d1, 2060(a5)
+            moveq   #0, d1
+            rts
+__c65_rd_lo_io:
             cmpi.w  #$C000, d0
             beq.s   __c65_rd_c000
             cmpi.w  #$C030, d0
             bcs     __c65_rd_bridge
             cmpi.w  #$C040, d0
-            bcs.s   __c65_rd_c030
-            move.w  d0, d1
-            andi.w  #$FFF7, d1
-            cmpi.w  #$C061, d1
-            bcs     __c65_rd_bridge
-            cmpi.w  #$C063, d1
-            bhi     __c65_rd_bridge
-            movea.l 2048(a5), a1
-            subi.w  #$C061, d1
-            btst    d1, (a1)
-            beq.s   __c65_rd_zero
-            move.l  #$00000080, d1
-            rts
-__c65_rd_c000:
-            movea.l -40(a4), a1
-            moveq   #0, d1
-            move.b  (a1), d1
-            rts
+            bcc     __c65_rd_bridge
 __c65_rd_c030:
             movea.l 2052(a5), a1
             tst.b   (a1)
@@ -3673,13 +3986,18 @@ __c65_rd_c030:
             ext.l   d1
             neg.l   d1
             add.l   -48(a4), d1
-            movem.l d0/d2-d4/a0/a2-a6, -(sp)
+            movem.l d0/d2/a0/a2-a3/a5, -(sp)
             move.l  d1, d0
             movea.l -64(a4), a5
             jsr     __fn_audio_x68k__on_c030
-            movem.l (sp)+, d0/d2-d4/a0/a2-a6
+            movem.l (sp)+, d0/d2/a0/a2-a3/a5
 __c65_rd_zero:
             moveq   #0, d1
+            rts
+__c65_rd_c000:
+            movea.l -40(a4), a1
+            moveq   #0, d1
+            move.b  (a1), d1
             rts
 __c65_rd_c0ec:
             move.l  -36(a4), d1
@@ -3723,16 +4041,12 @@ __c65_rd_bridge:
             neg.l   d1
             add.l   -48(a4), d1
             andi.l  #$0000FFFF, d0
-            movem.l d0/d2-d4/a0/a2-a6, -(sp)
+            movem.l d0/d2/a0/a2-a3/a5, -(sp)
             movea.l -64(a4), a5
             jsr     __fn_cpu6502_m68k__bridge_slow_read
             moveq   #0, d1
             move.b  d0, d1
-            movem.l (sp)+, d0/d2-d4/a0/a2-a6
-            cmpi.w  #$C0EC, d0
-            beq.s   __c65_rd_ret
-            movea.l -60(a4), a2
-            movea.l -56(a4), a3
+            movem.l (sp)+, d0/d2/a0/a2-a3/a5
             cmpi.w  #$C080, d0
             bcs.s   __c65_rd_ret
             cmpi.w  #$C090, d0
@@ -3741,11 +4055,14 @@ __c65_rd_bridge:
             move.l  d1, -(sp)
             move.l  a0, d1
             add.l   -52(a4), d1
+            cmpi.w  #$D000, d1
+            bcs.s   __c65_rd_nopc
             moveq   #0, d0
             move.b  d1, d0
             lsr.w   #8, d1
             andi.l  #$000000FF, d1
             bsr     __c65_set_pc_hl
+__c65_rd_nopc:
             move.l  (sp)+, d1
             move.l  (sp)+, d0
 __c65_rd_ret:
@@ -3785,21 +4102,30 @@ __c65_wr_16_same:
 __c65_wr_16_io:
             move.l  (sp)+, d1
 __c65_wr_slow:
+            cmpi.w  #$D000, d0
+            bcc.s   __c65_wr_lc_d0
+            cmpi.w  #$C070, d0
+            beq     __c65_wr_c070
             cmpi.w  #$C030, d0
             bcs.s   __c65_wr_bridge
             cmpi.w  #$C040, d0
             bcs.s   __c65_wr_c030
+            bra.s   __c65_wr_bridge
+__c65_wr_lc_d0:
+            movea.l 2072(a5), a1
+            move.b  d1, 0(a1, d0.w)
+            rts
 __c65_wr_bridge:
             andi.l  #$0000FFFF, d0
             andi.l  #$000000FF, d1
-            movem.l d0-d4/a0/a2-a6, -(sp)
+            movem.l d0-d2/a0/a2-a3/a5, -(sp)
             move.w  d7, d2
             ext.l   d2
             neg.l   d2
             add.l   -48(a4), d2
             movea.l -64(a4), a5
             jsr     __fn_cpu6502_m68k__bridge_slow_write
-            movem.l (sp)+, d0-d4/a0/a2-a6
+            movem.l (sp)+, d0-d2/a0/a2-a3/a5
             cmpi.w  #$C000, d0
             bcs.s   __c65_wr_ret
             movea.l -60(a4), a2
@@ -3823,11 +4149,19 @@ __c65_wr_c030:
             ext.l   d1
             neg.l   d1
             add.l   -48(a4), d1
-            movem.l d0-d4/a0/a2-a6, -(sp)
+            movem.l d0-d2/a0/a2-a3/a5, -(sp)
             move.l  d1, d0
             movea.l -64(a4), a5
             jsr     __fn_audio_x68k__on_c030
-            movem.l (sp)+, d0-d4/a0/a2-a6
+            movem.l (sp)+, d0-d2/a0/a2-a3/a5
+            rts
+__c65_wr_c070:
+            move.w  d7, d1
+            ext.l   d1
+            move.l  d1, 2064(a5)
+            neg.l   d1
+            add.l   -48(a4), d1
+            move.l  d1, 2060(a5)
             rts
 
 ; Direct m68k video-dirty marking (~90c vs ~650c bridge_slow_write, ZERO movem/Aun call!).
@@ -4963,6 +5297,109 @@ __cold_wait_last:
             subi.w  #15, d7
             ble     __c65_exit
 __cold_wait_normal:
+            bra     __c65_next
+
+; Cycle-exact, slice-bounded macro-fusion for Disk II $C0EC spin-wait loops:
+;   BD 8C C0 10 FB  (LDA $C08C,X; BPL *-3, X=$60 -> $C0EC)
+;   B9 8C C0 10 FB  (LDA $C08C,Y; BPL *-3, Y=$60 -> $C0EC)
+;   AD EC C0 10 FB  (LDA $C0EC;   BPL *-3)
+; Fast-forwards 1..5 failed 7-cycle spin iterations when elapsed < 32 and delivers the ready nibble.
+__cold_bpl_fb:
+            move.w  a0, d1
+            subq.l  #5, a0
+            move.w  a0, d0
+            eor.w   d1, d0
+            andi.w  #$FF00, d0
+            bne.s   __cold_bpl_fb_cross
+            subq.w  #3, d7
+            ble     __c65_exit
+            move.l  -36(a4), d0
+            beq     __c65_next
+            move.b  (a0), d0
+            cmpi.b  #$BD, d0
+            beq.s   __bpl_fb_abx
+            cmpi.b  #$AD, d0
+            beq.s   __bpl_fb_abs
+            cmpi.b  #$B9, d0
+            bne     __c65_next
+            cmpi.b  #$C0, 2(a0)
+            bne     __c65_next
+            moveq   #0, d1
+            move.b  1(a0), d1
+            add.w   d4, d1
+            cmpi.w  #$00EC, d1
+            beq.s   __bpl_fb_c0ec
+            bra     __c65_next
+__cold_bpl_fb_cross:
+            bsr     __c65_br_page_cross
+            subq.w  #3, d7
+            ble     __c65_exit
+            bra     __c65_next
+__bpl_fb_abs:
+            cmpi.b  #$EC, 1(a0)
+            bne     __c65_next
+            cmpi.b  #$C0, 2(a0)
+            beq.s   __bpl_fb_c0ec
+            bra     __c65_next
+__bpl_fb_abx:
+            cmpi.b  #$C0, 2(a0)
+            bne     __c65_next
+            moveq   #0, d1
+            move.b  1(a0), d1
+            add.w   d3, d1
+            cmpi.w  #$00EC, d1
+            bne     __c65_next
+__bpl_fb_c0ec:
+            move.w  d7, d1
+            ext.l   d1
+            neg.l   d1
+            add.l   -48(a4), d1
+            sub.l   -32(a4), d1
+            cmpi.l  #32, d1
+            bcc     __c65_next
+            moveq   #7, d0
+            addq.w  #7, d1
+            cmpi.w  #32, d1
+            bcc.s   __bpl_fb_have_n
+            addq.w  #7, d0
+            addq.w  #7, d1
+            cmpi.w  #32, d1
+            bcc.s   __bpl_fb_have_n
+            addq.w  #7, d0
+            addq.w  #7, d1
+            cmpi.w  #32, d1
+            bcc.s   __bpl_fb_have_n
+            addq.w  #7, d0
+            addq.w  #7, d1
+            cmpi.w  #32, d1
+            bcc.s   __bpl_fb_have_n
+            addq.w  #7, d0
+__bpl_fb_have_n:
+            cmp.w   d7, d0
+            bge     __c65_next
+            sub.w   d0, d7
+            move.l  -28(a4), d1
+            addq.l  #1, d1
+            cmpi.l  #6656, d1
+            bcs.s   __bpl_fb_nowrap
+            moveq   #0, d1
+__bpl_fb_nowrap:
+            move.l  d1, -28(a4)
+            addi.l  #32, -32(a4)
+            move.l  #1, -24(a4)
+            movea.l -36(a4), a1
+            moveq   #0, d2
+            move.b  (a1, d1.w), d2
+            move.b  d2, d5
+            ext.w   d5
+            bpl.s   __bpl_fb_still_pos
+            addq.l  #5, a0
+            subq.w  #6, d7
+            ble     __c65_exit
+            bra     __c65_next
+__bpl_fb_still_pos:
+            addq.l  #3, a0
+            subq.w  #4, d7
             bra     __c65_next
 
 ; Cycle-exact, slice-bounded macro-fusion for short same-page backward BNE delay loops:
