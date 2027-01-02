@@ -656,12 +656,12 @@ __mmu_clr_ram_lp:
         self.sw.lc_bank2
     }
 
-    pub fn is_lc_prewrite(&self) -> bool {
-        self.sw.lc_prewrite
+    pub fn set_lc_bank2(&mut self, b2: bool) {
+        self.sw.lc_bank2 = b2;
     }
 
-    pub fn lc_bank2_ptr(&self) -> u32 {
-        addr_of(self.sw.lc_bank2) as u32
+    pub fn is_lc_prewrite(&self) -> bool {
+        self.sw.lc_prewrite
     }
 
     // Slot 6 Disk II Boot ROM ($C600-$C6FF) stays active across mid-game disk ejects and is

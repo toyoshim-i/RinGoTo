@@ -107,6 +107,7 @@ fn sync_lc_only(mmu: &Mmu) {
     let was_dyn: bool = FAST_MEM[CTX_LC_DYN_RW] != 0u32;
     if was_dyn {
         FAST_MEM[CTX_LC_DYN_RW] = 0u32;
+        FAST_MEM[RD_TBL_OFF +% 0xC0u16] = SLOW_BIT;
         LAST_LC_MASK = 0xFFu8;
     }
     let cur: u8 = current_lc_mask(mmu);
@@ -138,9 +139,15 @@ fn sync_lc_only(mmu: &Mmu) {
             FAST_MEM[CTX_LC_B1_BASE] = b1_adj;
             FAST_MEM[CTX_LC_RD_BASE] = cur_adj;
             FAST_MEM[CTX_LC_WR_BASE] = cur_adj;
+            // Tag $C0 with bit 30 ($C0000000) while dynamic LC is active so `lsl.l #1, d1` in
+            // cold read stubs distinguishes:
+            //   $80000000 (normal I/O)        -> 0          (Z=1, N=0, V=0; ble taken)
+            //   $C0000000 ($C0 + dyn LC on)   -> $80000000  (Z=0, N=1, V=0; bmi & ble taken)
+            //   $80006800..6F80 ($D0..$DF)    -> $D000..DF00 (Z=0, N=0, V=0; ble NOT taken)
+            FAST_MEM[RD_TBL_OFF +% 0xC0u16] = 0xC000_0000u32;
             let mut p: u16 = 0xD0u16;
             while p < 0xE0u16 {
-                FAST_MEM[RD_TBL_OFF +% p] = SLOW_BIT;
+                FAST_MEM[RD_TBL_OFF +% p] = SLOW_BIT | ((p as u32) << 7u32);
                 FAST_MEM[WR_TBL_OFF +% p] = SLOW_BIT;
                 FAST_MEM[PC_TBL_OFF +% p] = 0u32;
                 p = p +% 1u16;
@@ -284,7 +291,7 @@ pub fn sync_ctx(mmu: &Mmu) {
     FAST_MEM[CTX_PB_BITS] = mmu.pb_bits_ptr();
     FAST_MEM[CTX_AUDIO_MODE] = audio_x68k::audio_mode_ptr();
     FAST_MEM[CTX_PADDLE_THRESH] = mmu.paddle_thresh_ptr();
-    FAST_MEM[CTX_LC_BANK2_PTR] = mmu.lc_bank2_ptr();
+    FAST_MEM[CTX_LC_BANK2_PTR] = 0u32;
     FAST_MEM[CTX_LC_DYN_RW] = 0u32;
     FAST_MEM[CTX_LC_DYN_HITS] = 0u32;
     LC_BANK_FLIPS = 0u16;
@@ -414,12 +421,22 @@ pub fn sync_ctx(mmu: &Mmu) {
     LAST_LC_MASK = current_lc_mask(mmu);
 }
 
+// Lazily mirror dynamic $C083/$C08B bank selection back into MMU.sw.lc_bank2 before
+// any Aun-side MMU read/switch or between CPU slices.
+#[inline]
+fn sync_dyn_lc_bank2(mmu: &mut Mmu) {
+    if unlikely(FAST_MEM[CTX_LC_DYN_RW] != 0u32) {
+        mmu.set_lc_bank2(FAST_MEM[CTX_LC_RD_BASE] == FAST_MEM[CTX_LC_B2_BASE]);
+    }
+}
+
 // Per-VSYNC housekeeping: resets LC flip counter and automatically restores direct $D0-$DF
 // page tables as soon as rapid $C083/$C08B bank thrashing stops.
-pub fn on_vsync_lc(mmu: &Mmu) {
+pub fn on_vsync_lc(mmu: &mut Mmu) {
     LC_BANK_FLIPS = 0u16;
     if unlikely(FAST_MEM[CTX_LC_DYN_RW] != 0u32) {
         if FAST_MEM[CTX_LC_DYN_HITS] == 0u32 {
+            sync_dyn_lc_bank2(mmu);
             sync_lc_only(mmu);
         } else {
             FAST_MEM[CTX_LC_DYN_HITS] = 0u32;
@@ -431,6 +448,7 @@ pub fn on_vsync_lc(mmu: &Mmu) {
 pub fn bridge_recalc_pc(virt_pc: u16) -> u32 {
     let page: u16 = virt_pc >> 8u16;
     if unlikely(page >= 0xD0u16 && page < 0xE0u16 && FAST_MEM[CTX_LC_DYN_RW] != 0u32) {
+        sync_dyn_lc_bank2(&mut super::MMU);
         sync_lc_only(&super::MMU);
     }
     let lo: u32 = (virt_pc & 0x00FFu16) as u32;
@@ -447,6 +465,7 @@ pub fn bridge_recalc_pc(virt_pc: u16) -> u32 {
 #[hot]
 #[export("__fn_cpu6502_m68k__bridge_slow_read")]
 pub fn bridge_slow_read(addr: u16, now_cycle: u32) -> u8 {
+    sync_dyn_lc_bank2(&mut super::MMU);
     if unlikely(FAST_MEM[CTX_C0EC_PTR] != 0u32) {
         flush_fast_c0ec();
     }
@@ -481,6 +500,7 @@ pub fn bridge_slow_read(addr: u16, now_cycle: u32) -> u8 {
 #[hot]
 #[export("__fn_cpu6502_m68k__bridge_slow_write")]
 pub fn bridge_slow_write(addr: u16, val: u8, now_cycle: u32) {
+    sync_dyn_lc_bank2(&mut super::MMU);
     if unlikely(FAST_MEM[CTX_C0EC_PTR] != 0u32) {
         flush_fast_c0ec();
     }
@@ -3932,21 +3952,13 @@ __c65_rd_hi_io:
             beq.s   __c65_rd_c083
             cmpi.w  #$C08B, d0
             bne     __c65_rd_bridge
-            move.l  2080(a5), d1
-            move.l  d1, 2068(a5)
-            move.l  d1, 2072(a5)
-            movea.l 2088(a5), a1
-            clr.b   (a1)
-            addq.l  #1, 2092(a5)
+            move.l  2080(a5), 2068(a5)
+            st      2092(a5)
             moveq   #0, d1
             rts
 __c65_rd_c083:
-            move.l  2076(a5), d1
-            move.l  d1, 2068(a5)
-            move.l  d1, 2072(a5)
-            movea.l 2088(a5), a1
-            move.b  #1, (a1)
-            addq.l  #1, 2092(a5)
+            move.l  2076(a5), 2068(a5)
+            st      2092(a5)
             moveq   #0, d1
             rts
 __c65_rd_lc_d0:
@@ -4112,7 +4124,7 @@ __c65_wr_slow:
             bcs.s   __c65_wr_c030
             bra.s   __c65_wr_bridge
 __c65_wr_lc_d0:
-            movea.l 2072(a5), a1
+            movea.l 2068(a5), a1
             move.b  d1, 0(a1, d0.w)
             rts
 __c65_wr_bridge:
@@ -4164,46 +4176,35 @@ __c65_wr_c070:
             move.l  d1, 2060(a5)
             rts
 
-; Direct m68k video-dirty marking (~90c vs ~650c bridge_slow_write, ZERO movem/Aun call!).
+; Direct m68k video-dirty marking with 256B (group*8, col) + 64B HIRES-Y LUTs.
 ; Input: d0.w = Apple II Main RAM video addr ($0400-$07FF or $2000-$5FFF), d1.b = written byte.
 __c65_mark_vid_dirty:
             movem.l d2-d3, -(sp)
             move.w  d0, d2
             andi.w  #$007F, d2
-            cmpi.w  #120, d2
-            bcc     __mvd_done
+            add.w   d2, d2
+            lea     __mvd_lut(pc), a1
             moveq   #0, d3
-            cmpi.w  #40, d2
-            bcs.s   __mvd_g0
-            subi.w  #40, d2
-            addq.w  #8, d3
-            cmpi.w  #40, d2
-            bcs.s   __mvd_g0
-            subi.w  #40, d2
-            addq.w  #8, d3
-__mvd_g0:
-            ; d2.w = col (0..39), d3.w = group*8 (0/8/16)
-            lsr.w   #7, d0
-            move.w  d0, -(sp)
-            andi.w  #$0007, d0
-            add.w   d0, d3            ; d3.w = text_row (0..23)
-            move.w  (sp)+, d0
-            lsr.w   #3, d0            ; d0 = addr >> 10 (1=TEXT, 8..15=HIRES1, 16..23=HIRES2)
-            cmpi.w  #8, d0
+            move.b  (a1, d2.w), d3    ; group*8 (0/8/16) or $FF (screen hole)
+            bmi     __mvd_done
+            move.b  1(a1, d2.w), d2   ; d2.w = col (0..39); upper byte is already 0
+            cmpi.w  #$2000, d0
             bcs.s   __mvd_text
-            ; --- HIRES ($2000-$5FFF) ---
+            ; --- HIRES ($2000-$5FFF): d1 is free scratch ---
+            lsl.w   #3, d3            ; group*64 (0/64/128)
+            lsr.w   #7, d0            ; bits 5..0 = y64 idx, bit 7 = HIRES1(0)/HIRES2(1)
+            move.w  d0, d1
+            andi.w  #$003F, d1
+            lea     __mvd_y64(pc), a1
+            add.b   (a1, d1.w), d3    ; d3.w = y (0..191), no carry from low byte
             movea.l -16(a4), a1       ; DIRTY_HIRES1_MAIN
-            cmpi.w  #16, d0
-            bcs.s   __mvd_h1
+            btst    #7, d0
+            beq.s   __mvd_h1
             movea.l -12(a4), a1       ; DIRTY_HIRES2_MAIN
 __mvd_h1:
-            andi.w  #$0007, d0        ; scanline (0..7)
-            lsl.w   #3, d3
-            or.w    d0, d3            ; d3.w = y (0..191)
             move.w  d3, d0
-            lsr.w   #5, d0            ; word = y >> 5 (0..5)
-            add.w   d0, d0
-            add.w   d0, d0            ; word * 4
+            lsr.w   #3, d0            ; (y >> 5) * 4 == (y >> 3) & $1C
+            andi.w  #$001C, d0
             move.l  (a1, d0.w), d1
             btst    d3, d1
             bne.s   __mvd_h_set
@@ -4226,6 +4227,9 @@ __mvd_h_max:
             movem.l (sp)+, d2-d3
             rts
 __mvd_text:
+            lsr.w   #7, d0
+            andi.w  #$0007, d0
+            add.w   d0, d3            ; d3.w = text_row (0..23)
             andi.b  #$C0, d1
             cmpi.b  #$40, d1
             bne.s   __mvd_t_nf
@@ -4255,6 +4259,34 @@ __mvd_t_max:
 __mvd_done:
             movem.l (sp)+, d2-d3
             rts
+
+            .align  2
+__mvd_y64:
+            .byte   0,8,16,24,32,40,48,56
+            .byte   1,9,17,25,33,41,49,57
+            .byte   2,10,18,26,34,42,50,58
+            .byte   3,11,19,27,35,43,51,59
+            .byte   4,12,20,28,36,44,52,60
+            .byte   5,13,21,29,37,45,53,61
+            .byte   6,14,22,30,38,46,54,62
+            .byte   7,15,23,31,39,47,55,63
+__mvd_lut:
+            .word   $0000,$0001,$0002,$0003,$0004,$0005,$0006,$0007
+            .word   $0008,$0009,$000A,$000B,$000C,$000D,$000E,$000F
+            .word   $0010,$0011,$0012,$0013,$0014,$0015,$0016,$0017
+            .word   $0018,$0019,$001A,$001B,$001C,$001D,$001E,$001F
+            .word   $0020,$0021,$0022,$0023,$0024,$0025,$0026,$0027
+            .word   $0800,$0801,$0802,$0803,$0804,$0805,$0806,$0807
+            .word   $0808,$0809,$080A,$080B,$080C,$080D,$080E,$080F
+            .word   $0810,$0811,$0812,$0813,$0814,$0815,$0816,$0817
+            .word   $0818,$0819,$081A,$081B,$081C,$081D,$081E,$081F
+            .word   $0820,$0821,$0822,$0823,$0824,$0825,$0826,$0827
+            .word   $1000,$1001,$1002,$1003,$1004,$1005,$1006,$1007
+            .word   $1008,$1009,$100A,$100B,$100C,$100D,$100E,$100F
+            .word   $1010,$1011,$1012,$1013,$1014,$1015,$1016,$1017
+            .word   $1018,$1019,$101A,$101B,$101C,$101D,$101E,$101F
+            .word   $1020,$1021,$1022,$1023,$1024,$1025,$1026,$1027
+            .word   $FFFF,$FFFF,$FFFF,$FFFF,$FFFF,$FFFF,$FFFF,$FFFF
 
 ; Pack full 6502 P byte: d6 has bit7=D, bit2=I, bit1=V, bit0=C; d5 has lazy N,Z
 __c65_pack_p:
@@ -4343,6 +4375,13 @@ __c65_sbc_bcd:
             bra     __c65_unpack_p
 
 __cold_la:
+            lsl.l   #1, d1
+            ble.s   __cold_la_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d2
+            bra     __ret_la
+__cold_la_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             lsl.w   #8, d1
@@ -4352,6 +4391,13 @@ __cold_la:
             bra     __ret_la
 
 __cold_lax:
+            lsl.l   #1, d1
+            ble.s   __cold_lax_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d2
+            bra     __ret_lax
+__cold_lax_io:
             moveq   #0, d0
             move.b  -2(a0), d0
             moveq   #0, d1
@@ -4364,6 +4410,13 @@ __cold_lax:
             bra     __ret_lax
 
 __cold_lay:
+            lsl.l   #1, d1
+            ble.s   __cold_lay_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d2
+            bra     __ret_lay
+__cold_lay_io:
             moveq   #0, d0
             move.b  -2(a0), d0
             moveq   #0, d1
@@ -4376,6 +4429,13 @@ __cold_lay:
             bra     __ret_lay
 
 __cold_linx:
+            lsl.l   #1, d1
+            ble.s   __cold_linx_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d2
+            bra     __ret_linx
+__cold_linx_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             add.b   d3, d1
@@ -4390,6 +4450,13 @@ __cold_linx:
             bra     __ret_linx
 
 __cold_liny:
+            lsl.l   #1, d1
+            ble.s   __cold_liny_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d2
+            bra     __ret_liny
+__cold_liny_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             moveq   #0, d0
@@ -4404,6 +4471,13 @@ __cold_liny:
             bra     __ret_liny
 
 __cold_lxa:
+            lsl.l   #1, d1
+            ble.s   __cold_lxa_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d3
+            bra     __ret_lxa
+__cold_lxa_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             lsl.w   #8, d1
@@ -4413,6 +4487,13 @@ __cold_lxa:
             bra     __ret_lxa
 
 __cold_lxay:
+            lsl.l   #1, d1
+            ble.s   __cold_lxay_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d3
+            bra     __ret_lxay
+__cold_lxay_io:
             moveq   #0, d0
             move.b  -2(a0), d0
             moveq   #0, d1
@@ -4425,6 +4506,13 @@ __cold_lxay:
             bra     __ret_lxay
 
 __cold_lya:
+            lsl.l   #1, d1
+            ble.s   __cold_lya_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d4
+            bra     __ret_lya
+__cold_lya_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             lsl.w   #8, d1
@@ -4434,6 +4522,13 @@ __cold_lya:
             bra     __ret_lya
 
 __cold_lyax:
+            lsl.l   #1, d1
+            ble.s   __cold_lyax_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d4
+            bra     __ret_lyax
+__cold_lyax_io:
             moveq   #0, d0
             move.b  -2(a0), d0
             moveq   #0, d1
@@ -4646,6 +4741,13 @@ __io_sya:
             bra     __ret_sya
 
 __cold_anda:
+            lsl.l   #1, d1
+            ble.s   __cold_anda_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            and.b   0(a1, d0.w), d2
+            bra     __ret_anda
+__cold_anda_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             lsl.w   #8, d1
@@ -4655,6 +4757,13 @@ __cold_anda:
             bra     __ret_anda
 
 __cold_andx:
+            lsl.l   #1, d1
+            ble.s   __cold_andx_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            and.b   0(a1, d0.w), d2
+            bra     __ret_andx
+__cold_andx_io:
             moveq   #0, d0
             move.b  -2(a0), d0
             moveq   #0, d1
@@ -4667,6 +4776,13 @@ __cold_andx:
             bra     __ret_andx
 
 __cold_andy:
+            lsl.l   #1, d1
+            ble.s   __cold_andy_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            and.b   0(a1, d0.w), d2
+            bra     __ret_andy
+__cold_andy_io:
             moveq   #0, d0
             move.b  -2(a0), d0
             moveq   #0, d1
@@ -4679,6 +4795,13 @@ __cold_andy:
             bra     __ret_andy
 
 __cold_andix:
+            lsl.l   #1, d1
+            ble.s   __cold_andix_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_andix
+__cold_andix_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             add.b   d3, d1
@@ -4692,6 +4815,13 @@ __cold_andix:
             bra     __ret_andix
 
 __cold_andiy:
+            lsl.l   #1, d1
+            ble.s   __cold_andiy_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            and.b   0(a1, d0.w), d2
+            bra     __ret_andiy
+__cold_andiy_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             moveq   #0, d0
@@ -4706,6 +4836,13 @@ __cold_andiy:
             bra     __ret_andiy
 
 __cold_oraa:
+            lsl.l   #1, d1
+            ble.s   __cold_oraa_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            or.b    0(a1, d0.w), d2
+            bra     __ret_oraa
+__cold_oraa_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             lsl.w   #8, d1
@@ -4715,6 +4852,13 @@ __cold_oraa:
             bra     __ret_oraa
 
 __cold_orax:
+            lsl.l   #1, d1
+            ble.s   __cold_orax_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            or.b    0(a1, d0.w), d2
+            bra     __ret_orax
+__cold_orax_io:
             moveq   #0, d0
             move.b  -2(a0), d0
             moveq   #0, d1
@@ -4727,6 +4871,13 @@ __cold_orax:
             bra     __ret_orax
 
 __cold_oray:
+            lsl.l   #1, d1
+            ble.s   __cold_oray_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            or.b    0(a1, d0.w), d2
+            bra     __ret_oray
+__cold_oray_io:
             moveq   #0, d0
             move.b  -2(a0), d0
             moveq   #0, d1
@@ -4739,6 +4890,13 @@ __cold_oray:
             bra     __ret_oray
 
 __cold_oraix:
+            lsl.l   #1, d1
+            ble.s   __cold_oraix_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_oraix
+__cold_oraix_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             add.b   d3, d1
@@ -4752,6 +4910,13 @@ __cold_oraix:
             bra     __ret_oraix
 
 __cold_oraiy:
+            lsl.l   #1, d1
+            ble.s   __cold_oraiy_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            or.b    0(a1, d0.w), d2
+            bra     __ret_oraiy
+__cold_oraiy_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             moveq   #0, d0
@@ -4766,6 +4931,13 @@ __cold_oraiy:
             bra     __ret_oraiy
 
 __cold_eora:
+            lsl.l   #1, d1
+            ble.s   __cold_eora_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_eora
+__cold_eora_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             lsl.w   #8, d1
@@ -4774,6 +4946,13 @@ __cold_eora:
             bra     __ret_eora
 
 __cold_eorx:
+            lsl.l   #1, d1
+            ble.s   __cold_eorx_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_eorx
+__cold_eorx_io:
             moveq   #0, d0
             move.b  -2(a0), d0
             moveq   #0, d1
@@ -4785,6 +4964,13 @@ __cold_eorx:
             bra     __ret_eorx
 
 __cold_eory:
+            lsl.l   #1, d1
+            ble.s   __cold_eory_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_eory
+__cold_eory_io:
             moveq   #0, d0
             move.b  -2(a0), d0
             moveq   #0, d1
@@ -4796,6 +4982,13 @@ __cold_eory:
             bra     __ret_eory
 
 __cold_eorix:
+            lsl.l   #1, d1
+            ble.s   __cold_eorix_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_eorix
+__cold_eorix_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             add.b   d3, d1
@@ -4809,6 +5002,13 @@ __cold_eorix:
             bra     __ret_eorix
 
 __cold_eoriy:
+            lsl.l   #1, d1
+            ble.s   __cold_eoriy_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_eoriy
+__cold_eoriy_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             moveq   #0, d0
@@ -4822,6 +5022,59 @@ __cold_eoriy:
             bra     __ret_eoriy
 
 __cold_ba:
+            lsl.l   #1, d1
+            bmi.s   __cold_ba_dyn
+            beq     __cold_ba_slow
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_ba
+__cold_ba_dyn:
+            ; Page $C0 AND CTX_LC_DYN_RW == 1 guaranteed by $C0000000 tag!
+            cmpi.b  #$83, d0
+            beq.s   __cold_ba_c083
+            cmpi.b  #$8B, d0
+            bne     __cold_ba_slow
+            move.l  2080(a5), 2068(a5)
+            st      2092(a5)
+            ; Fuse paired `BIT $C08B; BIT $C08B` ($2C $8B $C0) when staying inside the 256B page
+            cmpi.b  #$2C, (a0)
+            bne.s   __cold_ba_lc_ret
+            move.l  a0, d1
+            cmpi.b  #$FD, d1
+            bcc.s   __cold_ba_lc_ret
+            cmpi.b  #$8B, 1(a0)
+            bne.s   __cold_ba_lc_ret
+            cmpi.b  #$C0, 2(a0)
+            bne.s   __cold_ba_lc_ret
+            addq.l  #3, a0
+            subq.w  #4, d7
+            bra.s   __cold_ba_lc_ret
+__cold_ba_c083:
+            move.l  2076(a5), 2068(a5)
+            st      2092(a5)
+            ; Fuse paired `BIT $C083; BIT $C083` ($2C $83 $C0) when staying inside the 256B page
+            cmpi.b  #$2C, (a0)
+            bne.s   __cold_ba_lc_ret
+            move.l  a0, d1
+            cmpi.b  #$FD, d1
+            bcc.s   __cold_ba_lc_ret
+            cmpi.b  #$83, 1(a0)
+            bne.s   __cold_ba_lc_ret
+            cmpi.b  #$C0, 2(a0)
+            bne.s   __cold_ba_lc_ret
+            addq.l  #3, a0
+            subq.w  #4, d7
+__cold_ba_lc_ret:
+            andi.b  #$FD, d6
+            moveq   #0, d5
+            subq.w  #4, d7
+            moveq   #0, d0
+            move.b  (a0)+, d0
+            add.w   d0, d0
+            move.w  (a6, d0.w), d0
+            jmp     (a6, d0.w)
+__cold_ba_slow:
             moveq   #0, d1
             move.b  -1(a0), d1
             lsl.w   #8, d1
@@ -4830,6 +5083,15 @@ __cold_ba:
             bra     __ret_ba
 
 __cold_ca:
+            lsl.l   #1, d1
+            ble.s   __cold_ca_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            andi.b  #$FE, d6
+            move.b  d2, d5
+            sub.b   0(a1, d0.w), d5
+            bra     __ret_ca
+__cold_ca_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             lsl.w   #8, d1
@@ -4841,6 +5103,15 @@ __cold_ca:
             bra     __ret_ca
 
 __cold_cax:
+            lsl.l   #1, d1
+            ble.s   __cold_cax_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            andi.b  #$FE, d6
+            move.b  d2, d5
+            sub.b   0(a1, d0.w), d5
+            bra     __ret_cax
+__cold_cax_io:
             moveq   #0, d0
             move.b  -2(a0), d0
             moveq   #0, d1
@@ -4855,6 +5126,15 @@ __cold_cax:
             bra     __ret_cax
 
 __cold_cay:
+            lsl.l   #1, d1
+            ble.s   __cold_cay_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            andi.b  #$FE, d6
+            move.b  d2, d5
+            sub.b   0(a1, d0.w), d5
+            bra     __ret_cay
+__cold_cay_io:
             moveq   #0, d0
             move.b  -2(a0), d0
             moveq   #0, d1
@@ -4869,6 +5149,13 @@ __cold_cay:
             bra     __ret_cay
 
 __cold_cix:
+            lsl.l   #1, d1
+            ble.s   __cold_cix_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_cix
+__cold_cix_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             add.b   d3, d1
@@ -4882,6 +5169,15 @@ __cold_cix:
             bra     __ret_cix
 
 __cold_ciy:
+            lsl.l   #1, d1
+            ble.s   __cold_ciy_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            andi.b  #$FE, d6
+            move.b  d2, d5
+            sub.b   0(a1, d0.w), d5
+            bra     __ret_ciy
+__cold_ciy_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             moveq   #0, d0
@@ -4898,6 +5194,15 @@ __cold_ciy:
             bra     __ret_ciy
 
 __cold_cxa:
+            lsl.l   #1, d1
+            ble.s   __cold_cxa_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            andi.b  #$FE, d6
+            move.b  d3, d5
+            sub.b   0(a1, d0.w), d5
+            bra     __ret_cxa
+__cold_cxa_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             lsl.w   #8, d1
@@ -4909,6 +5214,15 @@ __cold_cxa:
             bra     __ret_cxa
 
 __cold_cya:
+            lsl.l   #1, d1
+            ble.s   __cold_cya_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            andi.b  #$FE, d6
+            move.b  d4, d5
+            sub.b   0(a1, d0.w), d5
+            bra     __ret_cya
+__cold_cya_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             lsl.w   #8, d1
@@ -4932,6 +5246,13 @@ __cold_bcd_azx:
             bra     __ret_bcd_azx
 
 __cold_aa:
+            lsl.l   #1, d1
+            ble.s   __cold_aa_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_aa
+__cold_aa_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             lsl.w   #8, d1
@@ -4944,6 +5265,13 @@ __cold_bcd_aab:
             bra     __ret_bcd_aab
 
 __cold_aax:
+            lsl.l   #1, d1
+            ble.s   __cold_aax_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_aax
+__cold_aax_io:
             moveq   #0, d0
             move.b  -2(a0), d0
             moveq   #0, d1
@@ -4959,6 +5287,13 @@ __cold_bcd_aax:
             bra     __ret_bcd_aax
 
 __cold_aay:
+            lsl.l   #1, d1
+            ble.s   __cold_aay_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_aay
+__cold_aay_io:
             moveq   #0, d0
             move.b  -2(a0), d0
             moveq   #0, d1
@@ -4974,6 +5309,13 @@ __cold_bcd_aay:
             bra     __ret_bcd_aay
 
 __cold_aix:
+            lsl.l   #1, d1
+            ble.s   __cold_aix_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_aix
+__cold_aix_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             add.b   d3, d1
@@ -4991,6 +5333,13 @@ __cold_bcd_aix:
             bra     __ret_bcd_aix
 
 __cold_aiy:
+            lsl.l   #1, d1
+            ble.s   __cold_aiy_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_aiy
+__cold_aiy_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             moveq   #0, d0
@@ -5020,6 +5369,13 @@ __cold_bcd_szx:
             bra     __ret_bcd_szx
 
 __cold_sba:
+            lsl.l   #1, d1
+            ble.s   __cold_sba_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_sba
+__cold_sba_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             lsl.w   #8, d1
@@ -5032,6 +5388,13 @@ __cold_bcd_sab:
             bra     __ret_bcd_sab
 
 __cold_sbax:
+            lsl.l   #1, d1
+            ble.s   __cold_sbax_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_sbax
+__cold_sbax_io:
             moveq   #0, d0
             move.b  -2(a0), d0
             moveq   #0, d1
@@ -5047,6 +5410,13 @@ __cold_bcd_sbax:
             bra     __ret_bcd_sbax
 
 __cold_sbay:
+            lsl.l   #1, d1
+            ble.s   __cold_sbay_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_sbay
+__cold_sbay_io:
             moveq   #0, d0
             move.b  -2(a0), d0
             moveq   #0, d1
@@ -5062,6 +5432,13 @@ __cold_bcd_sbay:
             bra     __ret_bcd_sbay
 
 __cold_sbix:
+            lsl.l   #1, d1
+            ble.s   __cold_sbix_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_sbix
+__cold_sbix_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             add.b   d3, d1
@@ -5079,6 +5456,13 @@ __cold_bcd_sbix:
             bra     __ret_bcd_sbix
 
 __cold_sbiy:
+            lsl.l   #1, d1
+            ble.s   __cold_sbiy_io
+            or.w    d1, d0
+            movea.l 2068(a5), a1
+            move.b  0(a1, d0.w), d1
+            bra     __ret_sbiy
+__cold_sbiy_io:
             moveq   #0, d1
             move.b  -1(a0), d1
             moveq   #0, d0
@@ -5771,5 +6155,6 @@ __c65_ret:
             clobbers(d1, a0, a1)
         );
     }
+    sync_dyn_lc_bank2(mmu);
     used
 }

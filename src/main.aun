@@ -695,7 +695,7 @@ pub fn main() -> u16 {
 
         input_x68k::poll_input(&mut MMU);
         audio_x68k::on_vsync(CPU.total_cycles);
-        cpu6502_m68k::on_vsync_lc(&MMU);
+        cpu6502_m68k::on_vsync_lc(&mut MMU);
         let cur_osd_vsync: u32 = if use_vsync_irq { last_vsync } else { host_vsync_cnt };
         osd_x68k::on_vsync(
             CPU.total_cycles,
