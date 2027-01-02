@@ -270,7 +270,7 @@ fn is_disk_image_entry(is_hd: bool) -> bool {
         | ((FILBUF[27u32] as u32) << 16u32)
         | ((FILBUF[28u32] as u32) << 8u32)
         | (FILBUF[29u32] as u32);
-    if !is_hd && sz == 143360u32 {
+    if !is_hd && (sz == 143360u32 || sz == 147456u32) {
         return true;
     }
     // Find last '.' in FILBUF[30..53] (skipping Shift-JIS 2-byte pairs safely)

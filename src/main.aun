@@ -473,7 +473,7 @@ fn mount_auto_image(fname_ptr: u32, has_d2_rom: bool) -> u8 {
             is_2mg = true;
         }
     }
-    if fsize == 143360i32 && !is_2mg {
+    if (fsize == 143360i32 || fsize == 147456i32) && !is_2mg {
         // 140KB 5.25" Disk II floppy image -> next available Slot 6 drive
         if !has_d2_rom {
             let _c: i32 = dos::close(h);
