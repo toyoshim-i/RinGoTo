@@ -107,21 +107,25 @@ fn dump_gvram_page2_ppm(vm: &mut X68kVm, path: &PathBuf) -> usize {
         let b = (((w >> 1) & 0x1F) * 255 / 31) as u8;
         tpal[i as usize] = (r, g, b);
     }
+    let vicon_r0 = vm.bus.read_u16(0x00E8_2400, true).unwrap_or(0x0000);
+    let mode_1024 = (vicon_r0 & 0x0004) != 0;
     let pages: [u32; 4] = [0x00C0_0000, 0x00C8_0000, 0x00D0_0000, 0x00D8_0000];
     let (rw, rh) = vm.bus.crtc.active_resolution();
-    let w = (rw as usize).clamp(256, 512);
+    let w = (rw as usize).clamp(256, 768);
     let h = (rh as usize).clamp(192, 512);
     let mut non_black = 0usize;
     let mut rgb = Vec::with_capacity(w * h * 3);
     for y in 0..h {
-        let line_off = (y as u32) << 10;
+        let line_off = if mode_1024 { (y as u32) << 11 } else { (y as u32) << 10 };
         for x in 0..w {
             let x_off = (x as u32) << 1;
             let mut color = (0u8, 0u8, 0u8);
             let mut drawn = false;
             if (vicon_r2 & 0x0020) != 0 {
-                let t_off = ((y as u32) << 7) + ((x as u32) >> 3);
-                let bit = 7 - (x & 7);
+                let tx = ((x as u32) + (vm.bus.crtc.regs[10] as u32)) & 1023;
+                let ty = ((y as u32) + (vm.bus.crtc.regs[11] as u32)) & 1023;
+                let t_off = (ty << 7) + (tx >> 3);
+                let bit = 7 - (tx & 7);
                 let p0 = (vm.bus.read_u8(0x00E0_0000 + t_off, true).unwrap_or(0) >> bit) & 1;
                 let p1 = (vm.bus.read_u8(0x00E2_0000 + t_off, true).unwrap_or(0) >> bit) & 1;
                 let tidx = (p0 | (p1 << 1)) as usize;
@@ -131,13 +135,23 @@ fn dump_gvram_page2_ppm(vm: &mut X68kVm, path: &PathBuf) -> usize {
                 }
             }
             if !drawn {
-                for p in (0..4).rev() {
-                    if (vicon_r2 & (1u16 << p)) != 0 {
-                        let v = (vm.bus.read_u16(pages[p] + line_off + x_off, true).unwrap_or(0) & 0x0F) as usize;
+                if mode_1024 {
+                    if (vicon_r2 & 0x0010) != 0 {
+                        let v = (vm.bus.read_u16(0x00C0_0000 + line_off + x_off, true).unwrap_or(0) & 0x0F) as usize;
                         if v != 0 {
                             color = pal[v];
                             drawn = true;
-                            break;
+                        }
+                    }
+                } else {
+                    for p in (0..4).rev() {
+                        if (vicon_r2 & (1u16 << p)) != 0 {
+                            let v = (vm.bus.read_u16(pages[p] + line_off + x_off, true).unwrap_or(0) & 0x0F) as usize;
+                            if v != 0 {
+                                color = pal[v];
+                                drawn = true;
+                                break;
+                            }
                         }
                     }
                 }
