@@ -1,0 +1,160 @@
+name: Release RINGOTO.X
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create or update (e.g. v0.1.0). Leave empty to only build and upload a workflow artifact.'
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as a prerelease'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Initialize Aun submodule
+        run: |
+          git submodule update --init --depth 1 third_party/aun || git submodule update --init third_party/aun
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: third_party/aun
+
+      - name: Build Aun compiler
+        run: |
+          cargo build --release --manifest-path third_party/aun/Cargo.toml --bin aun
+
+      - name: Run Aun unit tests
+        run: |
+          third_party/aun/target/release/aun test aun.toml
+
+      - name: Build RINGOTO.X
+        run: |
+          mkdir -p build dist
+          third_party/aun/target/release/aun build --release --format x -o build aun.toml
+          cp build/main.x dist/RINGOTO.X
+          ls -lh dist/RINGOTO.X
+
+      - name: Verify Human68k binary header and MC68000 instruction legality
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          x_bytes = pathlib.Path("dist/RINGOTO.X").read_bytes()
+          if len(x_bytes) < 64 or x_bytes[:2] != b"HU":
+              sys.exit("ERROR: dist/RINGOTO.X is not a valid Human68k .X executable (missing HU header)")
+
+          asm_path = pathlib.Path("build/main.asm")
+          if not asm_path.exists():
+              sys.exit("ERROR: build/main.asm was not generated")
+
+          bad = []
+          re_movep = re.compile(r"^\s*movep\b", re.I)
+          re_an_alu = re.compile(
+              r"^\s*(?:and|or|eor)(?:\.[bwl])?\s+(?:a[0-7]|sp)\s*,|"
+              r"^\s*(?:and|or|eor)(?:\.[bwl])?\s+[^,]+,\s*(?:a[0-7]|sp)\b|"
+              r"^\s*(?:clr|neg|negx|not|tst|nbcd|tas|ext|swap)(?:\.[bwl])?\s+(?:a[0-7]|sp)\b|"
+              r"^\s*(?:btst|bchg|bclr|bset)\s+[^,]+,\s*(?:a[0-7]|sp)\b|"
+              r"^\s*(?:asl|asr|lsl|lsr|rol|ror|roxl|roxr)(?:\.[bwl])?\s+(?:[^,]+,\s*)?(?:a[0-7]|sp)\b|"
+              r"^\s*(?:st|sf|shi|sls|scc|scs|sne|seq|svc|svs|spl|smi|sge|slt|sgt|sle)\s+(?:a[0-7]|sp)\b|"
+              r"^\s*(?:move|add|sub|cmp)\.b\s+(?:a[0-7]|sp)\s*,|"
+              r"^\s*(?:move|add|sub|cmp)\.b\s+[^,]+,\s*(?:a[0-7]|sp)\b",
+              re.I,
+          )
+
+          for lineno, raw in enumerate(asm_path.read_text(errors="replace").splitlines(), 1):
+              line = raw.split(";", 1)[0].strip()
+              if not line or line.endswith(":") or line.startswith("."):
+                  continue
+              if re_movep.match(line) or re_an_alu.match(line):
+                  bad.append((lineno, line))
+
+          if bad:
+              for lineno, line in bad[:20]:
+                  print(f"Illegal MC68000 instruction at build/main.asm:{lineno}: {line}")
+              sys.exit(f"ERROR: Found {len(bad)} illegal MC68000 instruction(s)")
+
+          print(f"OK: dist/RINGOTO.X ({len(x_bytes)} bytes, HU header valid) and build/main.asm (0 illegal MC68000 instructions)")
+          PY
+
+      - name: Package release assets
+        id: package
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            RELEASE_TAG="${INPUT_TAG}"
+          else
+            RELEASE_TAG=""
+          fi
+
+          VERSION="${RELEASE_TAG:-${GITHUB_SHA::7}}"
+          ZIP_NAME="RinGoTo-${VERSION}.zip"
+
+          cp README.md dist/README.md
+          (cd dist && zip -9 "${ZIP_NAME}" RINGOTO.X README.md)
+          rm -f dist/README.md
+          (cd dist && sha256sum RINGOTO.X "${ZIP_NAME}" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RinGoTo-${{ steps.package.outputs.release_tag || github.sha }}
+          path: |
+            dist/RINGOTO.X
+            dist/${{ steps.package.outputs.zip_name }}
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: steps.package.outputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.package.outputs.release_tag }}
+          ZIP_NAME: ${{ steps.package.outputs.zip_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          ASSETS=(
+            "dist/RINGOTO.X"
+            "dist/${ZIP_NAME}"
+            "dist/SHA256SUMS.txt"
+          )
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${ASSETS[@]}" --clobber
+          else
+            EXTRA_ARGS=()
+            if [[ "${INPUT_PRERELEASE}" == "true" || "${RELEASE_TAG}" == *-* ]]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "${RELEASE_TAG}" "${ASSETS[@]}" \
+              --title "RinGoTo ${RELEASE_TAG}" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
